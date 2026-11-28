@@ -1,14 +1,13 @@
 """Per-job resident memory cap for executor CLI process groups."""
-import ctypes
 import os
 import platform
-import re
 import signal
 import subprocess
 import threading
 import time
 import uuid
 
+import _proc
 from _job_identity import MARKER, _marked_pids, _pid_identity, _signal_pid, forget_marker
 from pathlib import Path
 
@@ -21,7 +20,6 @@ _SAMPLE_DEADLINE_S = 5.0  # one background sample
 _CLEANUP_DEADLINE_S = 10.0  # the final sweep, measured after the sampler has stopped
 _SUSPECT_DEADLINE_S = 5.0  # the evidence-only suspect scan, once in close()
 _MAX_SAMPLE_FAILURES = 10  # consecutive failed samples before tracking is declared broken
-_RSS_LINE = re.compile(r"^\s*(\d+)\s*$")
 
 
 def _run(argv, timeout=1.0):
@@ -39,63 +37,9 @@ def _pids_in_group(pgid):
     return pids
 
 
-def _darwin_pid_rss_kb(pid):
-    class ProcTaskInfo(ctypes.Structure):
-        _fields_ = [
-            ("pti_virtual_size", ctypes.c_uint64),
-            ("pti_resident_size", ctypes.c_uint64),
-            ("pti_total_user", ctypes.c_uint64),
-            ("pti_total_system", ctypes.c_uint64),
-            ("pti_threads_user", ctypes.c_uint64),
-            ("pti_threads_system", ctypes.c_uint64),
-            ("pti_policy", ctypes.c_int32),
-            ("pti_faults", ctypes.c_int32),
-            ("pti_pageins", ctypes.c_int32),
-            ("pti_cow_faults", ctypes.c_int32),
-            ("pti_messages_sent", ctypes.c_int32),
-            ("pti_messages_received", ctypes.c_int32),
-            ("pti_syscalls_mach", ctypes.c_int32),
-            ("pti_syscalls_unix", ctypes.c_int32),
-            ("pti_csw", ctypes.c_int32),
-            ("pti_threadnum", ctypes.c_int32),
-            ("pti_numrunning", ctypes.c_int32),
-            ("pti_priority", ctypes.c_int32),
-        ]
-
-    libc = ctypes.CDLL("/usr/lib/libc.dylib")
-    info = ProcTaskInfo()
-    if libc.proc_pidinfo(int(pid), 4, 0, ctypes.byref(info), ctypes.sizeof(info)) <= 0:
-        return 0
-    return int(info.pti_resident_size // 1024)
-
-
-def _linux_pid_rss_kb(pid):
-    path = Path("/proc/%d/status" % int(pid))
-    try:
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            if line.startswith("VmRSS:"):
-                return int(line.split()[1])
-    except (OSError, ValueError, IndexError):
-        return 0
-    return 0
-
-
 def _pid_rss_kb(pid):
-    system = platform.system()
-    if system == "Darwin":
-        rss = _darwin_pid_rss_kb(pid)
-        if rss > 0:
-            return rss
-    elif system == "Linux":
-        rss = _linux_pid_rss_kb(pid)
-        if rss > 0:
-            return rss
-    out = _run(["ps", "-o", "rss=", "-p", str(pid)])
-    lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
-    if not lines:
-        return 0
-    match = _RSS_LINE.match(lines[0])
-    return int(match.group(1)) if match else 0
+    row = _proc.info(int(pid))
+    return row["rss_bytes"] // 1024 if row else 0
 
 
 def process_group_rss_kb(pgid):

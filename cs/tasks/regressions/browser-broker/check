@@ -13,6 +13,8 @@ from pathlib import Path
 sys.path.insert(0, str(next(p / "tasks/regressions/_lib" for p in Path(__file__).resolve().parents if (p / "tasks/regressions/_lib").is_dir())))  # frozen copies too
 from hermetic_env import hermetic_env
 from scratch import short_tmp
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "ops/bin"))
+import _proc
 
 HERE = Path(__file__).resolve().parent
 CODE_ROOT = HERE.parents[2]
@@ -92,9 +94,7 @@ def stop(proc):
 
 def survivors(needle):
     """Pids (other than ours) whose command line names `needle`: a broker or its Chrome for this run's root."""
-    out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
-    rows = (line.strip().split(None, 1) for line in out.splitlines())
-    return [int(r[0]) for r in rows if len(r) == 2 and needle in r[1] and int(r[0]) != os.getpid()]
+    return [pid for pid in _proc.list_pids() if pid != os.getpid() and needle in (_proc.command(pid) or "")]
 
 
 def reap(root):

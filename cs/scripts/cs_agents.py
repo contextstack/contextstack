@@ -220,8 +220,10 @@ def read_only_guard(name, check):
     sentinel = "CS_AGENT_INNER_CHECK"
     while sentinel in inner:
         sentinel += "_"
-    return guard + ('inner=$(mktemp)\ncat > "$inner" <<\'%s\'\n%s%s\n%s\nchmod +x "$inner"\n"$inner"\nstatus=$?\n'
-                    'rm -f "$inner"\nexit $status\n' % (sentinel, as_check(inner), "" if inner.endswith("\n") else "\n", sentinel))
+    return guard + ('inner=$(mktemp "${TMPDIR:-/tmp}/check-inner.XXXXXX") || {\n'
+                    '  echo "check: FAIL — agent %s: could not create a temp file"; exit 1\n}\n'
+                    'cat > "$inner" <<\'%s\'\n%s%s\n%s\nchmod +x "$inner"\n"$inner"\nstatus=$?\nrm -f "$inner"\nexit $status\n'
+                    % (name, sentinel, as_check(inner), "" if inner.endswith("\n") else "\n", sentinel))
 
 
 def _limits_rows(node_status=None, state_root=None):

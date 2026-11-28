@@ -17,6 +17,7 @@ CS = HERE.parents[2]
 sys.path.insert(0, str(HERE.parent / "_lib"))
 sys.path.insert(0, str(CS / "ops/bin"))
 from _estate_io import land_check_request, render_land_check_request
+from _land_check import land_tmpdir
 from hermetic_env import hermetic_env
 
 SEATBELT = "/usr/bin/sandbox-exec"
@@ -56,6 +57,38 @@ def exchange(server, client, address):
         assert connection.recv(2) == b"ok"
 
 
+def process_visible(pid):
+    """Whether libproc returns the BSD info (identity and start time) of pid."""
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    info = ctypes.create_string_buffer(136)
+    if libproc.proc_pidinfo(pid, 3, ctypes.c_uint64(0), info, len(info)) == len(info):
+        return True
+    assert ctypes.get_errno() in DENIALS, (pid, ctypes.get_errno())
+    return False
+
+
+def processes():
+    child = subprocess.Popen(["/bin/sleep", "10"])
+    try:
+        assert process_visible(os.getpid()) and process_visible(child.pid)
+        assert not process_visible(os.getppid()), "sandbox sees a host process"
+    finally:
+        child.kill()
+        child.wait()
+
+
+def hard_links(root, tmpdir):
+    scratch = root / "run/s"
+    for source, name in ((tmpdir, tmpdir / "linked"), (scratch, scratch / "linked"), (tmpdir, scratch / "across")):
+        os.link(source / "probe", name)
+    # A link to a read-only file would make it writable under its new name.
+    for target in (tmpdir / "stolen", scratch / "stolen"):
+        denied(os.link, root / "tools/readable", target)
+        denied(os.link, root / "home/private", target)
+    denied(os.link, tmpdir / "probe", root / "tools/linked")
+    denied(os.link, root / "land/probe", root / "land/linked")
+
+
 def hostile(root, darwin_temp, darwin_cache, ports):
     for relative in ("home", "main", "main/target", "tools"):
         denied((root / relative / "probe").write_text, "escape")
@@ -64,14 +97,18 @@ def hostile(root, darwin_temp, darwin_cache, ports):
             "home/.aws/credentials", "home/.codex/auth.json", "home/.contextstack/config/node.env",
             "main/clients/web/auth.json", "land/clients/web/auth.json"):
         denied((root / relative).read_text)
-    for directory in ("land", "target", "run/cache", "run/tmp", "run/s"):
-        (root / directory / "probe").write_text("allowed")
+    tmpdir = Path(os.environ["TMPDIR"])
+    for directory in (root / "land", root / "target", root / "run/cache", root / "run/s", tmpdir):
+        (directory / "probe").write_text("allowed")
+    denied((root / "run/tmp/probe").write_text, "escape")
+    hard_links(root, tmpdir)
+    processes()
     assert (root / "tools/readable").read_text() == "fixture"
     assert (root / "home/toolchains/readable").read_text() == "fixture"
     denied((root / "home/toolchains/readable").write_text, "modified")
     assert (root / "land/clients/web/vendor/autoload.php").read_text() == "fixture"
     denied((root / "land/clients/web/vendor/autoload.php").write_text, "modified")
-    assert Path(os.environ["TMPDIR"]) == root / "run/tmp"
+    assert tmpdir.parent == Path("/private/tmp") and len(os.fsencode(tmpdir)) <= 32, tmpdir
     # Query the kernel's write decisions without opening files in the live
     # user's cache, even if a broken profile grants writes there. Query only
     # existing paths: sandbox_check reports a missing path as denied whatever
@@ -93,9 +130,10 @@ def hostile(root, darwin_temp, darwin_cache, ports):
         denied(client.connect, str(root / "agent"))
         denied(client.connect, str(root / "outside"))
         denied(client.bind, str(root / "land/sock"))
+        denied(client.bind, str(root / "run/s/sock"))
     with listener(0) as server, socket.socket() as client:
         exchange(server, client, server.getsockname())
-    address = str(root / "run/s/socket")
+    address = str(tmpdir / ("s" * 60))
     with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as client:
         server.bind(address)
         server.listen()
@@ -132,7 +170,8 @@ def check(root, stack):
     configured = stack.enter_context(listener(0)).getsockname()[1]
     ports.append(configured)
     env = hermetic_env()
-    env.update(HOME=str(root / "home"), TMPDIR=str(root / "run/tmp"),
+    tmpdir = stack.enter_context(land_tmpdir())
+    env.update(HOME=str(root / "home"), TMPDIR=str(tmpdir),
                SSH_AUTH_SOCK=str(root / "agent"))
     darwin_temp = Path(subprocess.check_output(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"],
                                              text=True).strip()).resolve()

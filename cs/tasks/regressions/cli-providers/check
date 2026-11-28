@@ -1,5 +1,9 @@
 #!/bin/sh
 set -eu
+if [ "${CS_SANDBOXED_LAND_CHECK:-}" = 1 ]; then
+  echo "cli-providers: skipped: nested sandbox_apply unavailable"
+  exit 0
+fi
 cd "$(dirname "$0")/../../.."
 python3 tasks/regressions/cli-providers/fixtures/test_operator.py
 python3 tasks/regressions/cli-providers/fixtures/contracts.py

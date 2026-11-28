@@ -26,6 +26,8 @@ import _bundle  # noqa: E402
 sys.path.insert(0, str(HERE.parent / "_lib"))
 from scratch import scratch_dir, short_tmp
 from hermetic_env import hermetic_env
+sys.path.insert(0, str(HERE.parents[2] / "ops/bin"))
+import _proc  # noqa: E402
 
 CODE_ROOT = _bundle.CODE_ROOT
 RID = "20990101-csinit000"
@@ -213,47 +215,22 @@ def _command_matches(command, prefixes):
     return False
 
 
-def _ps_command_rows():
-    """`(rows, error)` from `ps -axo pid,command`. `-ww` keeps a long argv from being cut before the fixture path."""
+def _command_rows():
+    """`(rows, error)`: each visible pid with its whole command line, so a long argv keeps the fixture path."""
     try:
-        proc = subprocess.run(["ps", "-ww", "-axo", "pid,command"], capture_output=True, text=True)
+        rows = [(pid, _proc.command(pid)) for pid in _proc.list_pids()]
     except OSError as exc:
-        return [], "ps -axo pid,command: %s" % exc
-    if proc.returncode != 0:
-        detail = (proc.stderr or "").strip() or "exit %s" % proc.returncode
-        return [], "ps -axo pid,command: %s" % detail
-    rows = []
-    for line in proc.stdout.splitlines():
-        parts = line.strip().split(None, 1)
-        if len(parts) < 2:
-            continue
-        try:
-            pid = int(parts[0])
-        except ValueError:
-            continue
-        rows.append((pid, parts[1]))
-    return rows, None
+        return [], "process inspection: %s" % exc
+    return [(pid, command) for pid, command in rows if command], None
 
 
-def _ps_pid_command(pid):
+def _pid_command(pid):
     """`('ok', command)`, `('dead', None)`, or `('error', message)` for one pid."""
     try:
-        proc = subprocess.run(["ps", "-p", str(pid), "-ww", "-o", "command="], capture_output=True, text=True)
+        command = _proc.command(pid)
     except OSError as exc:
         return "error", str(exc)
-    if proc.returncode < 0:
-        return "error", "ps exited %s" % proc.returncode
-    err = (proc.stderr or "").strip()
-    low = err.lower()
-    if "not permitted" in low or "operation not permitted" in low:
-        return "error", err or "ps not permitted"
-    if proc.returncode == 0:
-        return "ok", proc.stdout.strip()
-    if proc.returncode == 1 and (not err or "no matching" in low or "no such" in low or "invalid process" in low):
-        return "dead", None
-    if proc.returncode == 1 and not proc.stdout.strip():
-        return "dead", None
-    return "error", err or "ps exited %s" % proc.returncode
+    return ("ok", command) if command else ("dead", None)
 
 
 def _tracked_groups(emu):
@@ -289,10 +266,10 @@ def _tracked_groups(emu):
 
 def _should_signal_group(pgid, prefixes):
     """False when this pgid has been reused by a process outside the fixture. A dead leader is still ours:
-    its group can hold children. When ps cannot answer, the pgid is one this test recorded."""
+    its group can hold children. When inspection cannot answer, the pgid is one this test recorded."""
     if pgid <= 1 or pgid == os.getpgrp():
         return False
-    state, info = _ps_pid_command(pgid)
+    state, info = _pid_command(pgid)
     if state == "ok":
         return _command_matches(info or "", prefixes)
     return True
@@ -311,7 +288,7 @@ def _signal_if_fixture(pid, sig, prefixes):
     """SIG* one pid only after a fresh command line still shows the fixture root."""
     if pid <= 1 or pid in (os.getpid(), os.getppid()):
         return False
-    state, info = _ps_pid_command(pid)
+    state, info = _pid_command(pid)
     if state != "ok" or not _command_matches(info or "", prefixes):
         return False
     try:
@@ -322,8 +299,8 @@ def _signal_if_fixture(pid, sig, prefixes):
 
 
 def _sweep(prefixes, sig):
-    """Last resort: `ps -axo pid,command`, exact fixture-root prefix only. Returns an error string or None."""
-    rows, err = _ps_command_rows()
+    """Last resort: every command line, exact fixture-root prefix only. Returns an error string or None."""
+    rows, err = _command_rows()
     if err:
         return err
     for pid, _cmd in rows:
@@ -333,9 +310,9 @@ def _sweep(prefixes, sig):
 
 
 def fixture_processes(prefixes):
-    """Command lines that still contain the fixture root, or `(None, error)` when ps cannot be read."""
+    """Command lines that still contain the fixture root, or `(None, error)` when processes cannot be read."""
     prefixes = _usable_prefixes(prefixes)
-    rows, err = _ps_command_rows()
+    rows, err = _command_rows()
     if err:
         return None, err
     left = []
@@ -360,7 +337,7 @@ def stop_fixture(prefixes, emu):
             if _should_signal_group(pgid, prefixes):
                 _signal_group(pgid, signal.SIGKILL)
     err = _sweep(prefixes, signal.SIGTERM)
-    rows, sweep_err = _ps_command_rows()
+    rows, sweep_err = _command_rows()
     err = err or sweep_err
     if not err and any(_command_matches(cmd, prefixes) for _pid, cmd in rows):
         time.sleep(0.4)

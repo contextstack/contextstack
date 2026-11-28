@@ -5,7 +5,10 @@ set -u
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root" || exit 1
 out=$(git rev-parse --git-path check-red-output)
-tmp=$(mktemp)
+tmp=$(mktemp "${TMPDIR:-/tmp}/check-rule.XXXXXX") || {
+  echo "check: FAIL — pre-commit: could not create a temp file" >&2
+  exit 1
+}
 set +e
 (
   # Checks create foreign repositories; hook-local Git paths must not escape.

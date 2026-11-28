@@ -89,7 +89,7 @@ from _node_layout import (  # noqa: E402
     check_config, check_director_schema, client_web_php, complete, current_id, derive_models, director_db_schema,
     director_rs_listen, director_supported_schema, director_url, install_lock,
     setup_path, remove_path, restart_window, kit, load_record, migrate_churn_dirs, ours, pick_link_dir, plan_links, private_listen,
-    DIRECTOR_DB, RESTART_INTAKE_FD, active_jobs, prune_bundles, read_node_token, restore_director_db, seed_client_web, seed_config, snapshot_director_db,
+    DIRECTOR_DB, RESTART_INTAKE_FD, active_jobs, prune_bundles, read_node_token, restore_director_db, seed_client_web, seed_config, seed_probe_list, snapshot_director_db,
     switch_current, write_atomic, write_node_token,
 )
 from _node_services import (  # noqa: E402

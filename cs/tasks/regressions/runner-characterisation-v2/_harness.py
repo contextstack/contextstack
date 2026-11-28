@@ -35,6 +35,9 @@ import tempfile
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "_lib"))
+import exec_refusal  # noqa: E402
+
 CODE_ROOT = Path(__file__).resolve().parents[3]  # the live code root; guarded, never written
 
 REAL_TOOLS = ("fs_read", "fs_write", "exec", "_calllog.py")
@@ -42,7 +45,7 @@ REAL_HOOKS = ("rerun-check", "doom-loop", "step-confirm")
 FIXTURE_HOOKS = ("fx_veto", "fx_gate", "fx_signal")
 REAL_OPS = ("setup-workspace", "capture-stimulus", "publish-evidence", "finalize-run")
 OP_HELPERS = ("_estate_io.py", "_lifecycle_evidence.py", "_harvest_git.py", "_setup_workspace.py",
-              "_workspace_setup.py", "_env_policy.py", "_roots.py", "_sandbox_policy.py", "_runner.py", "_errors.py", "_api_run.py", "_node_env.py")
+              "_workspace_setup.py", "_env_policy.py", "_roots.py", "_sandbox_policy.py", "_runner.py", "_proc.py", "_errors.py", "_api_run.py", "_node_env.py")
 # Ops a case may name as its entry point (`case.json` `entry`).
 ENTRY_OPS = ("run-spec", "run-api", "machine-finish")
 FIXTURE_TOOLS = ("fx_tool", "fx_tool.json", "fx_snap", "fx_snap.json")
@@ -432,6 +435,31 @@ def run_case(case_dir, binary, src, here, gateway_cls, scratch, keep):
             shutil.rmtree(root, ignore_errors=True)
 
 
+ESCAPE = "[exec {\"cmd\":[\"sh\",\"-c\",\"echo hi > ../escaped\"]}] ERROR\n"
+
+
+def refused_exec(name, expected, actual):
+    """None unless exec refused because this sandbox cannot nest ours; else (covered, problem).
+
+    workspace-escape then asserts the refusal itself: an ERROR result, a nonzero exit, no escaped file and
+    nothing run. Other cases need exec to run commands, so they are reported as not covered here."""
+    results = [m.get("content") or "" for r in actual.get("requests", [])
+               for m in (r.get("body") or {}).get("messages", [])]
+    if not (any(exec_refusal.REFUSAL in text for text in results) and exec_refusal.cannot_nest()):
+        return None
+    if name != "workspace-escape":
+        return False, None
+    if ESCAPE + exec_refusal.REFUSAL + "\n\nexit: exit status 1" not in results:
+        return True, "escape did not report the refusal as an ERROR with a nonzero exit"
+    run, = actual["runs"]
+    if "escaped" in run["entries"] or "inside.txt" in run["workspace"]:
+        return True, "a refused exec still wrote files"
+    for key in ("exit_code", "run_dirs_distinct"):
+        if actual.get(key) != expected.get(key):
+            return True, "%s differs under refusal" % key
+    return True, None
+
+
 def first_diff(expected, actual, path="$"):
     if isinstance(expected, dict) and isinstance(actual, dict):
         for key in sorted(set(expected) | set(actual)):
@@ -514,6 +542,17 @@ def main(here, label, source):
                     failed += 1
                     continue
                 expected = normalise(json.loads(expected_path.read_text(encoding="utf-8")), [])
+                refused = refused_exec(name, expected, actual)
+                if refused is not None:
+                    covered, problem = refused
+                    if problem:
+                        failed += 1
+                        print("FAIL %-32s %s" % (name, problem))
+                    elif covered:
+                        print("ok   %-32s (exec refusal asserted: broader outer sandbox)" % name)
+                    else:
+                        print("NOT COVERED %s: exec refused inside this broader outer sandbox" % name)
+                    continue
                 comparable = project_rows(expected, dict(actual))
                 for req in comparable.get("requests", []):
                     req.pop("remaining_ms", None)

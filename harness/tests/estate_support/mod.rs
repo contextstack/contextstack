@@ -34,6 +34,7 @@ const OP_HELPERS: &[&str] = &[
     "_roots.py",
     "_sandbox_policy.py",
     "_runner.py",
+    "_proc.py",
     "_errors.py",
     "_api_run.py",
 ];

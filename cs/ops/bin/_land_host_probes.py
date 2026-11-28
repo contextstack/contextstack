@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from _check_grader import REGRESSIONS, frozen_grader
+from _estate_io import write_atomic
 from _land_check import SEATBELT, SEATBELT_PROBE, detached_checkout, tool_environment
 
 NAME = r"[a-z0-9][a-z0-9_.-]*"
@@ -50,7 +51,7 @@ def policy_drift(filename, template=TEMPLATE):
     return "; ".join(details)
 
 
-def load_policy(filename, *checkouts, shipped=False):
+def load_policy(filename, *checkouts, shipped=False, require=True):
     try:
         if any(filename.resolve().is_relative_to(path.resolve()) for path in checkouts):
             raise ValueError("the owner probe list must be outside the checkouts")
@@ -77,12 +78,57 @@ def load_policy(filename, *checkouts, shipped=False):
             for path in triggers
         ):
             raise ValueError("invalid trigger paths")
-        required = {*DIRECT, *(str(REGRESSIONS / name.split("/")[0]) + "/" for name in probes)}
-        if not required.issubset(triggers):
-            raise ValueError("missing required trigger paths: " + ", ".join(sorted(required - set(triggers))))
+        if require:
+            check_required(probes, triggers)
     except (OSError, ValueError) as error:
         raise ValueError(f"invalid or missing owner probe list {filename}: {error}") from error
     return probes, triggers
+
+
+def check_required(probes, triggers):
+    required = {*DIRECT, *(str(REGRESSIONS / name.split("/")[0]) + "/" for name in probes)}
+    if not required.issubset(triggers):
+        raise ValueError("missing required trigger paths: " + ", ".join(sorted(required - set(triggers))))
+
+
+def merge_policy(filename, template):
+    """Add shipped entries an owner list lacks, for install and cs init only: landing never writes owner config.
+
+    Owner entries are never removed or changed. Returns (added trigger paths, added probe names); raises
+    ValueError, writing nothing, when the list is unsafe to read or would still be invalid after the merge."""
+    probes, triggers = load_policy(filename, require=False)
+    shipped_probes, shipped_triggers = load_policy(template, shipped=True, require=False)
+    paths = [path for path in dict.fromkeys(shipped_triggers) if path not in triggers]
+    names = [name for name in shipped_probes if name not in probes]
+    merged = {"probes": {**probes, **{name: shipped_probes[name] for name in names}},
+              "trigger_paths": [*triggers, *paths]}
+    try:
+        check_required(merged["probes"], merged["trigger_paths"])
+    except ValueError as error:
+        raise ValueError(f"invalid or missing owner probe list {filename}: {error}") from error
+    if paths or names:
+        write_atomic(filename, json.dumps(merged, indent=2) + "\n", mode=0o600)
+    return paths, names
+
+
+def merge_log(filename):
+    return filename.parents[1] / "logs/land-host-probes.log"
+
+
+def merge_summary(record):
+    paths, names = len(record["trigger_paths"]), len(record["probes"])
+    added = f"added {paths} required trigger path{'' if paths == 1 else 's'}"
+    if names:
+        added += f" and {names} probe{'' if names == 1 else 's'}"
+    return f"{added} from release {record['release']}"
+
+
+def last_merge(filename):
+    """Summary of the latest merge recorded for this owner list, or None."""
+    try:
+        return merge_summary(json.loads(merge_log(filename).read_text().splitlines()[-1]))
+    except (OSError, ValueError, LookupError, TypeError):
+        return None
 
 
 def confirm(assume_yes):

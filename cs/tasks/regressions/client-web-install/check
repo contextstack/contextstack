@@ -163,7 +163,10 @@ def cw_bundle(tmp, name, uv, rid, tree_src, extra=None):
 def check_plist(home, root, php):
     p = plistlib.loads((home / "Library/LaunchAgents" / (LABEL + ".plist")).read_bytes())
     app = root / "current/client-web"
-    want = [php, "-S", LISTEN, "-t", str(app / "public"), str(app / ROUTER)]
+    lock = root / "state/client-web/tmp"
+    want = [php, "-d", "opcache.lockfile_path=%s" % lock, "-S", LISTEN, "-t", str(app / "public"), str(app / ROUTER)]
+    expect(lock.is_dir() and lock.stat().st_mode & 0o777 == 0o700,
+           "opcache's lock dir is state/client-web/tmp, 0700, never /tmp")
     env = p["EnvironmentVariables"]
     text = json.dumps(p)
     expect(p["ProgramArguments"] == want and p["WorkingDirectory"] == str(app / "public") and p.get("KeepAlive") is True

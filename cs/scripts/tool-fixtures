@@ -63,6 +63,16 @@ def fixture_tools():
     return sorted(p.name[: -len(".fixtures")] for p in (CODE_ROOT / "tools/bin").glob("*.fixtures") if p.is_dir())
 
 
+def refused_by_outer_sandbox(output):
+    """exec failed closed because this process cannot nest a sandbox. A release ships no tasks/: never excused."""
+    lib = CODE_ROOT / "tasks/regressions/_lib"
+    if not (lib / "exec_refusal.py").is_file():
+        return False
+    sys.path.insert(0, str(lib))
+    import exec_refusal
+    return output == exec_refusal.REFUSAL + "\n" and exec_refusal.cannot_nest()
+
+
 def runtime_of(tool):
     desc = CODE_ROOT / "tools/bin" / (tool.name + ".json")
     if desc.is_file():
@@ -146,6 +156,12 @@ def run_case(tool, case, interp, prefix=()):
             code, out = "timeout", e.stdout or b""
         except OSError as e:
             code, out = "not started", str(e).encode()
+        if tool.name == "exec" and refused_by_outer_sandbox(out.decode("utf-8", errors="replace")):
+            # Fail closed under a broader outer sandbox: nothing may have run; the case itself needs an unconfined host.
+            ran = sorted(set(snapshot(ws)) - set(before) - {".cs-calls.jsonl"})
+            if code != 1 or ran:
+                return name, ["refused exec: exit %r, created %r" % (code, ran)]
+            return name, None
         ts = bool(expect.get("ts"))
         out = normalise(out.decode("utf-8", errors="replace"), subs, ts)
         if code != expect["exit"]:
@@ -214,7 +230,9 @@ def main():
         for case in cases:
             total += 1
             name, problems = run_case(CODE_ROOT / "tools/bin" / tool, case, interp, prefix)
-            if problems:
+            if problems is None:
+                print("NOT COVERED %s: exec refused inside this broader outer sandbox (refusal asserted)" % name)
+            elif problems:
                 failed += 1
                 print("FAIL %s" % name)
                 for p in problems:

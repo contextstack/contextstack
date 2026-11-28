@@ -13,7 +13,8 @@ A job's spec names `repo:` and `lane:` (both or neither). The repo name resolves
                     "hook_gated": ["cs/"],                   paths whose change makes the hooks run the gate
                                                                   themselves: then the explicit gate is skipped
                     "gate_timeout_s": 3600,
-                    "land_check": "host",                         owner kill switch for the default sandboxed land check
+                    "land_check": "sandbox",                      opts a repo into the sandboxed land check
+                                                                  (ContextStack-layout pre-fetch only for now)
                     "land": "squash"},                            squash (one commit) or merge (--no-ff)
    "ai-usage-ledger": "/Users/me/sites/ai-usage-ledger"}          short form: the path, every default
 
@@ -50,7 +51,7 @@ from _harvest_git import environment as git_environment, host_git
 
 LANE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 DEFAULTS = {"branch": "main", "hooks_path": None, "gate": None, "gate_steps": None, "hook_gated": [],
-            "gate_timeout_s": 3600, "land": "squash", "land_check": "sandbox", "tracked_secret_allowlist": []}
+            "gate_timeout_s": 3600, "land": "squash", "land_check": "host", "tracked_secret_allowlist": []}
 TAIL = 4000
 
 
@@ -1102,7 +1103,8 @@ def _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, st
         result["gate"] = {"hooks": cfg["hooks_path"] or "repo default", "command": None}
         if sandboxed:
             from _job_memory import job_memory_cap_bytes
-            from _land_check import KILL_SWITCH, sandbox_gate, sandbox_readiness, uncovered, verify_worktree
+            from _land_check import (KILL_SWITCH, keep_failure_logs, sandbox_gate, sandbox_readiness, uncovered,
+                                     verify_worktree)
             from _land_host_probes import config_path, confirm, load_policy, policy_repair, report, run_probes, touched_paths
 
             dispatcher = _LAND_GIT.get().hooks == str(main / "scripts/git-hooks")
@@ -1150,6 +1152,12 @@ def _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, st
                 report(gate, expected_probes)
                 gate_rc, gate_out = run_gate([*argv, command], worktree, env)
                 report(gate, uncovered(expected_probes, gate_out))
+                if gate_rc:
+                    try:
+                        durable, gate_out = keep_failure_logs(Path(env["CS_CHECK_KEEP_DIR"]), scratch_root, gate_out)
+                        gate["failure_logs"] = str(durable)
+                    except OSError as error:  # the gate stays red; only its evidence is incomplete
+                        gate["failure_logs_error"] = str(error)
                 verify_worktree(main, worktree, tree, pointer, git, out)
                 if not gate_rc and host_probes:
                     failures = run_probes(main, before, tree, scratch_root, probes, run_gate, gate, git, out)

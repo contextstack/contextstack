@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Per-job memory cap and pi harness cost tests. Run: python ops/bin/_job_memory_test.py"""
+import ctypes
+import errno
 import json
 import os
 import signal
@@ -10,7 +12,7 @@ import tempfile
 import time
 import unittest
 import threading
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -18,7 +20,8 @@ sys.path.insert(0, str(HERE))
 ALLOC_STUB = """
 import sys, time
 chunks = []
-while True:
+deadline = time.monotonic() + 60  # never outlive a test whose memory cap failed to act
+while time.monotonic() < deadline:
     chunks.append(b"x" * (4 * 1024 * 1024))
     sys.stdout.write(".")
     sys.stdout.flush()
@@ -125,6 +128,105 @@ class JobOwnershipTest(unittest.TestCase):
                     if decoy.poll() is None:
                         decoy.kill()
                     decoy.wait()
+
+
+def refusing(call, error=errno.EPERM):
+    """A libproc stub that fails the way a sandbox denial does: no result, errno set."""
+    def probe(*_args):
+        ctypes.set_errno(error)
+        return 0
+    lib = MagicMock()
+    getattr(lib, call).side_effect = probe
+    return lib
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Darwin libproc")
+class RefusedProbeTest(unittest.TestCase):
+    def test_refused_pidinfo_is_neither_alive_nor_gone(self):
+        import _job_identity as identity
+
+        with patch.object(identity, "_darwin_lib", return_value=refusing("proc_pidinfo")):
+            with self.assertRaisesRegex(identity.ProbeRefused, "proc_pidinfo"):
+                identity._pid_identity(123)
+            with self.assertRaises(identity.ProbeRefused):
+                identity._signal_pid(123, (1, 2, 3), signal.SIGKILL)
+            self.assertIsNone(identity._candidate_identity(123))
+        with patch.object(identity, "_darwin_lib", return_value=refusing("proc_pidinfo", errno.ESRCH)):
+            self.assertIsNone(identity._pid_identity(123))
+
+    def test_refused_enumeration_names_the_operation(self):
+        import _job_identity as identity
+
+        with patch.object(identity, "_darwin_lib", return_value=refusing("proc_listpids")):
+            with self.assertRaisesRegex(identity.ProbeRefused, "process-info-listpids"):
+                identity._darwin_pids()
+
+    def test_refused_responsibility_is_not_an_empty_job(self):
+        import _job_darwin as darwin
+
+        def query(_pid):
+            ctypes.set_errno(errno.EPERM)
+            return -1
+
+        with patch.object(darwin, "_responsibility_api", return_value=(query, None)), \
+             patch.object(darwin, "_pid_identity", return_value=(1, 2, 3)):
+            with self.assertRaisesRegex(darwin.ProbeRefused, "responsibility"):
+                darwin.owned_pids(123, (1, 2, 3), time.monotonic() + 1)
+
+    def supervise(self, command, **patches):
+        """Run the supervisor loop in this process; returns the error, elapsed time and children."""
+        import _job_darwin as darwin
+
+        children, popen = [], subprocess.Popen
+
+        def launch(*args, **kwargs):
+            children.append(popen(*args, **kwargs))
+            return children[-1]
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
+        started = time.monotonic()
+        with patch.object(darwin, "responsible_pid", return_value=os.getpid()), \
+             patch.object(darwin.subprocess, "Popen", side_effect=launch), \
+             patch.multiple(darwin, **patches):
+            with self.assertRaises(RuntimeError) as failed:
+                darwin.supervise(command)
+        return failed.exception, time.monotonic() - started, children
+
+    def test_supervise_never_launches_when_enumeration_is_refused(self):
+        import _job_identity as identity
+
+        refused = identity.ProbeRefused("process probe refused: proc_listpids")
+        error, _, children = self.supervise(["/bin/sleep", "30"], _darwin_pids=MagicMock(side_effect=refused))
+        self.assertIs(error, refused)
+        self.assertEqual(children, [])
+
+    def test_supervise_cleanup_raises_at_once_when_a_probe_is_refused(self):
+        import _job_identity as identity
+
+        refused = identity.ProbeRefused("process probe refused: proc_listpids")
+        drain = MagicMock(side_effect=refused)
+        error, elapsed, children = self.supervise(["/usr/bin/true"], _darwin_pids=MagicMock(return_value=[]),
+                                                  _drain=drain)
+        self.assertIsInstance(error, identity.ProbeRefused)
+        self.assertIn("descendants may survive", str(error))
+        self.assertEqual(drain.call_count, 1)
+        self.assertLess(elapsed, 5)
+
+    def test_supervise_cleanup_has_a_deadline_and_kills_its_child(self):
+        def cancel_soon(_seconds):
+            os.kill(os.getpid(), signal.SIGTERM)
+            real_sleep(0.01)
+
+        real_sleep = time.sleep
+        import _job_darwin as darwin
+        clock = MagicMock(monotonic=time.monotonic, sleep=cancel_soon)
+        error, elapsed, children = self.supervise(
+            ["/bin/sleep", "30"], _darwin_pids=MagicMock(return_value=[]), time=clock,
+            _drain=MagicMock(side_effect=RuntimeError("stuck")), _SUPERVISOR_CLEANUP_S=0.3)
+        self.assertIn("cleanup deadline exceeded", str(error))
+        self.assertLess(elapsed, 5)
+        self.assertEqual(children[0].returncode, -signal.SIGKILL)
 
 
 class JobMemoryTest(unittest.TestCase):

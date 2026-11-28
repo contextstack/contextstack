@@ -7,6 +7,7 @@ its descendants before exiting. Audit sessions and coalitions are inherited
 but shared with the launcher; neither supplies per-job ownership authority.
 """
 import ctypes
+import errno
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -15,7 +16,10 @@ import subprocess
 import sys
 import time
 
-from _job_identity import _darwin_lib, _darwin_pids, _pid_identity, _signal_pid
+from _job_identity import ProbeRefused, _darwin_lib, _darwin_pids, _pid_identity, _signal_pid
+
+# Longer than the parent's cleanup budget (_job_memory._CLEANUP_DEADLINE_S): the parent reports first.
+_SUPERVISOR_CLEANUP_S = 30.0
 
 
 @lru_cache(maxsize=1)
@@ -32,13 +36,20 @@ def _responsibility_api():
 
 
 def responsible_pid(pid):
-    """A nonpositive result is unknown, never ownership authority."""
+    """A nonpositive result is unknown, never ownership authority; a refusal raises."""
     try:
         query, _ = _responsibility_api()
     except RuntimeError:
         return None
+    ctypes.set_errno(0)
     responsible = query(int(pid))
-    return responsible if responsible > 0 else None
+    if responsible > 0:
+        return responsible
+    error = ctypes.get_errno()
+    if error in (errno.EPERM, errno.EACCES):
+        raise ProbeRefused("process probe refused: responsibility_get_pid_responsible_for_pid(%d): %s"
+                           % (int(pid), os.strerror(error)))
+    return None
 
 
 def prepare(command, env):
@@ -85,7 +96,10 @@ def owned_pids(supervisor_pid, identity, deadline):
             raise RuntimeError("Darwin job process cleanup deadline exceeded")
         if pid == supervisor_pid:
             continue
-        birth = _pid_identity(pid)
+        try:
+            birth = _pid_identity(pid)
+        except ProbeRefused:
+            continue  # a stranger, not a descendant: see _job_identity._candidate_identity
         # Responsibility names a numeric PID. A process created before
         # this instance of the anchor cannot belong to its job.
         if birth is not None and birth[-1] > identity[-1] and responsible_pid(pid) == supervisor_pid:
@@ -135,47 +149,72 @@ def _drain(identity, child_pid, child_identity):
         time.sleep(0.005)
 
 
+def _kill_unreaped(child):
+    """Last resort when cleanup cannot be proven: an unreaped child still pins its pid and group."""
+    if child.returncode is not None:
+        return
+    for kill in (lambda: os.killpg(child.pid, signal.SIGKILL), child.kill):
+        try:
+            kill()
+        except OSError:
+            pass
+    try:
+        child.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def supervise(command):
     if responsible_pid(os.getpid()) != os.getpid():
         raise RuntimeError("Darwin job did not acquire its own responsibility")
     identity = _pid_identity(os.getpid())
     if identity is None:
         raise RuntimeError("Darwin job supervisor birth identity unavailable")
+    _darwin_pids()  # never launch a job whose descendants we could not enumerate
     cancelled = False
     def cancel(_sig, _frame):
         nonlocal cancelled
         cancelled = True
     signal.signal(signal.SIGTERM, cancel)
     signal.signal(signal.SIGINT, cancel)
-    child = None
+    child = child_identity = None
     signal_error = None
     try:
         # Preserve the CLI/check's own session and process group; responsibility
         # ownership survives setsid and remains anchored in this supervisor.
         child = subprocess.Popen(command, start_new_session=True)
         child_identity = _pid_identity(child.pid)
+        # This waits for the job itself, whose time limit belongs to the parent (it sends SIGTERM).
+        # poll() is waitpid on our own child, which no profile refuses.
         while child.poll() is None and not cancelled:
             time.sleep(0.01)
         return child.returncode if child.returncode is not None else -signal.SIGTERM
     finally:
         if child is not None:
-            # Keep the anchor alive on transient sample failures. Parent cleanup
-            # has its own bounded deadline and reports failure rather than
-            # removing this anchor while an undiscovered descendant may live.
+            # Keep the anchor alive on transient sample failures, up to a deadline.
+            # A refused probe is not transient: fail at once.
+            deadline = time.monotonic() + _SUPERVISOR_CLEANUP_S
             while True:
                 try:
                     # A reaped child can no longer act as a responsibility anchor.
                     live_identity = child_identity if child.poll() is None else None
                     _drain(identity, child.pid, live_identity)
+                    child.wait(timeout=max(0, deadline - time.monotonic()))
                     break
+                except ProbeRefused as error:
+                    _kill_unreaped(child)
+                    raise ProbeRefused("job cleanup unverified, descendants may survive: %s" % error) from error
                 except Exception as error:
                     # Keep ownership while retrying, but a denied signal must
                     # remain a failure even if a later drain succeeds.
                     if isinstance(error, OSError) and signal_error is None:
                         signal_error = error
                         print(f"job cleanup failed: {error}", file=sys.stderr, flush=True)
+                    if time.monotonic() >= deadline:
+                        _kill_unreaped(child)
+                        raise RuntimeError("Darwin job cleanup deadline exceeded, descendants may survive: %s"
+                                           % error) from error
                     time.sleep(0.05)
-            child.wait()
             if signal_error is not None:
                 raise signal_error
 

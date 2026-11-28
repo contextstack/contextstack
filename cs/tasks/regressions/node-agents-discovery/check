@@ -25,7 +25,7 @@ def main():
         release = root / "releases/fixture"
         ops = release / "cs/ops/bin"
         ops.mkdir(parents=True)
-        for name in ("_vitals.py", "_agent_discovery.py", "_runner.py", "_provider_limits.py",
+        for name in ("_vitals.py", "_agent_discovery.py", "_runner.py", "_proc.py", "_provider_limits.py",
                      "_estate_io.py", "_est.py", "_node_env.py", "executor-templates.json"):
             shutil.copy2(OPS / name, ops / name)
         current = root / "current"

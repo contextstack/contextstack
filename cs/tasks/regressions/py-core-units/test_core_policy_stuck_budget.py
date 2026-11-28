@@ -17,6 +17,7 @@ sys.path[:0] = [str(LIB), str(OPS)]
 from hermetic_env import hermetic_env  # noqa: E402
 from scratch import scratch_dir  # noqa: E402
 
+import _agent_stream  # noqa: E402
 import _cli_budget  # noqa: E402
 import _lane_policy  # noqa: E402
 import _stuck  # noqa: E402
@@ -535,6 +536,53 @@ class LanePolicyRelativeAndSymlinkTests(unittest.TestCase):
                 _lane_policy.refuse_agent_configs(
                     repo.root.resolve(), names, repo.git_out, PolicyError, repos, branch="lane",
                 )
+
+
+def claude_edit_events(token, is_error=None, text=None):
+    """One Edit call and its result, shaped like Claude Code stream-json lines."""
+    path = "/tmp/lanes/land-check-errors/cs/ops/bin/_land_check.py"
+    result = {"tool_use_id": token, "type": "tool_result",
+              "content": text or "The file %s has been updated successfully." % path}
+    if is_error is not None:
+        result["is_error"] = is_error
+    call = {"type": "tool_use", "id": token, "name": "Edit",
+            "input": {"file_path": path, "old_string": token, "new_string": token + "x"}}
+    return [json.dumps({"type": kind, "message": {"role": kind, "content": [block]},
+                        "parent_tool_use_id": None, "session_id": "session-1"})
+            for kind, block in (("assistant", call), ("user", result))]
+
+
+class StuckClaudeResultTests(unittest.TestCase):
+    def feed_three(self, **result):
+        mon, _state = make_monitor(repeat=3)
+        stopped = None
+        for token in ("toolu_01", "toolu_02", "toolu_03"):
+            for line in claude_edit_events(token, **result):
+                stopped = mon.feed(_agent_stream.signals("claude", line))
+        return mon, stopped
+
+    def test_successful_edits_without_is_error_never_trip_repeat(self):
+        mon, stopped = self.feed_three()
+        self.assertIsNone(stopped)
+        self.assertEqual([item["status"] for item in mon.recent], ["ok"] * 3)
+
+    def test_identical_is_error_results_trip_repeat(self):
+        _mon, stopped = self.feed_three(is_error=True, text="String to replace not found in file.")
+        self.assertEqual(stopped["stop"], "stuck:repeat")
+        self.assertEqual(stopped["stuck"]["count"], 3)
+
+    def test_other_cli_schemas_mark_failure_without_reading_output_text(self):
+        def result(kind, value):
+            mon, _state = make_monitor(repeat=1)
+            return mon.feed(_agent_stream.signals(kind, json.dumps(value)))
+
+        gemini = {"type": "tool_result", "id": "g", "output": "boom"}
+        codex = {"type": "item.failed", "item": {"type": "command_execution", "aggregated_output": "boom"}}
+        self.assertEqual(result("gemini", {**gemini, "error": "no such file"})["stop"], "stuck:repeat")
+        self.assertEqual(result("gemini", {**gemini, "error": {"message": "no"}})["stop"], "stuck:repeat")
+        self.assertEqual(result("codex", codex)["stop"], "stuck:repeat")
+        self.assertIsNone(result("gemini", {**gemini, "error": None, "output": "error: failed"}))
+        self.assertIsNone(result("gemini", {**gemini, "output": "Traceback: exit code 1"}))
 
 
 class StuckMonitorDepthTests(unittest.TestCase):

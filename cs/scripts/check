@@ -12,6 +12,8 @@ unset CS_CODE_ROOT CS_CONFIG_ROOT CS_STATE_ROOT CS_WORKSPACES_ROOT
 unset CS_ROOT CS_INSTALL_ROOT CS_AGENTS_DIR
 # Nor cs land's own commit bypass: its pre-commit runs this check, and a test of the land lock would inherit it.
 unset CS_LAND_COMMIT
+# A per-rule time limit is set on that rule's line only; CHECK_RULE_TIMEOUT_S replaces the 900 s default.
+unset RULE_TIMEOUT_S
 # Parallel fixtures need more startup headroom than standalone runs. Only harness
 # waits opt into this scale; behavioral deadlines remain unchanged.
 export CHECK_TIMEOUT_SCALE="${CHECK_TIMEOUT_SCALE:-3}"
@@ -30,23 +32,74 @@ sh -n scripts/install.sh || { echo "check: scripts/install.sh no longer parses a
 fail=0
 ops_cap_fail=0
 say() { echo "check: FAIL — $*"; fail=1; }
+_rule_runner="$PWD/scripts/check_rule.py"
+_probe_rule="$PWD/scripts/check_host_probe.py"
+
+# host_probe_skipped CMD...: in the sandboxed land check, a rule the host runs after the gate (listed in
+# policy/land-host-probes.json, or host_only: in its goal.md) is not run. It is reported uncovered, never passed.
+host_probe_skipped() {
+  [ "${CS_SANDBOXED_LAND_CHECK:-}" = 1 ] || return 1
+  local name
+  name=$(python3 "$_probe_rule" "$@") || return 1  # a failed lookup runs the rule
+  echo "check: skipped (host probe, runs after the gate): $name"
+  echo "check: host-only uncovered: $name"
+}
+
+# run_limited EXPIRED CMD...: CMD in its own process group under RULE_TIMEOUT_S, else the default.
+# On expiry the group is killed and EXPIRED receives the limit.
+run_limited() {
+  python3 "$_rule_runner" "${RULE_TIMEOUT_S:-${CHECK_RULE_TIMEOUT_S:-900}}" "$@"
+}
+# timed_rule MSG CMD...: a serial rule. Expiry (or no temp file) is reported here and sets _rule_reported;
+# any other failing status is the caller's to report.
+timed_rule() {
+  local msg="$1" expired status=0
+  shift
+  _rule_reported=""
+  ! host_probe_skipped "$@" || return 0
+  if ! expired=$(mktemp "${TMPDIR:-/tmp}/check-rule.XXXXXX"); then
+    say "$msg: could not create a temp file"
+    _rule_reported=1
+    return 1
+  fi
+  run_limited "$expired" "$@" || status=$?
+  if [ -s "$expired" ]; then
+    say "$msg: timed out after $(cat "$expired") s"
+    _rule_reported=1
+    status=1
+  fi
+  rm -f "$expired"
+  return "$status"
+}
+# fg_rule MSG CMD...: a serial rule that is red with MSG on any failure.
+fg_rule() {
+  timed_rule "$@" && return 0
+  [ -n "$_rule_reported" ] || say "$1"
+  return 1
+}
 
 bg_rule() {
   local msg="$1" log regression goal arg
   shift
+  ! host_probe_skipped "$@" || return 0
   regression=""
   for arg in "$@"; do
     case "$arg" in tasks/regressions/*) regression=${arg#tasks/regressions/}; break ;; esac
   done
   goal="tasks/regressions/${regression%/check}/goal.md"
-  log=$(mktemp)
+  if ! log=$(mktemp "${TMPDIR:-/tmp}/check-rule.XXXXXX"); then
+    say "$msg: could not create a temp file"
+    return
+  fi
   (
-    if "$@" >"$log.output" 2>&1; then
+    if run_limited "$log.expired" "$@" >"$log.output" 2>&1; then
       if [ "$1" = "tasks/regressions/$regression" ] && [ "${regression##*/}" = check ] &&
         awk 'NR == 1 && $0 != "---" { exit } NR > 1 && $0 == "---" { exit } /^host_only: / { print; exit }' "$goal" 2>/dev/null | grep -q . &&
         ! grep -qi 'skip' "$log.output"; then
         printf '%s\n' "check: host-only covered: ${regression%/check}" > "$log.covered"
       fi
+    elif [ -s "$log.expired" ]; then
+      printf '%s: timed out after %s s\n' "$msg" "$(cat "$log.expired")" > "$log"
     else
       printf '%s\n' "$msg" > "$log"
     fi
@@ -64,7 +117,7 @@ bg_rule() {
   _bg_logs="${_bg_logs:-} $log"
 }
 wait_rules() {
-  local pid log
+  local pid log kept keep_dir
   for pid in ${_bg_pids:-}; do
     wait "$pid" || true
   done
@@ -73,7 +126,10 @@ wait_rules() {
       say "$(cat "$log")"
       cat "$log.output"
       # cs land keeps only FAIL lines; keep the rule's whole output where the owner can read it.
-      kept="${TMPDIR:-/tmp}/check-failed-$(date +%Y%m%d-%H%M%S)-${log##*/}.log"
+      # A sandboxed land deletes its TMPDIR; it names a directory it saves before cleanup.
+      keep_dir="${TMPDIR:-/tmp}"
+      [ "${CS_SANDBOXED_LAND_CHECK:-}" != 1 ] || keep_dir="${CS_CHECK_KEEP_DIR:-$keep_dir}"
+      kept="$keep_dir/check-failed-$(date +%Y%m%d-%H%M%S)-${log##*/}.log"
       cp "$log.output" "$kept" 2>/dev/null && echo "check: FAIL output kept: $kept"
     fi
     if [ -f "$log.covered" ]; then
@@ -82,7 +138,7 @@ wait_rules() {
       grep -E '^[^:]+: skipped: needs host \(.*\)$' "$log.output" || true
     fi
     [ ! -f "$log.uncovered" ] || cat "$log.uncovered"
-    rm -f "$log" "$log.output" "$log.covered" "$log.uncovered"
+    rm -f "$log" "$log.output" "$log.covered" "$log.uncovered" "$log.expired"
   done
   _bg_pids=""
   _bg_logs=""
@@ -122,13 +178,15 @@ PYENV
 if command -v cargo >/dev/null 2>&1; then
   # A successful build means cargo found every binary current; mark them so (a Cargo.lock change for another crate
   # leaves cs-harness untouched, and the runner freshness rule compares mtimes against Cargo.lock).
-  (cd .. && cargo build --release --locked -q -p cs-tools -p cs-harness -p cs-sandbox -p cs-gateway -p cs-director -p browser-host \
-    && touch target/release/cs-harness) && runner_built=1 || say "cs-tools, cs-harness, cs-sandbox, cs-gateway, cs-director or browser-host does not build (cargo build --release -p cs-tools -p cs-harness -p cs-sandbox -p cs-gateway -p cs-director -p browser-host at the repo root)"
+  RULE_TIMEOUT_S=3600 fg_rule "cs-tools, cs-harness, cs-sandbox, cs-gateway, cs-director or browser-host does not build (cargo build --release -p cs-tools -p cs-harness -p cs-sandbox -p cs-gateway -p cs-director -p browser-host at the repo root)" \
+    sh -c 'cd .. && cargo build --release --locked -q -p cs-tools -p cs-harness -p cs-sandbox -p cs-gateway -p cs-director -p browser-host && touch target/release/cs-harness' && runner_built=1
   # Regressions copy ops/bin into partial estates with no release bin/: render profiles with this build.
   export CS_SANDBOX_BIN="${CS_SANDBOX_BIN:-$(cd .. && pwd)/target/release/cs-sandbox}"
   # The public repository's CI runs `cargo fmt --all --check` first; keep the same bar here.
-  (cd .. && cargo fmt --all --check >/dev/null) || say "Rust code is not rustfmt-formatted (run cargo fmt --all at the repo root)"
-  (cd .. && cargo clippy --release --locked --all-targets -p cs-tools -p cs-harness -p cs-sandbox -p cs-gateway -p cs-director -p browser-host -p cs-http-client -p cs-child-signals -p cs-landlock -- -D warnings) || say "a Rust workspace crate has Clippy warnings (cargo clippy --release --all-targets -p cs-tools -p cs-harness -p cs-sandbox -p cs-gateway -p cs-director -p browser-host -p cs-http-client -p cs-child-signals -p cs-landlock -- -D warnings at the repo root)"
+  fg_rule "Rust code is not rustfmt-formatted (run cargo fmt --all at the repo root)" \
+    sh -c 'cd .. && cargo fmt --all --check >/dev/null'
+  RULE_TIMEOUT_S=3600 fg_rule "a Rust workspace crate has Clippy warnings (cargo clippy --release --all-targets -p cs-tools -p cs-harness -p cs-sandbox -p cs-gateway -p cs-director -p browser-host -p cs-http-client -p cs-child-signals -p cs-landlock -- -D warnings at the repo root)" \
+    sh -c 'cd .. && cargo clippy --release --locked --all-targets -p cs-tools -p cs-harness -p cs-sandbox -p cs-gateway -p cs-director -p browser-host -p cs-http-client -p cs-child-signals -p cs-landlock -- -D warnings'
 else
   echo "check: skip cs-tools build: no cargo on PATH; tools whose descriptor names target/release/cs-tools cannot run, and the gateway contract suite is skipped" >&2
 fi
@@ -137,32 +195,50 @@ fi
 #     cs-tools, so its fixture never fails on a missing dependency. No npm on PATH: skipped and said.
 if [ ! -d tools/defuddle/node_modules ]; then
   if command -v npm >/dev/null 2>&1; then
-    (cd tools/defuddle && npm ci --silent --no-audit --no-fund >/dev/null 2>&1) || say "tools/defuddle dependencies do not install (cd cs/tools/defuddle && npm ci)"
+    fg_rule "tools/defuddle dependencies do not install (cd cs/tools/defuddle && npm ci)" \
+      sh -c 'cd tools/defuddle && npm ci --silent --no-audit --no-fund >/dev/null 2>&1'
   else
     echo "check: skip defuddle install: no npm on PATH; defuddle_extract's derive fixture cannot pass (cd cs/tools/defuddle && npm ci)" >&2
   fi
 fi
 # These fixtures enforce short process deadlines; run before the parallel batch.
-tasks/regressions/fake-provider/check || say "estate gateway capacity exceeds its share or fake provider contract fails"
-tasks/regressions/dispatch-timeout-recovery/check || say "dispatcher timeout does not cancel, release capacity, or admit the next job"
-tasks/regressions/fake-cli/check || say "fake claude loses its argument/environment recording contract"
-tasks/regressions/cli-providers/check || say "profiled CLI credentials, isolation or terminal evidence regressed"
-tasks/regressions/cli-pins-per-machine/check || say "per-machine CLI pins regressed"
-tasks/regressions/profiled-executor-roots/check || say "a profiled CLI template (opencode, pi, ...) with separate code, state, config and workspaces roots fails on a task outside the code root, lands under the code root, or keeps incomplete evidence"
-tasks/regressions/muse-executor/check || say "Muse credentials, process boundary, frozen context or terminal evidence regressed"
-tasks/regressions/evidence-backup-long-path/check || say "evidence backup accepts an unsafe long-path sender or loses retained evidence"
-tasks/regressions/director-backup/check || say "Director WAL snapshot, encrypted backup, restore or retention regressed"
-python3 ops/bin/_vitals_test.py || say "vitals parsers, resource guard, or job intake hold regressed"
-python3 ops/bin/_job_linux_test.py || say "Linux subreaper cleanup regressed"
-python3 ops/bin/_job_memory_test.py || say "per-job memory cap or pi harness cost/usage regressed"
-tasks/regressions/job-double-fork/check || say "double-fork job ownership, detached memory cap or PID identity regressed"
-python3 ops/bin/_lanes_test.py || say "lane HEAD/branch-ref verification or the setsid process sweep regressed"
-tasks/regressions/tracked-secret-history/check || say "a lane is still allowed when a secret-named file survives only in history, on another ref, or under a different case (#54)"
-tasks/regressions/transcript-redaction/check || say "a transcript, event, or task_output still returns a director token, PEM block, auth header, URL password, or provider token (#43)"
+fg_rule "estate gateway capacity exceeds its share or fake provider contract fails" \
+  tasks/regressions/fake-provider/check
+fg_rule "dispatcher timeout does not cancel, release capacity, or admit the next job" \
+  tasks/regressions/dispatch-timeout-recovery/check
+fg_rule "fake claude loses its argument/environment recording contract" \
+  tasks/regressions/fake-cli/check
+fg_rule "profiled CLI credentials, isolation or terminal evidence regressed" \
+  tasks/regressions/cli-providers/check
+fg_rule "per-machine CLI pins regressed" \
+  tasks/regressions/cli-pins-per-machine/check
+fg_rule "a profiled CLI template (opencode, pi, ...) with separate code, state, config and workspaces roots fails on a task outside the code root, lands under the code root, or keeps incomplete evidence" \
+  tasks/regressions/profiled-executor-roots/check
+fg_rule "Muse credentials, process boundary, frozen context or terminal evidence regressed" \
+  tasks/regressions/muse-executor/check
+fg_rule "evidence backup accepts an unsafe long-path sender or loses retained evidence" \
+  tasks/regressions/evidence-backup-long-path/check
+fg_rule "Director WAL snapshot, encrypted backup, restore or retention regressed" \
+  tasks/regressions/director-backup/check
+fg_rule "vitals parsers, resource guard, or job intake hold regressed" \
+  python3 ops/bin/_vitals_test.py
+fg_rule "Linux subreaper cleanup regressed" \
+  python3 ops/bin/_job_linux_test.py
+fg_rule "per-job memory cap or pi harness cost/usage regressed" \
+  python3 ops/bin/_job_memory_test.py
+fg_rule "double-fork job ownership, detached memory cap or PID identity regressed" \
+  tasks/regressions/job-double-fork/check
+fg_rule "lane HEAD/branch-ref verification or the setsid process sweep regressed" \
+  python3 ops/bin/_lanes_test.py
+fg_rule "a lane is still allowed when a secret-named file survives only in history, on another ref, or under a different case (#54)" \
+  tasks/regressions/tracked-secret-history/check
+fg_rule "a transcript, event, or task_output still returns a director token, PEM block, auth header, URL password, or provider token (#43)" \
+  tasks/regressions/transcript-redaction/check
 # node-install runs node-bundle's cargo build, and cargo re-links every target/release binary even when nothing changed
 # (each path is briefly missing), so in the batch it raced the rules that exec them: "cs-tools ... is not built",
 # a gateway case that could not spawn (2026-11-11). Serial, before the batch; no batch rule may run cargo.
-tasks/regressions/node-install/check || say "the node image no longer installs offline from a bundle, or a manifest tool needs more than the pinned interpreter"
+RULE_TIMEOUT_S=1800 fg_rule "the node image no longer installs offline from a bundle, or a manifest tool needs more than the pinned interpreter" \
+  tasks/regressions/node-install/check
 # node-install's cargo build re-copies target/release/cs-harness from deps/ with the artifact's old mtime; when the
 # build above succeeded, restore its verdict so rule 6 does not call a current runner stale after a Cargo.lock-only change.
 [ "${runner_built:-}" = 1 ] && touch ../target/release/cs-harness
@@ -358,11 +434,11 @@ fi
 # cs-sandbox's own tests, including the golden test that the Rust cli-executor profile equals the Python
 # sandbox_cmd profile byte for byte. CI also runs them, but nothing pushes yet, so the gate must (5th pass).
 if command -v cargo >/dev/null 2>&1; then
-  bg_rule "the Rust sandbox profiles drift from the Python ones or cs-sandbox fails its tests (cd .. && cargo test --locked -p cs-sandbox)" \
+  RULE_TIMEOUT_S=3600 bg_rule "the Rust sandbox profiles drift from the Python ones or cs-sandbox fails its tests (cd .. && cargo test --locked -p cs-sandbox)" \
     sh -c 'cd .. && cargo test --locked -q -p cs-sandbox'
-  bg_rule "browser-host fails its tests (cd .. && cargo test --locked -p browser-host)" \
+  RULE_TIMEOUT_S=3600 bg_rule "browser-host fails its tests (cd .. && cargo test --locked -p browser-host)" \
     sh -c 'cd .. && cargo test --locked -q -p browser-host'
-  bg_rule "cs-tools, cs-director, cs-http-client, cs-child-signals or cs-landlock fails its tests (cd .. && cargo test --locked -p cs-tools -p cs-director -p cs-http-client -p cs-child-signals -p cs-landlock)" \
+  RULE_TIMEOUT_S=3600 bg_rule "cs-tools, cs-director, cs-http-client, cs-child-signals or cs-landlock fails its tests (cd .. && cargo test --locked -p cs-tools -p cs-director -p cs-http-client -p cs-child-signals -p cs-landlock)" \
     sh -c 'cd .. && cargo test --locked -q -p cs-tools -p cs-director -p cs-http-client -p cs-child-signals -p cs-landlock'
 fi
 bg_rule "HOME read allowlists or centralized Seatbelt read rules regressed" \
@@ -532,7 +608,8 @@ fi
 
 # 1–8 skipped when CS_SPILL_ONLY=1 (rule 9 isolation).
 if [ "${CS_SPILL_ONLY:-}" != 1 ]; then
-python3 scripts/ops-cap.py check || ops_cap_fail=1
+timed_rule "the ops cap check" \
+  python3 scripts/ops-cap.py check || [ -n "$_rule_reported" ] || ops_cap_fail=1
 
 # 1b. Every op keeps its executable bit IN GIT: a sidecar'd op or a shebang
 #     file recorded as 100644 is refused by the operator UI and by a mode-
@@ -547,8 +624,13 @@ done
 #     the traversal's output, and every tool descriptor's runtime is its shebang.
 unreach=$(python3 scripts/tool-reach --no-sweeps --unreachable | tr '\n' ' ')
 [ -z "$unreach" ] || say "unreachable from every live root (scripts/tool-reach --no-sweeps): ${unreach}— delete it or name it from a spec, hook, op, the runner, OPERATOR.md or fixture"
-python3 scripts/tool-reach --manifest | diff -q - tools/manifest.json >/dev/null 2>&1 ||
-  say "tools/manifest.json drifts from the traversal — scripts/tool-reach --manifest > tools/manifest.json"
+if manifest_tmp=$(mktemp "${TMPDIR:-/tmp}/check-rule.XXXXXX"); then
+  { python3 scripts/tool-reach --manifest >"$manifest_tmp" && cmp -s "$manifest_tmp" tools/manifest.json; } ||
+    say "tools/manifest.json drifts from the traversal — scripts/tool-reach --manifest > tools/manifest.json"
+  rm -f "$manifest_tmp"
+else
+  say "tools/manifest.json drift: could not create a temp file"
+fi
 rt_bad=$(python3 - <<'PY'
 import json, os, glob
 for d in sorted(glob.glob("tools/bin/*.json")):
@@ -601,7 +683,8 @@ PY
 else
   echo "check: skip rule 1e (exe bins built): no ../target/release" >&2
 fi
-python3 scripts/node-bundle deps >/dev/null 2>&1 || say "a manifest tool imports outside the standard library (scripts/node-bundle deps; the node ships a pinned interpreter and nothing else)"
+fg_rule "a manifest tool imports outside the standard library (scripts/node-bundle deps; the node ships a pinned interpreter and nothing else)" \
+  sh -c 'python3 scripts/node-bundle deps >/dev/null 2>&1'
 # 2. Doc cap: every markdown file <= 80 lines (ledger/, setup/, and
 #    product stimulus goal.md under tasks/work|sweeps are exempt).
 while IFS= read -r f; do
@@ -721,9 +804,8 @@ bg_rule "node toolchain discovery loses config precedence or wrapper targets" \
 wait_rules
 
 # Budget deadline probes run after parallel rules to avoid scheduling contention.
-if ! tasks/regressions/director-cli-budget-forwarding/check; then
-  say "declared CLI budgets, immutable admission or native terminal checks failed"
-fi
+fg_rule "declared CLI budgets, immutable admission or native terminal checks failed" \
+  tasks/regressions/director-cli-budget-forwarding/check
 
 if [ "$ops_cap_fail" -ne 0 ]; then
   [ "$fail" -ne 0 ] || echo "check: ops-cap-only-failure"

@@ -1,1 +1,3 @@
- A failed background check retains its rule name, stdout and stderr while preserving failure; successful check output remains quiet. This makes intermittent archival refusal diagnosable without relaxing the gate.
+ A failed background check retains its rule name, stdout and stderr while preserving failure; successful check output remains quiet. This makes intermittent archival refusal diagnosable without relaxing the gate. A rule that outlives its time limit fails by name and leaves no member of its process group behind.
+
+Under `CS_SANDBOXED_LAND_CHECK=1` a rule listed in `policy/land-host-probes.json` or declaring `host_only:` is skipped and reported uncovered, never covered or passed, and failed rule logs go to `CS_CHECK_KEEP_DIR`, which the land saves before cleanup. Without the flag the rule runs and logs stay in `TMPDIR`.

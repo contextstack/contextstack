@@ -25,16 +25,16 @@ import json
 import os
 import re
 import signal
-import subprocess
 import time
 from pathlib import Path
 
 from _estate_io import write_atomic
 
+import _proc
 from _director_client import DirectorUnreachable
 from _dispatch import TERMINAL, qid
 from _estate_io import append_jsonl, read_jsonl
-from _job_identity import _pid_identity, _signal_pid
+from _job_identity import ProbeRefused, _pid_identity, _signal_pid
 from _job_reason import reason_of
 from _node_spool import spool_job_terminal
 from _roots import outbox_dir
@@ -167,7 +167,10 @@ def cancel(state, job_id, cid):
         tick = int((running or {}).get("pid") or 0)
         stored = (running or {}).get("pid_identity")
         identity = tuple(stored) if isinstance(stored, list) else stored
-        current = _pid_identity(tick) if tick else None
+        try:
+            current = _pid_identity(tick) if tick else None
+        except ProbeRefused:
+            return "refused", "refused", "cannot verify the running dispatcher's identity", None
         if current is not None and identity is None:
             return "refused", "refused", "cannot verify the running dispatcher's identity", None
         if current is None or current != identity:
@@ -220,9 +223,11 @@ def close(state, job_id, cid, prior, stop):
 
 
 def process_rows():
-    out = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid="], capture_output=True, text=True, check=True).stdout
-    return {pid: (parent, group) for pid, parent, group in
-            (map(int, line.split()) for line in out.splitlines())}
+    """{pid: (ppid, pgid)} for every visible live process."""
+    rows = {row["pid"]: (row["ppid"], row["pgid"]) for row in map(_proc.info, _proc.list_pids()) if row}
+    if os.getpid() not in rows:  # a refused probe must not read as "no children to stop"
+        raise RuntimeError("cannot inspect processes")
+    return rows
 
 
 def launcher_targets(tick, identity):

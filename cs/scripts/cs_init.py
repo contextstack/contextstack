@@ -368,6 +368,10 @@ class Init:
             raise self.cs.Stop("cs init: this machine is a node of the Director at %s; cs init sets up a machine that is "
                                "its own Director (stage 0). `cs status` shows it." % r["url"])
         if self.initialised():
+            try:  # no activation on a rerun, so an upgraded machine's probe list is brought up to date here
+                self.nr.seed_probe_list(os.readlink(self.cs.CURRENT).rsplit("/", 1)[-1])
+            except self.nr.Refused as error:
+                raise self.cs.Stop("cs init: %s" % error)
             self.detail("services: already set up (Director %s, node %s); nothing changed" % (self.url, r.get("node")))
             return r.get("node")
         name = self.node_name()

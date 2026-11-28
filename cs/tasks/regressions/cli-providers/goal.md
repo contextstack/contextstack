@@ -1,3 +1,6 @@
+---
+host_only: launches the executor under nested macOS Seatbelt
+---
 # Profiled CLI coding providers
 
 Reproduced a nested pi stopReason read that rejected native

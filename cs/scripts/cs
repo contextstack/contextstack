@@ -1053,13 +1053,13 @@ def land_check_findings():
         return
     lanes = load_script("_lanes", ops / "_lanes.py")
     from _land_check import KILL_SWITCH, sandbox_readiness
-    from _land_host_probes import config_path, policy_drift, policy_repair
+    from _land_host_probes import config_path, last_merge, policy_drift, policy_repair
 
     def info(check, detail):
         return dict(check=check, ok=True, info=True, detail=detail, fix="")
 
     kill_switch = KILL_SWITCH % lanes.repos_file()
-    yield info("land check owner kill switch", kill_switch)
+    yield info("land check host mode", kill_switch)
     yield info("land check Git configuration", "The check can read the repository's Git configuration. "
                "Keep credentials in a credential store and out of Git config values.")
     try:
@@ -1070,6 +1070,9 @@ def land_check_findings():
                        fix=policy_repair())
         else:
             yield info("land check owner probe list", str(probes))
+        merged = last_merge(probes)
+        if merged:
+            yield info("probe list", merged)
     except ValueError as error:
         yield dict(check="land check owner probe list", ok=False, detail=str(error),
                    fix=policy_repair() if "absolute path" not in str(error)

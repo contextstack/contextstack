@@ -59,9 +59,9 @@ CI signs and notarizes macOS bundles when Apple signing secrets are set. If they
 
 ## Landing checks
 
-By default, **`cs land`** runs your repository's gate in a detached checkout under Seatbelt on macOS or bubblewrap on Linux. Landing stops if the sandbox cannot run. Unattended lands that touch paths in the owner probe list also stop and request owner host probes.
+By default, **`cs land`** runs your repository's gate on the host with the owner's user privileges. `"land_check": "sandbox"` in the repo's entry in `~/.contextstack/config/repos.json` (or the file selected by `CS_REPOS_FILE`) opts it into the sandboxed land check, which runs the gate in a detached checkout under Seatbelt on macOS or bubblewrap on Linux. For now it pre-fetches dependencies for the ContextStack repository layout only, and the check has no network. A sandboxed land stops if the sandbox cannot run. Unattended sandboxed lands that touch paths in the owner probe list also stop and request owner host probes.
 
-The owner kill switch is `"land_check": "host"` in the repo's entry in `~/.contextstack/config/repos.json` (or the file selected by `CS_REPOS_FILE`). This setting runs the gate with the owner's user privileges. An executable custom pre-commit hook requires host mode because only the ContextStack hook can skip a gate already run in confinement. `cs doctor` shows sandbox readiness, the probe list location, and each repo's effective mode.
+To return an opted-in repo to the host check, set `"land_check": "host"` or remove the key. An executable custom pre-commit hook requires host mode because only the ContextStack hook can skip a gate already run in confinement. `cs doctor` shows sandbox readiness, the probe list location, and each repo's effective mode.
 
 For now, review a task's changes before landing (`git diff main...lane/<name>` in the repository), especially in repositories whose checks run arbitrary scripts.
 

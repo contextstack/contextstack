@@ -21,11 +21,6 @@ CHECK_HINT = re.compile(
     r"(?:^|\b)(pytest|php artisan test|vendor/bin/phpstan|vendor/bin/pint|cargo test|go test|npm test|pnpm test|"
     r"bun test|jest|vitest|rspec|mvn test|gradle test|scripts/check)(?:\b|$)"
 )
-FAIL_HINT = re.compile(r"(error|failed|traceback|exception|exit(?:ed)?(?: code| status)?\s*[1-9])", re.I)
-ZERO_FAILURE = re.compile(
-    r"(?i)(?:\b0\s+(?:tests?\s+)?(?:errors?|fail(?:ed|ures?)?)\b|"
-    r"\b(?:errors?|fail(?:ed|ures?)?)\s*[:=]\s*0\b|\bno\s+(?:errors?|failures?)\b)"
-)
 PATCH_FILE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+)$", re.M)
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -135,11 +130,8 @@ def _truthy(value):
     return bool(value)
 
 
-def _looks_failed(text):
-    return bool(FAIL_HINT.search(ZERO_FAILURE.sub("", str(text or ""))))
-
-
-def _status_failed(event, text):
+def _status_failed(event):
+    """Only the CLI's structured status marks a failure; output text is never evidence."""
     statuses = []
     if event.get("failed") is not None:
         statuses.append(_truthy(event.get("failed")))
@@ -155,7 +147,7 @@ def _status_failed(event, text):
             statuses.append(False)
         elif value in {"error", "fail", "failed", "failure"}:
             statuses.append(True)
-    return any(statuses) if statuses else _looks_failed(text)
+    return any(statuses)
 
 
 def _safe(value):
@@ -324,7 +316,7 @@ class Monitor:
         name = call.get("name") or event.get("name") or ""
         args = call.get("args") if isinstance(call.get("args"), dict) else {}
         text = str(event.get("text") or "")
-        failed = _status_failed(event, text)
+        failed = _status_failed(event)
         call_key = _call_key(name, args)
         self._record_recent({"name": name, "args": args}, failed, text)
         if _is_check(name, args):

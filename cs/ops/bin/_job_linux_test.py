@@ -63,6 +63,25 @@ class LinuxBoundaryTest(unittest.TestCase):
         pause.assert_called_with(0.05)
         child.wait.assert_called_once()
 
+    def test_supervisor_drain_retries_end_at_a_deadline_or_a_refusal(self):
+        from unittest.mock import Mock
+        for failure, expected, deadline, calls in (
+                (RuntimeError("stuck"), "cleanup deadline exceeded", 0, 1),
+                (jobs.ProbeRefused("denied"), "descendants may survive", 30, 1)):
+            child = Mock(returncode=0)
+            child.poll.return_value = 0
+            libc = Mock()
+            libc.prctl.return_value = 0
+            with patch.object(jobs.ctypes, "CDLL", return_value=libc), \
+                 patch.object(jobs, "_delegated_cgroup", return_value=None), \
+                 patch.object(jobs.subprocess, "Popen", return_value=child), \
+                 patch.object(jobs.signal, "signal"), \
+                 patch.object(jobs, "_SUPERVISOR_CLEANUP_S", deadline), \
+                 patch.object(jobs, "_drain", side_effect=failure) as drain:
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    jobs.supervise(["fixture"])
+            self.assertEqual(drain.call_count, calls)
+
     def test_finish_keeps_supervisor_alive_while_killing_descendants(self):
         # A new adopted child appears after the first cleanup pass. It has no
         # environment marker; the still-living subreaper remains its boundary.

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # code_root tool: run a command (argv or shell string) in the workspace.
 # Absolute argv paths must resolve under the workspace or repository view. No '..'.
-# Already confined by cs-sandbox -> run the command directly, since neither backend nests
-# (Seatbelt refuses; bwrap gets no user namespace); not confined -> wrap it in this tool's own
-# sandbox-exec profile (macOS) or bwrap (Linux).
+# Under an outer sandbox verified to deny writes outside the workspace (cs-sandbox) -> run the
+# command directly; otherwise wrap it in this tool's own sandbox-exec profile (macOS) or bwrap
+# (Linux), and refuse if that cannot be applied. See outer_is_broad() and confine().
 # Output clip: pi truncate.ts dual limits; spill full text to .cs-out/<n>.txt.
 # Child timeout: CS_TOOL_TIMEOUT_SECONDS from the runner (max(descriptor, 60)), minus MARGIN
 # so this process can emit exec: timed out after N s before the runner kills it.
-import ctypes, json, os, re, shutil, subprocess, sys
+import ctypes, json, os, pwd, re, shutil, subprocess, sys
 import _calllog
 
 MAX_LINES, MAX_BYTES = 2000, 50 * 1024
@@ -42,6 +42,74 @@ def already_confined():
         return check(os.getpid(), None, 0) == 1
     except Exception:
         return False
+
+
+def real_home():
+    """The account's home: HOME may point at a scratch directory the outer sandbox rightly lets us write."""
+    try:
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except (KeyError, OSError):
+        return os.path.expanduser("~")
+
+
+def outer_is_broad(cwd):
+    """Being confined proves nothing: any Seatbelt profile (or seccomp container) looks the same, and an env
+    marker can be set by whoever launched us. So ask what the outer confinement does: it counts as ours only if
+    it denies writes to the workspace's parent, the shared temp directory and the account's home. Only existing
+    directories are asked about (sandbox_check reports a missing path as denied), nothing is created, and any
+    error counts as writable. These are samples: an outer profile granting only some other path still passes."""
+    mac = sys.platform == "darwin"
+    probes = [os.path.dirname(cwd), "/private/tmp" if mac else "/tmp", real_home()]
+    probes = [p for p in probes if os.path.isdir(p) and os.path.commonpath([cwd, p]) != cwd]
+    if not mac:  # False on a read-only mount (bwrap's root) as well as without permission
+        return any(os.access(p, os.W_OK) for p in probes)
+    try:
+        check = ctypes.CDLL("/usr/lib/system/libsystem_sandbox.dylib").sandbox_check
+        check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]  # the path is variadic
+        check.restype = ctypes.c_int
+        return any(check(os.getpid(), op, 1, ctypes.c_char_p(os.fsencode(p))) != 1  # 1: SANDBOX_FILTER_PATH
+                   for p in probes for op in (b"file-write-create", b"file-write-data"))
+    except Exception:
+        return True
+
+
+def confine(cmd, cwd):
+    """The argv to run: bare only under a verified narrow outer sandbox, else inside our own; never fail open.
+    Neither backend normally nests (Seatbelt refuses; bwrap gets no user namespace), so under a broader outer
+    sandbox we try ours on a no-op first and refuse if it cannot be applied."""
+    plat = sys.platform
+    confined = already_confined()
+    if confined and not outer_is_broad(cwd):
+        return list(cmd)
+    if plat == "darwin":
+        if not shutil.which("sandbox-exec"):
+            sys.exit("Exec sandbox unavailable: sandbox-exec is missing. Use a dedicated file tool.")
+        safe = cwd.replace("\\", "\\\\").replace('"', '\\"')
+        profile = (
+            '(version 1)\n(allow default)\n(deny file-write*)\n'
+            '(allow file-write* (subpath "%s"))\n'
+            '(allow file-write-data (literal "/dev/null"))\n' % safe
+        )
+        wrapper = ["sandbox-exec", "-p", profile]
+    elif plat.startswith("linux"):
+        bwrap = shutil.which("bwrap")
+        if not bwrap:
+            sys.exit("exec sandbox unavailable: install bubblewrap (bwrap)")
+        wrapper = [bwrap, "--die-with-parent", "--unshare-net",
+                   "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                   "--bind", cwd, cwd, "--chdir", cwd]
+    else:
+        sys.exit(f"Exec sandbox unavailable on {plat}. Use a dedicated file tool.")
+    if confined:
+        # Preflight, so the verdict never depends on the exit status or output of the model's command.
+        try:
+            nests = subprocess.run(wrapper + ["/bin/sh", "-c", ":"], capture_output=True, timeout=10).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            nests = False
+        if not nests:
+            sys.exit("exec sandbox unavailable: outer sandbox is broader than the workspace "
+                     "and nested confinement is refused")
+    return wrapper + list(cmd)
 
 
 def runner_timeout_seconds():
@@ -127,28 +195,7 @@ elif isinstance(cmd, list) and isinstance(a, dict) and cmd and all(isinstance(s,
 else:
     sys.exit("Exec requires a nonempty shell string or argv list of strings. " + CMD_HELP)
 
-plat = sys.platform
-if already_confined():
-    wrapped = list(cmd)
-elif plat == "darwin":
-    if not shutil.which("sandbox-exec"):
-        sys.exit("Exec sandbox unavailable: sandbox-exec is missing. Use a dedicated file tool.")
-    safe = cwd.replace("\\", "\\\\").replace('"', '\\"')
-    profile = (
-        '(version 1)\n(allow default)\n(deny file-write*)\n'
-        '(allow file-write* (subpath "%s"))\n'
-        '(allow file-write-data (literal "/dev/null"))\n' % safe
-    )
-    wrapped = ["sandbox-exec", "-p", profile] + list(cmd)
-elif plat.startswith("linux"):
-    bwrap = shutil.which("bwrap")
-    if not bwrap:
-        sys.exit("exec sandbox unavailable: install bubblewrap (bwrap)")
-    wrapped = [bwrap, "--die-with-parent", "--unshare-net",
-               "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-               "--bind", cwd, cwd, "--chdir", cwd] + list(cmd)
-else:
-    sys.exit(f"Exec sandbox unavailable on {plat}. Use a dedicated file tool.")
+wrapped = confine(cmd, cwd)
 
 budget = runner_timeout_seconds()
 timeout = max(1, budget - MARGIN)

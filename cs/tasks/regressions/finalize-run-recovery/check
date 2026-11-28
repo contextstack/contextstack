@@ -73,7 +73,7 @@ from _harness import install_exe  # noqa: E402 runtime exe tools
 
 REAL_TOOLS = ("fs_read", "fs_write", "exec", "_calllog.py")
 REAL_OPS = ("setup-workspace", "capture-stimulus", "publish-evidence", "finalize-run", "machine-finish", "run-api", "run-spec")
-OP_HELPERS = ("_estate_io.py", "_roots.py", "_lifecycle_evidence.py", "_harvest_git.py", "_setup_workspace.py", "_workspace_setup.py", "_env_policy.py", "_runner.py", "_errors.py", "_api_run.py", "_sandbox_policy.py")
+OP_HELPERS = ("_estate_io.py", "_roots.py", "_lifecycle_evidence.py", "_harvest_git.py", "_setup_workspace.py", "_workspace_setup.py", "_env_policy.py", "_runner.py", "_proc.py", "_errors.py", "_api_run.py", "_sandbox_policy.py")
 ROW_KEYS = {"ts", "spec", "spec_sha", "task_sha", "env_sha", "stimulus_sha", "model", "task",
             "trial", "verdict", "stop", "cost_usd", "est_usd", "est_basis", "cost_class", "turns",
             "tool_calls", "seconds", "transcript", "estate", "row_version", "executed_by"}  # execution identity

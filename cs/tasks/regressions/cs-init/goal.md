@@ -1,3 +1,6 @@
+---
+host_only: the first job runs a CLI under cs-sandbox; a nested sandbox-exec is refused in the sandboxed land check
+---
 # cs-init
 
 Demand: install stage 0 (vault `runtime-modernization/Research.FirstInstall.2026-11-11.md`,

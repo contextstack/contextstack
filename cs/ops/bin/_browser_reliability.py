@@ -12,6 +12,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+import _proc
+
 EXTENSION_ID = "haahjgaooejgdomilhdbjbeoeeebhhcl"
 HOST_NAME = "com.contextstack.browser"
 PAUSE = frozenset({"logged_out", "origin_not_permitted", "extension_missing_or_disabled",
@@ -158,8 +160,7 @@ def running_product():
             result = subprocess.run(["pgrep", "-u", str(os.geteuid()), "-f", pattern],
                                     capture_output=True, text=True, timeout=2)
             for pid in result.stdout.split():
-                command = subprocess.run(["ps", "-p", pid, "-o", "command="],
-                                         capture_output=True, text=True, timeout=2).stdout
+                command = _proc.command(int(pid))
                 if command and "--type=" not in command and "--user-data-dir" not in command:
                     return product
         except (OSError, subprocess.SubprocessError):

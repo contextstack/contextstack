@@ -24,7 +24,7 @@ from _node_services import (CLIENT_WEB, CLIENT_WEB_ENV, CLIENT_WEB_STATE, CONFIG
 
 RELEASES, RECORD = ROOT / "releases", CONFIG / "install.json"
 DIRECTOR_ENV = CONFIG / "director/director.env"
-CLIENT_WEB_DIRS = ("app/private", "app/public", "framework/cache/data", "framework/sessions", "framework/views", "logs")
+CLIENT_WEB_DIRS = ("app/private", "app/public", "framework/cache/data", "framework/sessions", "framework/views", "logs", "tmp")
 CLIENT_WEB_PHP = 80300
 KEPT_STATE = ("director", "client-web")
 LARAVEL_KEYS = ("serve_director", "php", "director_key_from", "director_url")
@@ -355,6 +355,48 @@ def ensure_private_root(path):
         path.chmod(0o700)
 
 
+def seed_probe_list(rid):
+    """Seed the owner's land host probe list, or merge in what release RID newly ships (install, switch, cs init).
+
+    An existing list that is unsafe or still invalid is left alone and reported; cs land then refuses it."""
+    template = RELEASES / rid / kit(rid) / "policy/land-host-probes.json"
+    if not template.is_file():  # Older releases can still be activated.
+        return
+    probe_root = Path(os.environ.get("CS_STATE_ROOT") or ROOT)
+    if not probe_root.is_absolute():
+        raise Refused("CS_STATE_ROOT must be an absolute path")
+    destination = probe_root / "config/land-host-probes.json"
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        with os.fdopen(fd, "wb") as output:
+            output.write(template.read_bytes())
+        return
+    ops = str(Path(__file__).resolve().parents[1] / "ops/bin")
+    if ops not in sys.path:
+        sys.path.insert(0, ops)
+    from _land_host_probes import merge_log, merge_policy, merge_summary, policy_drift, policy_repair
+
+    try:
+        paths, probes = merge_policy(destination, template)
+        if paths or probes:
+            record = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "release": rid,
+                      "trigger_paths": paths, "probes": probes}
+            print(f"land host probes: {merge_summary(record)}: {', '.join(paths + probes)}", file=sys.stderr)
+            log = merge_log(destination)
+            log.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with os.fdopen(os.open(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), "a") as output:
+                output.write(json.dumps(record) + "\n")
+        drift = policy_drift(destination, template)
+    except (OSError, ValueError) as error:
+        drift = str(error)
+    if drift:
+        print(f"land host probes: {drift}. {policy_repair(template)}.", file=sys.stderr)
+
+
 def seed_config(rid, rec):
     """Seed config and ensure the install, state and workspace roots are private."""
     estate, want = CONFIG / "ESTATE", rec.get("estate") or rec.get("node")
@@ -377,30 +419,7 @@ def seed_config(rid, rec):
     for rel in SEEDED:
         if not (CONFIG / rel).exists():
             shutil.copy2(RELEASES / rid / kit(rid) / rel, CONFIG / rel)
-    template = RELEASES / rid / kit(rid) / "policy/land-host-probes.json"
-    if template.is_file():  # Older releases can still be activated.
-        probe_root = Path(os.environ.get("CS_STATE_ROOT") or ROOT)
-        if not probe_root.is_absolute():
-            raise Refused("CS_STATE_ROOT must be an absolute path")
-        destination = probe_root / "config/land-host-probes.json"
-        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            ops = str(Path(__file__).resolve().parents[1] / "ops/bin")
-            if ops not in sys.path:
-                sys.path.insert(0, ops)
-            from _land_host_probes import policy_drift, policy_repair
-
-            try:
-                drift = policy_drift(destination, template)
-            except ValueError as error:
-                drift = str(error)
-            if drift:
-                print(f"land host probes: {drift}. {policy_repair(template)}.", file=sys.stderr)
-        else:
-            with os.fdopen(fd, "wb") as output:
-                output.write(template.read_bytes())
+    seed_probe_list(rid)
     have = estate.read_text(encoding="utf-8").strip() if estate.is_file() else None
     if want and not have:
         write_atomic(estate, (want + "\n").encode())

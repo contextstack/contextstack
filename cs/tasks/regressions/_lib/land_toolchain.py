@@ -4,14 +4,20 @@ from pathlib import Path
 import subprocess
 
 import _toolchains
+from _land_check import land_tmpdir
 from _estate_io import land_check_request, render_land_check_request
 
 
 def check_land_toolchain(root, kit, command, arguments, env, output):
+    with land_tmpdir() as tmp:
+        _check(root, kit, command, arguments, env, output, tmp)
+
+
+def _check(root, kit, command, arguments, env, output, tmp):
     home, worktree = root / "home", root / "ws"
     run = root / "land-run"
-    target, tmp, scratch = run / "target", run / "tmp", run / "scratch"
-    for path in (target, tmp, scratch, root / "main"):
+    target, scratch = run / "target", run / "scratch"
+    for path in (target, scratch, root / "main"):
         path.mkdir(parents=True, exist_ok=True)
     darwin_temp = subprocess.check_output(
         ["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], text=True).strip()

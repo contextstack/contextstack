@@ -72,21 +72,38 @@ fn writable_roots(
                     .is_ok_and(|p| p.components().count() == 2)
         })
         .ok_or_else(|| unenforceable("expected DARWIN_USER_TEMP_DIR under /private/var/folders"))?;
-    let mut writable = vec![worktree, root(&request.cargo_target_dir)?];
-    for path in [&request.tmpdir, &request.scratch]
-        .into_iter()
-        .chain(&request.cache_dirs)
-    {
+    let mut writable = vec![
+        worktree,
+        root(&request.cargo_target_dir)?,
+        short_tmpdir(&request.tmpdir)?,
+    ];
+    for path in std::iter::once(&request.scratch).chain(&request.cache_dirs) {
         let path = root(path)?;
         if path == run || !path.starts_with(&run) {
             return Err(unenforceable(format!(
-                "land-check scratch, TMPDIR and caches must be inside run_tmp: {}",
+                "land-check scratch and caches must be inside run_tmp: {}",
                 path.display()
             )));
         }
         writable.push(path);
     }
     Ok((writable, darwin_tree.to_path_buf()))
+}
+
+/// TMPDIR is its own `csl-` directory directly in /private/tmp, short enough to hold Unix sockets.
+fn short_tmpdir(path: &Path) -> Result<PathBuf, Failure> {
+    let path = root(path)?;
+    let private = path.parent() == Some(Path::new("/private/tmp"))
+        && path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("csl-"));
+    if !private || path.as_os_str().len() > 32 {
+        return Err(unenforceable(format!(
+            "land-check TMPDIR must be a /private/tmp/csl-* directory of at most 32 bytes: {}",
+            path.display()
+        )));
+    }
+    Ok(path)
 }
 
 pub(crate) fn profile(request: &Request) -> Result<String, Failure> {
@@ -107,7 +124,7 @@ pub(crate) fn profile(request: &Request) -> Result<String, Failure> {
     let main_target = root(&main.join("target"))?;
     let worktree = root(&request.worktree)?;
     let (writable, darwin_tree) = writable_roots(request, worktree.clone())?;
-    let scratch = root(&request.scratch)?;
+    let tmpdir = root(&request.tmpdir)?;
     let toolchains = request
         .toolchain_roots
         .iter()
@@ -141,9 +158,20 @@ pub(crate) fn profile(request: &Request) -> Result<String, Failure> {
         "(deny file-write* file-link)".to_owned(),
         "(deny mach-lookup)".to_owned(),
         r#"(allow mach-lookup (global-name "com.apple.bsd.dirhelper") (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.opendirectoryd.membership"))"#.to_owned(),
+        // uv (and other reqwest-built tools) read proxy settings from configd at startup and
+        // panic when refused. Reading configuration only: the check still has no network.
+        r#"(allow mach-lookup (global-name "com.apple.SystemConfiguration.configd"))"#.to_owned(),
         FCNTL_DENY.to_owned(),
+        // Host processes stay opaque. /bin/ps is setuid and stays refused: running it would
+        // take `(with no-sandbox)`, which shows it every host process.
+        "(deny process-info*)".to_owned(),
+        "(allow process-info* (target same-sandbox))".to_owned(),
+        // Listing pids has no target process, so same-sandbox never grants it; job supervision
+        // needs it to find its own descendants. Pid numbers only: details stay same-sandbox.
+        "(allow process-info-listpids)".to_owned(),
     ];
     home_and_write_rules(&mut lines, &home, &writable)?;
+    hard_link_rules(&mut lines, [&tmpdir, &root(&request.scratch)?])?;
     tree_rule(&mut lines, "deny file-write*", &darwin_tree)?;
     for path in &request.readonly_dirs {
         let path = root(path)?;
@@ -157,7 +185,7 @@ pub(crate) fn profile(request: &Request) -> Result<String, Failure> {
     lines.push(r#"(allow file-write-data (literal "/dev/null") (literal "/dev/tty"))"#.to_owned());
     toolchain_read_rules(&mut lines, &toolchains, &linked, git_dir.as_deref())?;
     protected_read_rules(&mut lines, &home, [&main, &worktree])?;
-    network_rules(&mut lines, &scratch, &request.reserved_ports)?;
+    network_rules(&mut lines, &tmpdir, &request.reserved_ports)?;
     lines.extend(ssh_agent_deny::native_rules(
         &home,
         request.ssh_auth_sock.as_deref(),
@@ -180,6 +208,16 @@ fn home_and_write_rules(
     for path in writable {
         tree_rule(lines, "allow file-write*", path)?;
         tree_rule(lines, "allow file-read*", path)?;
+    }
+    Ok(())
+}
+
+/// Hard links for TMPDIR and scratch. A Seatbelt `file-link` filter matches one path, so it
+/// cannot require both ends: the destination also needs a write grant and the source must be
+/// readable. The land-check-sandbox host probe must show that read-only files cannot be linked in.
+fn hard_link_rules(lines: &mut Vec<String>, roots: [&Path; 2]) -> Result<(), Failure> {
+    for path in roots {
+        tree_rule(lines, "allow file-link", path)?;
     }
     Ok(())
 }
@@ -240,16 +278,16 @@ fn protected_read_rules(
     Ok(())
 }
 
-fn network_rules(lines: &mut Vec<String>, scratch: &Path, reserved: &[u16]) -> Result<(), Failure> {
+fn network_rules(lines: &mut Vec<String>, tmpdir: &Path, reserved: &[u16]) -> Result<(), Failure> {
     lines.extend([
         "(deny network*)".to_owned(),
         r#"(allow network-bind network-inbound (local ip "localhost:*"))"#.to_owned(),
         r#"(allow network-outbound (remote ip "localhost:*"))"#.to_owned(),
     ]);
-    let scratch = sbpl::quote(scratch)?;
+    let tmpdir = sbpl::quote(tmpdir)?;
     lines.extend([
-        format!("(allow network-bind network-inbound (require-all (local unix-socket) (subpath {scratch})))"),
-        format!("(allow network-outbound (require-all (remote unix-socket) (subpath {scratch})))"),
+        format!("(allow network-bind network-inbound (require-all (local unix-socket) (subpath {tmpdir})))"),
+        format!("(allow network-outbound (require-all (remote unix-socket) (subpath {tmpdir})))"),
     ]);
     let ports: BTreeSet<_> = widening::DEFAULT_RESERVED_PORTS
         .into_iter()

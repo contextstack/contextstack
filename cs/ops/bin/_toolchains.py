@@ -331,6 +331,43 @@ def discover_sandbox_links(*, land=False):
     return tuple(dict.fromkeys(links))
 
 
+def _link_chain(path):
+    """The called path, every file symlink it passes through, and the final target."""
+    path, chain = Path(path).absolute(), []
+    while path not in chain and path.is_symlink():
+        chain.append(path)
+        path = Path(os.path.normpath(path.parent.resolve() / os.readlink(path)))
+    return [*chain, path.resolve()]
+
+
+def _node_prefix(binary):
+    """The install holding a resolved node or npm: <prefix>/bin, or inside <prefix>/lib/node_modules/npm."""
+    packaged = [p for p in binary.parents[4:5] if binary.is_relative_to(p / "lib/node_modules/npm")]
+    return next((p for p in (*packaged, binary.parent.parent) if (p / "lib/node_modules/npm").is_dir()), None)
+
+
+def node_toolchain(path):
+    """Resolve the node and npm found on `path`, with read-only grants for exactly their install subtrees."""
+    node, prefixes, roots, links = {"node": None, "npm": None}, [], [], []
+    for name in node:
+        called = shutil.which(name, path=path)
+        if not called or not Path(called).is_file():
+            continue
+        chain = _link_chain(called)
+        links.extend(str(link) for link in chain if _grantable(link))
+        prefix = _node_prefix(chain[-1])
+        # A shim without an install tree dispatches on its called name, so it is never replaced by its target.
+        node[name] = str(chain[-1] if prefix else Path(called).absolute())
+        if prefix is None:
+            continue
+        prefixes.append(str(prefix))
+        for root in (prefix / "bin", prefix / "lib/node_modules"):
+            if root.is_dir() and root.resolve().is_relative_to(prefix) and _grantable(root):
+                roots.append(str(root.resolve()))
+    return {**node, **{key: list(dict.fromkeys(value)) for key, value in
+                       (("prefixes", prefixes), ("roots", roots), ("links", links))}}
+
+
 def has_uv_toolchain():
     return any(isinstance(e, dict) and e.get("name") == "uv" for e in _entries())
 

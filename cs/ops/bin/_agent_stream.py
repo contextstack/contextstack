@@ -75,7 +75,7 @@ def _tool_status(*values):
         if "is_error" in value:
             out["failed"] = value.get("is_error")
         elif "error" in value:
-            out["failed"] = value.get("error")
+            out["failed"] = bool(value.get("error"))  # an error block: message or object
         for key in ("exit_code", "exitCode", "return_code", "returnCode"):
             if value.get(key) is not None:
                 out["exit_code"] = value.get(key)
@@ -148,6 +148,7 @@ def _codex_signals(v):
                 "name": "shell",
                 "text": _text(record.get("aggregated_output") or record.get("output")),
                 **_tool_status(record),
+                **({"failed": True} if outer == "item.failed" else {}),
             })
     elif kind in ("tool_call", "function_call"):
         args = record.get("input")

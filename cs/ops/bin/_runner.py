@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import tempfile
 
+import _proc
+
 
 def default_runner(code_root):
     """The checkout's Rust runner, <repo>/target/release/cs-harness (ADR 0011: Go is archived, never a default)."""
@@ -103,17 +105,18 @@ def running_count(code_root):
     paths = {runner_path(code_root).resolve()}
     paths.update((code_root.parent / "target" / mode / "cs-harness").resolve()
                  for mode in ("debug", "release"))
-    result = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True, text=True)
-    if result.returncode:
-        raise RuntimeError("cannot inspect running runner processes: " + (result.stderr or "").strip())
+    try:
+        pids = _proc.list_pids()
+    except OSError as error:
+        raise RuntimeError("cannot inspect running runner processes: %s" % error) from error
     count = 0
-    for line in result.stdout.splitlines():
-        fields = line.strip().split(None, 1)
-        if len(fields) != 2 or not fields[0].isdigit():
+    for pid in pids:
+        # argv[0] covers an image macOS can no longer name because its file was unlinked.
+        executable = _proc.executable(pid) or _proc.argv0(pid)
+        if executable is None:
             continue
-        executable = Path("/proc") / fields[0] / "exe"
         try:
-            path = executable.resolve(strict=True) if executable.exists() else Path(fields[1]).resolve()
+            path = Path(executable).resolve()
         except OSError:
             continue
         count += path in paths

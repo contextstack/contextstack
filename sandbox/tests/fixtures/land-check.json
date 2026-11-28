@@ -6,7 +6,7 @@
   "run_tmp": "/private/tmp/land-run",
   "cargo_target_dir": "/private/tmp/land-run/target",
   "cache_dirs": ["/private/tmp/land-run/cache"],
-  "tmpdir": "/private/tmp/land-run/tmp",
+  "tmpdir": "/private/tmp/csl-fixture",
   "scratch": "/private/tmp/land-run/scratch",
   "darwin_user_temp": "/private/var/folders/zz/land/T",
   "toolchain_roots": ["/Users/check-owner/.rustup"],

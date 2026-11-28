@@ -153,7 +153,7 @@ def build_estate(root):
             shutil.copy2(CODE_ROOT / "tools/bin" / (name + ".json"), estate / "tools/bin" / (name + ".json"))
     for name in REAL_OPS:
         copy_exec(CODE_ROOT / "ops/bin" / name, estate / "ops/bin" / name)
-    for name in (*OP_HELPERS, "_api_run.py", "_runner.py"):
+    for name in (*OP_HELPERS, "_api_run.py", "_runner.py", "_proc.py"):
         shutil.copy2(CODE_ROOT / "ops/bin" / name, estate / "ops/bin" / name)
         shutil.copy2(CODE_ROOT / "ops/bin" / name, estate / "ops/real-bin" / name)
     # The real publisher, reached by the kill op only after it has fired.

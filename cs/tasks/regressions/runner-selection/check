@@ -86,9 +86,11 @@ with scratch_dir(prefix='runner-selection-') as raw:
         tick.one_trial('specs/fx.yaml', 2)
     assert calls[0][0][0] == str(tick.HERE / 'run-api')
     # Exact paths count; another estate and an unrelated process named cs-harness do not.
-    ps = f'999991 {primary}\n999992 {default}\n999993 {root}/other/cs-harness\n999994 /usr/bin/python3\n'
-    with patch.dict(os.environ, chosen, clear=True), patch.object(_runner.subprocess, 'run',
-            return_value=subprocess.CompletedProcess([], 0, ps, '')):
+    table = {999991: str(primary), 999992: str(default), 999993: f'{root}/other/cs-harness',
+             999994: '/usr/bin/python3'}
+    with patch.dict(os.environ, chosen, clear=True), \
+            patch.object(_runner._proc, 'list_pids', return_value=list(table)), \
+            patch.object(_runner._proc, 'executable', side_effect=table.get):
         assert _runner.running_count(code_root) == 2
     # Exercise this host's real process identity (native stand-ins, no runner work).
     foreign = root / 'other/cs-harness'
@@ -108,40 +110,28 @@ with scratch_dir(prefix='runner-selection-') as raw:
             shutil.copyfile(native_binary, binary)
             binary.chmod(0o755)
             processes.append(subprocess.Popen([str(binary)], env={**hermetic_env()}))
-        # posix_spawn can return before ps observes the new executable. All three
+        # posix_spawn can return before the kernel reports the new executable. All three
         # identities must be visible, including the unrelated estate we exclude.
         deadline = time.monotonic() + 5
         expected_paths = dict(zip((p.pid for p in processes),
                                   (p.resolve() for p in (primary, default, foreign))))
         while True:
-            observed = {}
-            snapshot = subprocess.run(['ps', '-p', ','.join(map(str, expected_paths)), '-o', 'pid=,comm='],
-                                      capture_output=True, text=True, env={**hermetic_env()})
-            for line in snapshot.stdout.splitlines():
-                pid, command = line.strip().split(None, 1)
-                native = Path('/proc') / pid / 'exe'
-                observed[int(pid)] = native.resolve() if native.exists() else Path(command).resolve()
+            observed = {pid: Path(path).resolve() for pid in expected_paths
+                        if (path := _runner._proc.executable(pid))}
             states = [p.poll() for p in processes]
             assert all(state is None for state in states), ('native fixture exited', states, observed)
             if observed == expected_paths:
                 break
             assert time.monotonic() < deadline, ('native fixture not ready', expected_paths, observed)
             time.sleep(0.02)
-        native_run, counted_snapshot = subprocess.run, []
-        def native_ps(*args, **kwargs):
-            result = native_run(*args, **kwargs)
-            counted_snapshot.extend(line for line in result.stdout.splitlines()
-                                    if line.strip().split(None, 1)[0] in {str(p.pid) for p in processes})
-            return result
-        with patch.dict(os.environ, chosen, clear=True), patch.object(_runner.subprocess, 'run', native_ps):
+        with patch.dict(os.environ, chosen, clear=True):
             count = _runner.running_count(code_root)
-            while count != 2 and time.monotonic() < deadline:
-                states = [p.poll() for p in processes]
-                assert all(state is None for state in states), ('native fixture exited', states, counted_snapshot)
-                time.sleep(0.02)
-                counted_snapshot.clear()
+            assert count == 2, (count, expected_paths)
+            if sys.platform == 'darwin':
+                # A removed image has no kernel path left; argv[0] still counts it.
+                primary.unlink()
                 count = _runner.running_count(code_root)
-            assert count == 2, (count, expected_paths, counted_snapshot)
+                assert count == 2, ('unlinked image', count, expected_paths)
     finally:
         for process in processes:
             if process.poll() is None:
@@ -203,7 +193,7 @@ with scratch_dir(prefix='runner-selection-') as raw:
     # run-spec forwards the chosen path through an actual fake binary.
     (code_root / 'ops/bin').mkdir(parents=True)
     for name in ('run-spec', 'run-api', '_api_run.py', '_estate_io.py', '_env_policy.py',
-                 '_node_env.py', '_roots.py', '_sandbox_policy.py', '_runner.py'):
+                 '_node_env.py', '_roots.py', '_sandbox_policy.py', '_runner.py', '_proc.py'):
         shutil.copy2(CODE_ROOT / 'ops/bin' / name, code_root / 'ops/bin' / name)
     (code_root / 'specs').mkdir()
     (code_root / 'specs/fx.yaml').write_text('id: fx\ntasks: [tasks/fx]\ntrials: 1\nhypothesis: fixture-1981 fixture\n')

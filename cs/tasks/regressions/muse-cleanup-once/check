@@ -70,6 +70,7 @@ with ExitStack() as stack:
         lib.proc_signal_with_audittoken.side_effect = deny_audit_token
         mock(supervisor, 'responsible_pid', return_value=os.getpid())
         mock(supervisor, '_pid_identity', return_value=100)
+        mock(supervisor, '_darwin_pids', return_value=[])
         mock(supervisor, 'owned_pids', side_effect=owned)
     else:
         mock(identity.platform, 'system', return_value='Linux')

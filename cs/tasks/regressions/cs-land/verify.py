@@ -65,9 +65,17 @@ repos.write_text(json.dumps({"demo": {"path": str(main), "land_check": "host",
                                       "gate_timeout_s": 30}}))
 sys.path.insert(0, str(KIT / "ops/bin"))
 import _lanes  # noqa: E402
+import _proc  # noqa: E402
 expect(_lanes.repo_config("demo")["land_check"] == "host", "explicit host selects host mode")
-expect(_lanes.repo_config("demo", repos={"demo": str(main)})["land_check"] == "sandbox",
-       "a repo without a setting defaults to sandbox mode")
+expect(_lanes.repo_config("demo", repos={"demo": str(main)})["land_check"] == "host",
+       "a repo without a setting defaults to host mode")
+for invalid in ("", "none", None):
+    try:
+        _lanes.repo_config("demo", repos={"demo": {"path": str(main), "land_check": invalid}})
+    except _lanes.LaneError as error:
+        expect("land_check must be host or sandbox" in str(error), "an invalid land_check names the choices", error)
+    else:
+        expect(False, "an invalid land_check is refused", invalid)
 
 lane = Path(_lanes.ensure_lane(_lanes.repo_config("demo"), "slow")["path"])
 (lane / "slow.txt").write_text("slow\n")
@@ -172,6 +180,17 @@ expect(rc == 1 and result.get("stage") == "gate" and state(main) == before
        and (main / "assets").is_dir() and not list((main / "assets").iterdir()),
        "red host merge restores an owner's pre-existing empty directory", result)
 
+del cfg["demo"]["land_check"]
+cfg["demo"]["gate"] = 'test "$PWD" -ef "%s"' % main  # only the host check runs in the main checkout
+repos.write_text(json.dumps(cfg))
+lane = Path(_lanes.ensure_lane(_lanes.repo_config("demo"), "unset")["path"])
+(lane / "unset").write_text("candidate\n")
+_lanes.commit_lane(lane, "unset", main=main, lane="unset")
+rc, result = _lanes.land("demo", "unset")
+expect(rc == 0 and result.get("gate", {}).get("command") == cfg["demo"]["gate"]
+       and "mode" not in result["gate"] and (main / "unset").is_file(),
+       "a repo with no land_check key lands with the host check", result)
+
 lane = Path(_lanes.ensure_lane(_lanes.repo_config("demo"), "isolated")["path"])
 (lane / "candidate").write_text("candidate\n")
 _lanes.commit_lane(lane, "candidate", main=main, lane="isolated")
@@ -186,6 +205,8 @@ import _land_host_probes  # noqa: E402
 toolchains = patch.multiple(_land_check._toolchains, discover_path_dirs=lambda **_: (),
                            discover=lambda **_: (), discover_sandbox_links=lambda **_: ())
 toolchains.start()
+# The land TMPDIR stays in the fixture: an outer land sandbox denies /private/tmp (py-core-units covers the length).
+patch.multiple(_land_check, tmpdir_parent=lambda: str(tmp), TMPDIR_LIMIT=1024).start()
 
 estate = fixture_home / ".contextstack"
 probe_file = estate / "config/land-host-probes.json"
@@ -289,10 +310,8 @@ with patch.object(_land_check, "sys", SimpleNamespace(platform="darwin")), \
         repos.write_text(json.dumps(cfg))
         rc, result = _lanes.land("demo", "isolated", state=state_dir)
         daemon_pid = pid_file.read_text().strip() if pid_file.exists() else ""
-        daemon = subprocess.run(["ps", "-o", "stat=", "-p", daemon_pid],
-                                capture_output=True, text=True) if daemon_pid else None
-        expect(rc == 1 and result.get("stage") == "gate" and daemon is not None
-               and (daemon.returncode == 1 or daemon.stdout.lstrip().startswith("Z")),
+        expect(rc == 1 and result.get("stage") == "gate" and daemon_pid
+               and _proc.info(int(daemon_pid)) is None,  # gone, or an unreaped zombie
                "sandbox gate sweeps descendants that leave its process group", result)
         stale = scratch_root / "land-stale"
         stale.mkdir(parents=True)
@@ -355,6 +374,11 @@ with patch.object(_land_check, "sys", SimpleNamespace(platform="darwin")), \
             rc, result = _lanes.land("demo", "sandbox-change", allow_agent_config=True)
             expect(rc == 2 and "invalid or missing owner probe list" in result.get("reason", ""),
                    "missing or invalid probe list fails closed", result)
+        outdated = json.dumps({**probe_policy, "trigger_paths": probe_policy["trigger_paths"][1:]})
+        probe_file.write_text(outdated)
+        rc, result = _lanes.land("demo", "sandbox-change", allow_agent_config=True)
+        expect(rc == 2 and "missing required trigger paths" in result.get("reason", "")
+               and probe_file.read_text() == outdated, "landing refuses an outdated probe list and never writes it", result)
         probe_file.write_text(json.dumps(probe_policy))
         rc, result = _lanes.land("demo", "sandbox-change", allow_agent_config=True)
         expect(rc == 2 and "needs owner host probes" in result.get("reason", ""),

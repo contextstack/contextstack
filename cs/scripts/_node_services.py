@@ -162,7 +162,9 @@ def director_rs_service(rec):
 def client_web_service(rec):
     app = CURRENT / CLIENT_WEB
     php = rec["client_web_php"]
-    args = [php, "-S", rec["serve_client_web"], "-t", str(app / "public"),
+    # opcache's lock file defaults to /tmp, and php dies at startup where it cannot write there.
+    args = [php, "-d", "opcache.lockfile_path=%s" % (CLIENT_WEB_STATE / "tmp"),
+            "-S", rec["serve_client_web"], "-t", str(app / "public"),
             str(app / "vendor/laravel/framework/src/Illuminate/Foundation/resources/server.php")]
     system_path = LINUX_SYSTEM_PATH if host_platform() == "linux" else SYSTEM_PATH
     env = {"PATH": "%s:%s" % (os.path.dirname(php), system_path), "LANG": "en_US.UTF-8",
@@ -304,10 +306,12 @@ def _fake_home():
 def launchctl(*args, timeout=None):
     """launchctl from PATH. The system one only for this account's own HOME: plists under a fake HOME (a test, a
     dry run) must never reach the real gui domain, where they would bootstrap or restart real jobs."""
-    found = shutil.which("launchctl") or "launchctl"
-    if os.path.realpath(found) == "/bin/launchctl" and _fake_home():
+    # which() finds nothing where a sandbox refuses to execute launchctl: under a fake HOME that is refused too.
+    found = shutil.which("launchctl")
+    if (found is None or os.path.realpath(found) == "/bin/launchctl") and _fake_home():
         raise Refused("HOME %s is not this account's home: refusing the real launchctl (pass --no-load, or put a "
                       "launchctl shim first on PATH)" % HOME)
+    found = found or "launchctl"
     if timeout is None:
         return subprocess.run([found, *args], capture_output=True, text=True)
     try:

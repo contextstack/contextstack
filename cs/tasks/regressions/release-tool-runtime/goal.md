@@ -1,3 +1,6 @@
+---
+host_only: runs installed tools inside cs-sandbox; a nested sandbox-exec is refused in the sandboxed land check
+---
 # release-tool-runtime
 
 The first Director job on the installed node workstation (2026-11-11,

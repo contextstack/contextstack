@@ -27,6 +27,48 @@ fn renders_land_check() -> std::io::Result<()> {
     Ok(())
 }
 
+/// The profile starts from `(allow default)`, so process-info needs an explicit deny.
+/// `renders_land_check` ties the golden file to the renderer.
+#[test]
+fn limits_process_info_to_the_same_sandbox() {
+    let rules: Vec<_> = include_str!("fixtures/land-check.sb")
+        .lines()
+        .filter(|line| line.contains("process-info"))
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            "(deny process-info*)",
+            "(allow process-info* (target same-sandbox))",
+            "(allow process-info-listpids)"
+        ]
+    );
+}
+
+/// A setuid binary such as /bin/ps could only run by leaving the sandbox.
+#[test]
+fn never_runs_anything_outside_the_sandbox() {
+    let profile = include_str!("fixtures/land-check.sb");
+    assert!(!profile.contains("no-sandbox"));
+    assert!(!profile.contains("no-profile"));
+}
+
+#[test]
+fn allows_hard_links_only_in_tmpdir_and_scratch() {
+    let rules: Vec<_> = include_str!("fixtures/land-check.sb")
+        .lines()
+        .filter(|line| line.contains("file-link"))
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            "(deny file-write* file-link)",
+            r#"(allow file-link (subpath "/private/tmp/csl-fixture"))"#,
+            r#"(allow file-link (subpath "/private/tmp/land-run/scratch"))"#,
+        ]
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn refuses_overlapping_write_grants() -> std::io::Result<()> {
@@ -43,6 +85,16 @@ fn refuses_overlapping_write_grants() -> std::io::Result<()> {
         ("/private/tmp/land-run/target", "/Users/check-owner/.rustup"),
         ("/Users/check-owner/land", "/Users/check-owner"),
         ("/private/var/folders/zz/land/T", "/private/var/folders"),
+        ("/private/tmp/csl-fixture", "/private/tmp"),
+        ("/private/tmp/csl-fixture", "/private/tmp/land-run/tmp"),
+        (
+            "/private/tmp/csl-fixture",
+            "/private/tmp/csl-fixture/nested",
+        ),
+        (
+            "/private/tmp/csl-fixture",
+            "/private/tmp/csl-name-over-the-limit",
+        ),
     ] {
         use std::io::Write;
         let mut request = tempfile::NamedTempFile::new()?;

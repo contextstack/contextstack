@@ -3,13 +3,16 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+import time
 from contextlib import contextmanager
+from itertools import groupby
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from urllib.parse import quote, quote_plus
 
 import _toolchains
@@ -19,8 +22,15 @@ SEATBELT = "/usr/bin/sandbox-exec"
 KIT = Path(__file__).resolve().parents[2]
 SEATBELT_PROBE = KIT / "policy/seatbelt-probe.sb"
 LINUX_BWRAP_PATH = "/usr/bin:/usr/local/bin"
-KILL_SWITCH = 'set "land_check": "host" for the repo in %s to use the owner kill switch'
+KILL_SWITCH = 'set "land_check": "host" (the default) for the repo in %s to run its check on the host'
 FLUX_HOST = "composer.fluxui.dev"
+# macOS caps a Unix socket path at 104 bytes; this leaves over 70 for the names checks bind.
+TMPDIR_LIMIT = 32
+KEPT_LOG_BYTES = 4 * 1024 * 1024
+KEPT_LOG_COUNT = 100
+# "\berror" leaves out dependency names such as thiserror.
+ERROR_LINE = re.compile(r"\berror|Error|ERROR|ERR!|\[plugin|Caused by:|\b[Ff]ailed|ENOTFOUND|EPERM")
+STACK_FRAME = re.compile(r"at .*(?::\d+:\d+|<anonymous>|\bnative|\bindex \d+)\)?(?: \{)?$")
 
 
 def sandbox_readiness(estate, *, platform=None):
@@ -94,13 +104,19 @@ def tool_environment():
 
 
 def error_tail(output):
-    lines = [line.strip() for line in output.splitlines() if line.strip()]
-    # Registry and proxy diagnostics can embed credentials in URLs.
-    return re.sub(r"\b(?:https?|socks5h?)://[^\s<>]+", "[redacted URL]", "\n".join(lines[-8:]))[-1000:]
+    """The first error lines and the last few, with stack frames collapsed: at most 12 lines of 240."""
+    # Registry and proxy diagnostics can embed credentials in URLs. Redact before truncating.
+    output = re.sub(r"\b(?:https?|socks5h?)://[^\s<>]+", "[redacted URL]", output)
+    lines = []
+    for is_frame, group in groupby(filter(None, map(str.strip, output.splitlines())),
+                                   lambda line: bool(STACK_FRAME.match(line))):
+        lines.extend(["… %d stack frames …" % len(list(group))] if is_frame else group)
+    errors = [index for index, line in enumerate(lines) if ERROR_LINE.search(line)][:8]
+    return "\n".join(lines[index][:240] for index in sorted({*errors, *range(len(lines))[-4:]}))
 
 
-def prep(run, argv, cwd, env, record, *, error_detail=error_tail):
-    entry = {"command": " ".join(argv[:2]), "status": "started"}
+def prep(run, argv, cwd, env, record, *, command=None, error_detail=error_tail):
+    entry = {"command": command or " ".join(argv[:2]), "status": "started"}
     record.append(entry)
     rc, output = run(argv, cwd, env)
     entry["status"] = rc
@@ -114,7 +130,7 @@ def copy_cache(source, destination):
     subprocess.run(["/bin/cp", flags, str(source), str(destination)], check=True, stdin=subprocess.DEVNULL)
 
 
-def npm_dependencies(worktree, run, scratch, env, record, relative="cs/tools/defuddle"):
+def npm_dependencies(worktree, run, scratch, env, record, relative="cs/tools/defuddle", npm="npm"):
     project = worktree / relative
     if project.resolve() != project:
         raise RuntimeError("defuddle project path must not traverse a symlink")
@@ -137,17 +153,26 @@ def npm_dependencies(worktree, run, scratch, env, record, relative="cs/tools/def
         raise RuntimeError("expected npm lockfile version 3 and a package manifest")
     dependency_keys = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
     version_range = r"[\d*^~<>=xX|. +\-]+[\w.*^~<>=| +\-]*"
-    registry_spec = re.compile(r"(?:npm:(?:@[\w.-]+/)?[\w.-]+@)?" + version_range)
+    # npm reads a leading dot or an archive suffix as a local path.
+    not_path = r"(?!\.|.*\.(?i:tgz|tar|tar\.gz)$)"
+    registry_spec = re.compile(r"(?:npm:(?:@[\w.-]+/)?[\w.-]+@)?" + not_path + version_range)
+
+    def check_specs(specs, nested=False):
+        if not isinstance(specs, dict):
+            raise RuntimeError("npm dependencies must use registry version ranges")
+        for spec in specs.values():
+            if nested and isinstance(spec, dict):
+                check_specs(spec, nested)
+            elif not isinstance(spec, str) or not registry_spec.fullmatch(spec):
+                raise RuntimeError("npm dependencies must use registry version ranges")
+
     for package in [manifest_data, *packages.values()]:
         if not isinstance(package, dict):
             raise RuntimeError("invalid npm dependency entry")
         for key in dependency_keys:
-            specs = package.get(key, {})
-            if not isinstance(specs, dict) or any(
-                not isinstance(spec, str) or not registry_spec.fullmatch(spec)
-                for spec in specs.values()
-            ):
-                raise RuntimeError("npm dependencies must use registry version ranges")
+            check_specs(package.get(key, {}))
+    check_specs(manifest_data.get("overrides", {}), nested=True)
+    check_specs(manifest_data.get("resolutions", {}))
     for name, spec in packages.items():
         if not name:
             continue
@@ -156,17 +181,20 @@ def npm_dependencies(worktree, run, scratch, env, record, relative="cs/tools/def
             or spec.get("inBundle") is True and "resolved" not in spec and "/node_modules/" in name
         ):
             raise RuntimeError("npm dependencies must be pinned registry tarballs or bundled packages")
-    # npm only needs package identity and dependency specs. Omit executable and
-    # project-discovery settings such as scripts, workspaces and overrides.
+    # npm only needs package identity and dependency specs, including the version
+    # overrides it resolved the lock with. Omit executable and project-discovery
+    # settings such as scripts and workspaces.
     install_keys = ("name", "version", *dependency_keys)
-    (staging / manifest.name).write_text(json.dumps({k: manifest_data[k] for k in install_keys if k in manifest_data}))
+    manifest_keys = (*install_keys, "overrides", "resolutions")
+    (staging / manifest.name).write_text(json.dumps({k: manifest_data[k] for k in manifest_keys if k in manifest_data}))
     (staging / lock.name).write_text(json.dumps({k: lock_data[k] for k in (*install_keys, "lockfileVersion",
                                                                         "requires", "packages") if k in lock_data}))
     # npm refuses to load one file as both user and global config, so each gets its own empty file.
     user_rc, global_rc = scratch / "npmrc-user", scratch / "npmrc-global"
     user_rc.write_text(""); global_rc.write_text("")
-    prep(run, ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund",
-               "--userconfig=%s" % user_rc, "--globalconfig=%s" % global_rc], staging, env, record)
+    prep(run, [npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund",
+               "--userconfig=%s" % user_rc, "--globalconfig=%s" % global_rc], staging, env, record,
+         command="npm ci")
     (staging / "node_modules").rename(modules)
 
 
@@ -353,25 +381,82 @@ def composer_dependencies(main, worktree, scratch, env, run, record):
     return True
 
 
+def npm_path(node, path):
+    """PATH for npm: `env node` finds the resolved node first, without passing through its shortcuts."""
+    binary = Path(node["node"] or "")
+    if binary.name != "node" or shutil.which("node", path=path) == str(binary):
+        return path
+    return os.pathsep.join((str(binary.parent), path))
+
+
+def web_build_command(node, path):
+    """The offline asset build, using the npm and node the pre-fetch used."""
+    pinned = npm_path(node, path)
+    prefix = "PATH=%s " % shlex.quote(pinned) if pinned != path else ""
+    return "cd clients/web && %s%s run build" % (prefix, shlex.quote(node["npm"] or "npm"))
+
+
 def prepare_dependencies(main, worktree, target, scratch, home, env, run, record):
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_OPTIONAL_LOCKS="0")
     env["PATH"] = os.pathsep.join((*_toolchains.discover_path_dirs(land=True), env["PATH"]))
+    # Resolved from the final land PATH: another install may shadow the configured one.
+    node = _toolchains.node_toolchain(env["PATH"])
+    if node["prefixes"]:
+        record.append({"command": "node toolchain", "status": 0,
+                       **{key: node[key] for key in ("node", "npm", "prefixes")}})
     cargo_dependencies(worktree, target, scratch, env, run, record)
     python_dependencies(worktree, scratch, env, run, record)
-    npm_env = {**env, "npm_config_cache": str(home / ".npm")}
-    npm_dependencies(worktree, run, scratch, npm_env, record)
+    npm_env = {**env, "PATH": npm_path(node, env["PATH"]), "npm_config_cache": str(home / ".npm")}
+    npm = node["npm"] or "npm"
+    npm_dependencies(worktree, run, scratch, npm_env, record, npm=npm)
     web_build = composer_dependencies(main, worktree, scratch, env, run, record)
     if web_build:
-        npm_dependencies(worktree, run, scratch, npm_env, record, "clients/web")
+        npm_dependencies(worktree, run, scratch, npm_env, record, "clients/web", npm)
     env.update(npm_config_cache=npm_env["npm_config_cache"], npm_config_offline="true",
                COMPOSER_DISABLE_NETWORK="1")
-    return _toolchains.discover(land=True), web_build
+    return tuple(dict.fromkeys((*_toolchains.discover(land=True), *node["roots"]))), web_build, node
 
 
 def land_scratch(state, common):
     # Different repositories can land concurrently under the same state root.
     key = hashlib.sha256(os.fsencode(common)).hexdigest()
-    return (state / "land-check").resolve() / key
+    return (state / "land-check").resolve() / key[:16]
+
+
+def tmpdir_parent():
+    return "/private/tmp" if sys.platform == "darwin" else "/tmp"
+
+
+def validate_land_tmpdir(path):
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        problem = "must not be a symlink"
+    elif not stat.S_ISDIR(info.st_mode):
+        problem = "must be a directory"
+    elif info.st_uid != os.getuid():
+        problem = "must be owned by the current user"
+    elif stat.S_IMODE(info.st_mode) != 0o700:
+        problem = "must have mode 0700"
+    elif len(os.fsencode(path)) > TMPDIR_LIMIT:
+        problem = "is over %d bytes, too long for Unix socket names" % TMPDIR_LIMIT
+    else:
+        return
+    raise RuntimeError("land-check TMPDIR %s: %s" % (problem, path))
+
+
+@contextmanager
+def land_tmpdir():
+    """A short private TMPDIR for the sandboxed check, removed however the land ends."""
+    holder = tempfile.TemporaryDirectory(prefix="csl-", dir=tmpdir_parent())
+    path = Path(holder.name)
+    try:
+        validate_land_tmpdir(path)
+        yield path
+    finally:
+        # The check can replace its own TMPDIR: remove a link itself, never what it names.
+        if path.is_symlink():
+            path.unlink()
+        holder.cleanup()
 
 
 def clean_stale_land(main, common, scratch, git, out):
@@ -419,9 +504,11 @@ def sandbox_gate(main, common, before, tree, scratch_root, estate, git, out, run
     if sys.platform == "darwin":
         darwin_temp = Path(subprocess.check_output(
             ["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], text=True).strip()).resolve()
-    validate_land_scratch(scratch_root, main, common, binary, *((darwin_temp.parent,) if darwin_temp else ()))
+    protected = (main, common, binary, *((darwin_temp.parent,) if darwin_temp else ()))
+    validate_land_scratch(scratch_root, *protected)
     scratch_root.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix="land-", dir=scratch_root) as tmp:
+    with tempfile.TemporaryDirectory(prefix="land-", dir=scratch_root) as tmp, land_tmpdir() as tmpdir:
+        validate_land_scratch(tmpdir, *protected)
         root = Path(tmp)
         target = root / "target"
         target.mkdir()
@@ -429,23 +516,25 @@ def sandbox_gate(main, common, before, tree, scratch_root, estate, git, out, run
         with detached_checkout(main, before, tree, root / "wt", git, out) as worktree:
             pointer = (worktree / ".git").read_bytes()
             env = tool_environment()
-            run_tmp, home, tmpdir, scratch = (root / name for name in ("run", "run/home", "run/tmp", "run/scratch"))
-            for path in (run_tmp, home, tmpdir, scratch):
+            run_tmp, home, scratch = (root / name for name in ("run", "run/home", "run/scratch"))
+            keep = scratch / "check-failed"
+            for path in (run_tmp, home, scratch, keep):
                 path.mkdir()
-            env.update(HOME=str(home), TMPDIR=str(tmpdir), CARGO_TARGET_DIR=str(target), CS_SANDBOXED_LAND_CHECK="1")
+            env.update(HOME=str(home), TMPDIR=str(tmpdir), CARGO_TARGET_DIR=str(target), CS_SANDBOXED_LAND_CHECK="1",
+                       CS_CHECK_KEEP_DIR=str(keep))
             if darwin_temp:
                 for variable, name in (("DARWIN_USER_TEMP_DIR", "T"), ("DARWIN_USER_CACHE_DIR", "C"),
                                        ("XDG_CACHE_HOME", "xdg-cache")):
                     private = scratch / name
                     private.mkdir()
                     env[variable] = str(private)
-            toolchains, web_build = prepare_dependencies(main, worktree, target, scratch, home, env, run, record)
+            toolchains, web_build, node = prepare_dependencies(main, worktree, target, scratch, home, env, run, record)
             request = land_check_request(
                 root=estate, home=Path.home(), main_checkout=main, worktree=worktree,
                 run_tmp=run_tmp, cargo_target_dir=target, tmpdir=tmpdir, scratch=scratch,
                 darwin_user_temp=darwin_temp, cache_dirs=(home,), toolchain_roots=toolchains,
                 ssh_auth_sock=os.environ.get("SSH_AUTH_SOCK"),
-                toolchain_links=_toolchains.discover_sandbox_links(land=True), git_dir=common,
+                toolchain_links=(*_toolchains.discover_sandbox_links(land=True), *node["links"]), git_dir=common,
                 readonly_dirs=(worktree / "clients/web/vendor",) if web_build else ())
             if darwin_temp:
                 profile = root / "seatbelt.sb"
@@ -454,11 +543,35 @@ def sandbox_gate(main, common, before, tree, scratch_root, estate, git, out, run
             else:
                 argv = linux_gate_command(binary, request)
             if web_build:
-                rc, output = run([*argv, "cd clients/web && npm run build"], worktree, env)
+                rc, output = run([*argv, web_build_command(node, env["PATH"])], worktree, env)
                 if rc:
                     raise RuntimeError("offline client-web asset build failed (%s): %s" % (rc, error_tail(output)))
             yield (worktree, argv, env,
                    host_only_regressions(worktree), pointer)
+
+
+def keep_failure_logs(keep, scratch_root, output):
+    """Save a red gate output and its kept rule logs under the state logs, which outlive the land.
+
+    Returns the durable directory and the output naming it. The candidate could write KEEP: no link is
+    followed, and only regular single-link files are read, each up to its last KEPT_LOG_BYTES.
+    """
+    logs = scratch_root.parent.parent / "logs/land-check"
+    logs.mkdir(mode=0o700, parents=True, exist_ok=True)
+    durable = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-", time.gmtime()), dir=logs))
+    (durable / "gate.log").write_text(output.replace(str(keep), str(durable)), errors="replace")
+    if not keep.is_symlink() and keep.is_dir() and keep.resolve() == keep:
+        for source in sorted(keep.glob("check-failed-*.log"))[:KEPT_LOG_COUNT]:
+            try:
+                fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError:
+                continue
+            with os.fdopen(fd, "rb") as handle:
+                info = os.fstat(fd)
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    handle.seek(max(0, info.st_size - KEPT_LOG_BYTES))
+                    (durable / source.name).write_bytes(handle.read(KEPT_LOG_BYTES))
+    return durable, output.replace(str(keep), str(durable))
 
 
 def validate_land_scratch(scratch, *protected_paths):

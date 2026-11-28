@@ -43,9 +43,9 @@ class LandReadinessTest(unittest.TestCase):
                 self.assertEqual(mac["sandboxed land check"]["detail"], "Seatbelt ready")
                 self.assertFalse(mac["land check owner probe list"]["ok"])
                 self.assertIn("invalid or missing", mac["land check owner probe list"]["detail"])
-                self.assertIn('"land_check": "host"', mac["land check owner kill switch"]["detail"])
+                self.assertIn('"land_check": "host"', mac["land check host mode"]["detail"])
                 self.assertEqual([mac["land check repo " + name]["detail"]
-                                  for name in ("default", "explicit", "legacy")], ["sandbox", "sandbox", "host"])
+                                  for name in ("default", "explicit", "legacy")], ["host", "sandbox", "host"])
                 owner_list = config / "land-host-probes.json"
                 owner_list.touch()
                 linux = self.findings(cli, "linux")

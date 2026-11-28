@@ -144,6 +144,9 @@ hypothesis: "fixture-000: turn boundary"
         row, = actual["rows"]
         self.assertEqual(row["tool_calls"], 2)
         body = actual["requests"][-1]["body"]
+        shell = next(m["content"] for m in body["messages"] if m.get("tool_call_id") == "exec")
+        if _harness.exec_refusal.REFUSAL in shell and _harness.exec_refusal.cannot_nest():
+            self.skipTest("exec refused inside this broader outer sandbox")
         result = next(m["content"] for m in body["messages"]
                       if m.get("tool_call_id") == "run_check")
         self.assertIn("Check exit code: 7.", result)

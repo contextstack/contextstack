@@ -39,6 +39,12 @@ with scratch_dir(prefix="cli-machine-finisher-") as tmp:
     for name in ("capture-stimulus", "publish-evidence", "harvest", "finalize-run", "machine-finish"):
         shutil.copy2(CS / "ops/bin" / name, ops / name)
     stage_native_runtime(ops)
+    # Grading makes its short scratch directly in /tmp, which a confining outer sandbox (the land check) denies.
+    # Only the fixture copy moves it under this check's own TMPDIR; the verdicts under test do not depend on it.
+    finisher = ops / "_machine_finish.py"
+    source = finisher.read_text()
+    assert source.count('"/tmp"') == 3, "grading scratch parents moved"
+    finisher.write_text(source.replace('"/tmp"', repr(str(root))))
     (code / "ESTATE").write_text("fixture\n")
     (code / "config/repos.json").write_text(json.dumps({"demo": str(repo)}))
     (home / ".gitconfig").write_text("[user]\nname = Fixture\nemail = fixture@example.test\n")

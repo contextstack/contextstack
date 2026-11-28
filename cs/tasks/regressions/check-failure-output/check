@@ -3,9 +3,12 @@ import os
 import subprocess
 from pathlib import Path
 import sys
+import time
 sys.path.insert(0, str(next(p / "tasks/regressions/_lib" for p in Path(__file__).resolve().parents if (p / "tasks/regressions/_lib").is_dir())))  # frozen copies too
 from scratch import scratch_dir
 from hermetic_env import hermetic_env
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+from check_timeout import timeout
 root=Path(__file__).resolve().parents[3]
 source = (root / "scripts/check").read_text()
 begin = "# BEGIN background check harness\n"
@@ -20,6 +23,48 @@ with scratch_dir(prefix="check-failure-output-") as raw:
     grep.write_text('#!/bin/sh\nif [ "$1" = -rlE ]; then echo synthetic-shared-scratch; else exec /usr/bin/grep "$@"; fi\n')
     grep.chmod(0o755)
     env = {**hermetic_env(), 'TMPDIR': raw, 'PATH': raw + os.pathsep + os.environ['PATH']}
+    for name in ('RULE_TIMEOUT_S', 'CHECK_RULE_TIMEOUT_S', 'CS_SANDBOXED_LAND_CHECK', 'CS_CHECK_KEEP_DIR'):
+        env.pop(name, None)
+    # The extracted harness finds its rule runner under the directory it starts in.
+    (tmp / 'scripts').mkdir()
+    for name in ('check_rule.py', 'check_host_probe.py'):
+        (tmp / 'scripts' / name).symlink_to(root / 'scripts' / name)
+    # Under the sandboxed land flag a host probe (listed, or host_only: in its goal) is skipped and uncovered by
+    # every runner, never covered or passed; without the flag it runs. Other rules run either way.
+    (tmp / 'policy').mkdir()
+    (tmp / 'policy/land-host-probes.json').write_text('{"probes": {"listed": ["--darwin-probe"]}}')
+    for name, front in (('listed', ''), ('declared', '---\nhost_only: needs the host\n---\n'), ('plain', '')):
+        regression = tmp / 'tasks/regressions' / name
+        regression.mkdir(parents=True)
+        (regression / 'goal.md').write_text(front + '# fixture\n')
+        (regression / 'check').write_text('#!/bin/sh\necho ran >> %s.ran\n' % name)
+        (regression / 'check').chmod(0o755)
+    for runner in ('bg_rule', 'fg_rule', 'timed_rule'):
+        for flag in ('1', ''):
+            for name in ('listed', 'declared', 'plain'):
+                (tmp / (name + '.ran')).unlink(missing_ok=True)
+            probe = "".join("\n%s %s-guard tasks/regressions/%s/check" % (runner, name, name)
+                            for name in ('listed', 'declared', 'plain')) + '\nwait_rules\nexit "$fail"\n'
+            r = subprocess.run(['bash', '-c', body + probe], text=True, capture_output=True,
+                               env={**env, 'CS_SANDBOXED_LAND_CHECK': flag}, cwd=tmp, timeout=timeout(30))
+            assert r.returncode == 0, (runner, flag, r.stdout, r.stderr)
+            lines = r.stdout.splitlines()
+            assert (tmp / 'plain.ran').exists(), (runner, flag, r.stdout)
+            for name in ('listed', 'declared'):
+                assert (tmp / (name + '.ran')).exists() == (not flag), (runner, flag, name, r.stdout)
+                for line in ('check: skipped (host probe, runs after the gate): ', 'check: host-only uncovered: '):
+                    assert (line + name in lines) == bool(flag), (runner, flag, name, r.stdout)
+            if flag:
+                assert 'host-only covered' not in r.stdout and 'plain' not in r.stdout, r.stdout
+    # A failed rule log goes to the land keep directory under the flag only.
+    keep = tmp / 'keep'
+    keep.mkdir()
+    for flag in ('1', ''):
+        r = subprocess.run(['bash', '-c', body + '\nbg_rule keep-guard false\nwait_rules\nexit "$fail"\n'], text=True,
+                           capture_output=True, cwd=tmp,
+                           env={**env, 'CS_SANDBOXED_LAND_CHECK': flag, 'CS_CHECK_KEEP_DIR': str(keep)})
+        kept = Path(r.stdout.split('check: FAIL output kept: ', 1)[1].splitlines()[0])
+        assert kept.parent == (keep if flag else tmp) and kept.is_file(), (flag, r.stdout)
     for status in (0,7):
         probe="\nbg_rule diagnostic-guard bash -c 'echo synthetic-stdout; echo synthetic-traceback >&2; exit %d'\nwait_rules\nexit \"$fail\"\n" % status
         r=subprocess.run(['bash','-c',body+probe],text=True,capture_output=True,env=env,cwd=tmp)
@@ -27,4 +72,48 @@ with scratch_dir(prefix="check-failure-output-") as raw:
         if status:
             assert all(x in r.stdout for x in ('check: FAIL — diagnostic-guard','synthetic-stdout','synthetic-traceback')),r.stdout
         else:assert not r.stdout and not r.stderr,(r.stdout,r.stderr)
-print('check: failed background checks retain diagnostics; successful checks stay quiet')
+    # A rule past its limit is red, and nothing in its process group survives, not even a child ignoring TERM.
+    hang = "sh -c 'trap \"\" TERM; echo $$ > group; sleep 300 & wait'"
+    for runner in ('bg_rule', 'fg_rule'):
+        (tmp / 'group').unlink(missing_ok=True)
+        probe = "\n%s hang-guard %s\nwait_rules\nexit \"$fail\"\n" % (runner, hang)
+        r = subprocess.run(['bash', '-c', body + probe], text=True, capture_output=True,
+                           env={**env, 'CHECK_RULE_TIMEOUT_S': '1'}, cwd=tmp, timeout=timeout(30))
+        assert r.returncode == 1, (r.returncode, r.stdout, r.stderr)
+        assert 'check: FAIL — hang-guard: timed out after 1 s' in r.stdout, (r.stdout, r.stderr)
+        assert r.stdout.count('check: FAIL — ') == 1, r.stdout
+        group = int((tmp / 'group').read_text())
+        deadline = time.monotonic() + timeout(5)
+        while True:
+            try:
+                os.killpg(group, 0)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                pass  # macOS: only unreaped zombies remain
+            assert time.monotonic() < deadline, 'timed-out rule left process group %d alive' % group
+            time.sleep(0.05)
+        # A rule's own limit overrides the default; within it the verdict is the command's.
+        for status in (0, 124):
+            probe = "\nRULE_TIMEOUT_S=60 %s own-limit sh -c 'sleep 2; exit %d'\nwait_rules\nexit \"$fail\"\n" % (
+                runner, status)
+            r = subprocess.run(['bash', '-c', body + probe], text=True, capture_output=True,
+                               env={**env, 'CHECK_RULE_TIMEOUT_S': '1'}, cwd=tmp, timeout=timeout(30))
+            assert r.returncode == (1 if status else 0), (runner, r.returncode, r.stdout, r.stderr)
+            assert 'timed out' not in r.stdout, r.stdout
+            assert ('check: FAIL — own-limit' in r.stdout) == bool(status), r.stdout
+    # No temp file means no way to record a verdict: the rule fails and is never run unrecorded.
+    shim = tmp / 'mktemp'
+    shim.write_text('#!/bin/sh\nexit 1\n')
+    shim.chmod(0o755)
+    probe = "\nbg_rule temp-guard touch ran\nwait_rules\nexit \"$fail\"\n"
+    r = subprocess.run(['bash', '-c', body + probe], text=True, capture_output=True, env=env, cwd=tmp)
+    assert r.returncode == 1, (r.returncode, r.stdout, r.stderr)
+    assert 'check: FAIL — temp-guard: could not create a temp file' in r.stdout, (r.stdout, r.stderr)
+    assert not (tmp / 'ran').exists()
+    r = subprocess.run(['bash', '-c', body + "\nfg_rule temp-guard touch ran\nexit \"$fail\"\n"],
+                       text=True, capture_output=True, env=env, cwd=tmp)
+    assert r.returncode == 1, (r.returncode, r.stdout, r.stderr)
+    assert 'check: FAIL — temp-guard: could not create a temp file' in r.stdout, (r.stdout, r.stderr)
+    assert not (tmp / 'ran').exists()
+print('check: failed background checks retain diagnostics; successful checks stay quiet; no temp file is red; a rule past its limit is red and its group is gone')

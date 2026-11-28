@@ -86,6 +86,58 @@ class LandPrefetchTests(unittest.TestCase):
         self.assertEqual(_land_check.composer_error("Rejected password flux-secret", self.flux),
                          "[redacted Composer error]")
 
+    def stage_npm(self, extra):
+        """Stage a manifest carrying `extra`; return the manifest npm was given."""
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        project, scratch = root / "wt/clients/web", root / "scratch"
+        project.mkdir(parents=True)
+        scratch.mkdir()
+        (project / "package.json").write_text(json.dumps({"dependencies": {"added": "1"}, **extra}))
+        (project / "package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": {}}))
+        staged = []
+
+        def run(argv, cwd, env):
+            staged.append(json.loads((cwd / "package.json").read_text()))
+            (cwd / "node_modules").mkdir()
+            return 0, ""
+
+        _land_check.npm_dependencies(root / "wt", run, scratch, {}, [], "clients/web")
+        return staged[0]
+
+    def test_registry_overrides_are_staged_without_executable_settings(self):
+        overrides = {"vite": "npm:@voidzero-dev/vite-plus-core@8.3.8000",
+                     "parent@^2": {".": "2.1.0", "child": {"leaf": "~1.2.3"}}}
+        resolutions = {"**/leaf": "^1.0.0"}
+        staged = self.stage_npm({"overrides": overrides, "resolutions": resolutions,
+                                 "scripts": {"postinstall": "exit 99"}, "workspaces": ["../*"],
+                                 "config": {"x": "y"}})
+        self.assertEqual(staged, {"dependencies": {"added": "1"}, "overrides": overrides,
+                                  "resolutions": resolutions})
+
+    def test_refuses_overrides_that_are_not_registry_specs(self):
+        specs = ("git+https://example.com/vite.git", "git@example.com:org/vite.git", "org/vite",
+                 "https://example.com/vite.tgz", "file:../vite", "link:../vite", "workspace:*",
+                 "../vite", "/tmp/vite", "~/vite", ".", "..", "1.tgz", "x.tar.gz",
+                 "npm:vite@file:../vite", "$vite", "latest", "", 1, None, ["1"])
+        for key in ("overrides", "resolutions"):
+            for spec in specs:
+                with self.subTest(key=key, spec=spec), self.assertRaisesRegex(RuntimeError, "registry version"):
+                    self.stage_npm({key: {"vite": spec}})
+            for value in ("1", ["1"], None):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(RuntimeError, "registry version"):
+                    self.stage_npm({key: value})
+
+    def test_nested_overrides_are_validated(self):
+        with self.assertRaisesRegex(RuntimeError, "registry version"):
+            self.stage_npm({"overrides": {"a": {".": "1", "b": {"c": "file:../c"}}}})
+        with self.assertRaisesRegex(RuntimeError, "registry version"):
+            self.stage_npm({"resolutions": {"a": {"b": "1"}}})
+
+    def test_refuses_dependency_specs_npm_reads_as_paths(self):
+        for spec in (".", "..", "1.tgz", "x.tar"):
+            with self.subTest(spec=spec), self.assertRaisesRegex(RuntimeError, "registry version"):
+                self.stage_npm({"dependencies": {"added": spec}})
+
     def test_new_locked_dependencies_are_prepared_before_running_offline(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -156,7 +208,7 @@ class LandPrefetchTests(unittest.TestCase):
 
             env, record = {"PATH": os.defpath, "HOME": str(home)}, []
             with patch.object(_land_check._toolchains, "land_entries", return_value=toolchains):
-                _, web_build = _land_check.prepare_dependencies(
+                _, web_build, _ = _land_check.prepare_dependencies(
                     self.main, checkout, target, scratch, home, env, run, record)
             self.assertTrue(web_build)
             self.assertEqual([item["command"] for item in record],
@@ -172,3 +224,43 @@ class LandPrefetchTests(unittest.TestCase):
             self.assertTrue((Path(env["UV_CACHE_DIR"]) / "added.whl").is_file())
             self.assertTrue((checkout / "cs/tools/defuddle/node_modules/added").is_dir())
             self.assertTrue((checkout / "clients/web/vendor/added").is_dir())
+
+
+class ErrorTailTests(unittest.TestCase):
+    frames = "".join("    at step%d (file:///lane/node_modules/rolldown.mjs:%d:34)\n" % (i, i) for i in range(20))
+
+    def test_vite_failure_keeps_the_cause_and_collapses_frames(self):
+        output = ("vite building for production...\nerror during build:\n[plugin laravel:fonts]\n"
+                  "TypeError: fetch failed\n" + self.frames +
+                  "  Caused by: Error: getaddrinfo ENOTFOUND fonts.bunny.net\n"
+                  "    at GetAddrInfoReqWrap.onlookup [as oncomplete] (node:dns:122:26) {\n"
+                  "  errno: -3008,\n  syscall: 'getaddrinfo',\n}\n" + self.frames)
+        detail = _land_check.error_tail(output).splitlines()
+        for line in ("error during build:", "[plugin laravel:fonts]", "TypeError: fetch failed",
+                     "Caused by: Error: getaddrinfo ENOTFOUND fonts.bunny.net"):
+            self.assertIn(line, detail)
+        self.assertEqual(detail[-1], "… 20 stack frames …")
+        self.assertFalse([line for line in detail if line.startswith("at ")])
+
+    def test_npm_eresolve_keeps_its_summary(self):
+        summary = ["npm error code ERESOLVE", "npm error ERESOLVE unable to resolve dependency tree"]
+        output = "\n".join(summary + ["npm error peer detail %d" % i for i in range(40)]
+                           + ["npm error A complete log of this run is in /scratch/debug.log"])
+        detail = _land_check.error_tail(output).splitlines()
+        self.assertEqual(detail[:2], summary)
+        self.assertEqual(len(detail), 12)
+        self.assertIn("complete log", detail[-1])
+
+    def test_head_and_tail_are_redacted_and_bounded(self):
+        url = "https://user:hunter2@registry.example/download/token123/pkg.tgz?key=hunter2 "
+        detail = _land_check.error_tail(("error: GET " + url + "x" * 5000 + "\n") * 30)
+        self.assertIn("[redacted URL]", detail)
+        self.assertNotIn("hunter2", detail)
+        self.assertNotIn("token123", detail)
+        self.assertLess(len(detail), 3000)
+
+    def test_ordinary_lines_are_not_mistaken_for_errors_or_frames(self):
+        output = "Compiling thiserror v1\nat least one target is required\nb\nc\nd\ne\n"
+        self.assertEqual(_land_check.error_tail(output), "b\nc\nd\ne")
+        self.assertEqual(_land_check.error_tail("at least one target\n"), "at least one target")
+        self.assertEqual(_land_check.error_tail(""), "")

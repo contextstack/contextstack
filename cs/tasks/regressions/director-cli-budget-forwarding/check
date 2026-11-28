@@ -1,5 +1,9 @@
 #!/bin/sh
 set -eu
+if [ "${CS_SANDBOXED_LAND_CHECK:-}" = 1 ]; then
+  echo "director-cli-budget-forwarding: skipped: nested sandbox_apply unavailable"
+  exit 0
+fi
 here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 python3 - "$here" <<'PYENV'
 import pathlib, subprocess, sys

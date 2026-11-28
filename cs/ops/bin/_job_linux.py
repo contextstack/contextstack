@@ -11,7 +11,10 @@ import subprocess
 import sys
 import time
 
-from _job_identity import _pid_identity, _signal_pid
+from _job_identity import ProbeRefused, _pid_identity, _signal_pid
+
+# Longer than the parent's cleanup budget (_job_memory._CLEANUP_DEADLINE_S): the parent reports first.
+_SUPERVISOR_CLEANUP_S = 30.0
 
 
 def prepare(command, env):
@@ -176,18 +179,24 @@ def supervise(command):
     finally:
         if child is not None:
             # Losing this boundary with children alive makes them init's
-            # children. Cleanup failures therefore retry here indefinitely;
-            # the host may fail its own deadline, but adoption remains intact.
+            # children, so transient cleanup failures retry up to a deadline.
+            # A refused probe is not transient: fail at once.
+            deadline = time.monotonic() + _SUPERVISOR_CLEANUP_S
             while True:
                 try:
                     _drain()
                     break
+                except ProbeRefused as error:
+                    raise ProbeRefused("job cleanup unverified, descendants may survive: %s" % error) from error
                 except Exception as error:
                     # Keep ownership while retrying, but a denied signal must
                     # remain a failure even if a later drain succeeds.
                     if isinstance(error, OSError) and signal_error is None:
                         signal_error = error
                         print(f"job cleanup failed: {error}", file=sys.stderr, flush=True)
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("Linux job cleanup deadline exceeded, descendants may survive: %s"
+                                           % error) from error
                     time.sleep(0.05)
             child.wait()
         # The supervisor itself must leave the cgroup before removing it.
