@@ -29,6 +29,8 @@ class DirectorRefused extends RuntimeException
     {
         return match ($this->errorCode) {
             'unauthenticated' => 'The Director does not accept this device\'s credential. It may have been revoked: pair again.',
+            // A route this Director does not have: it is older than this app (a missing record keeps its own detail).
+            'unknown_route' => 'This Director doesn\'t have this feature yet. Update it.',
             'owner_only' => 'Only the Director\'s owner can do that (403 owner_only), and this credential is not the owner\'s. Paired devices and the Director\'s own machine are owners; a lead\'s credential is limited to its own work.',
             'origin_refused', 'transport_refused' => 'The Director refused the connection: '.$this->detail,
             'idempotency_conflict' => 'An earlier request with this key was recorded and differs from this one.',

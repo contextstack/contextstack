@@ -12,9 +12,9 @@ use Throwable;
  * Who this device is to its Director (`GET me`, CLIENT-API.md §2): the credential, the member it acts for, the
  * member's current role and the capabilities the Director advertises. The one place pages ask what to show.
  *
- * Capabilities come from the Director, never from the role's name. A Director from before teams answers `me`
- * without `capabilities`: every device was an owner then, so everything is shown as before. The Director stays
- * the authority: a control shown here can still be refused, and the page then refreshes (DirectorPage::attempt).
+ * Capabilities come from the Director, never from the role's name. A `me` without `capabilities` grants none (the
+ * Director is too old for this app: tooOld()). The Director stays the authority: a control shown here can still be
+ * refused, and the page then refreshes (DirectorPage::attempt).
  *
  * The answer is kept for a short while per connection so each page render does not ask again. It is forgotten when
  * the connection changes, when the event stream ends or says `authorization_changed`, and on a 401, 403 or 404.
@@ -65,28 +65,22 @@ class Identity
     }
 
     /**
-     * A Director from before teams: `me` carries no capabilities.
+     * A `me` that was read but carries no `capabilities`: a Director too old for this app (the page says so once).
      */
-    public function legacy(): bool
+    public function tooOld(): bool
     {
-        $me = $this->me();
-
-        return $me !== [] && ! is_array($me['capabilities'] ?? null);
+        return $this->status() === self::Known && ! is_array($this->me()['capabilities'] ?? null);
     }
 
     /**
      * Whether the Director advertises this capability for this credential. Eligibility only: the Director still checks
-     * the record. Without `me` (unreachable) or with a legacy `me`, controls show as before and the Director decides.
+     * the record. Without `me` or without `capabilities` in it, nothing is advertised and no control shows.
      */
     public function can(string $capability): bool
     {
-        if ($this->unauthenticated()) {
-            return false;
-        }
-
         $capabilities = $this->me()['capabilities'] ?? null;
         if (! is_array($capabilities)) {
-            return true;
+            return false;
         }
 
         return in_array($capability, $capabilities, true);
@@ -172,7 +166,7 @@ class Identity
         } catch (DirectorUnavailable|NotConnected) {
             return ['status' => self::Unavailable, 'me' => []];
         } catch (Throwable) {
-            // Identity is drawn into every page frame: an answer it cannot read leaves the page as it was before teams.
+            // Identity is drawn into every page frame: an answer it cannot read shows no capability-gated control.
             return ['status' => self::Unavailable, 'me' => []];
         }
 

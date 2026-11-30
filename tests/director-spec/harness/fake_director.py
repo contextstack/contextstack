@@ -139,7 +139,7 @@ class FakeDirector(Protocol2):
         if self.down:
             return 503, {"error": "Service Unavailable", "code": "request_failed", "detail": "down"}, None
         if path is None:
-            return refusal(404) + (None,)
+            return refusal(404, code="unknown_route", detail="no such route") + (None,)
         auth = headers.get("authorization") or ""
         node = self.nodes.get(auth[7:]) if auth.startswith("Bearer ") else None
         if node is None:
@@ -155,7 +155,7 @@ class FakeDirector(Protocol2):
             if routed is not None:
                 return routed + (version,)
         elif path.split("?")[0] in ("work", "control", "status", "schedules") or path.startswith(("control/", "runs/")):
-            return refusal(404) + (version,)
+            return refusal(404, code="unknown_route", detail="no such route") + (version,)
         self.seen_version[node] = version
         status, body = self.route(node, method, path, raw)
         return status, body, version
@@ -188,7 +188,9 @@ class FakeDirector(Protocol2):
                 body = None
             body = body if isinstance(body, dict) else {}
             return 200, self.receive(node, body.get("envelope"), body.get("row_line"))
-        return refusal(404)
+        if method in ("GET", "PUT") and len(parts) == 2 and parts[0] == "objects":
+            return refusal(404)
+        return refusal(404, code="unknown_route", detail="no such route")
 
     def accept(self, node, job_id, raw):
         job = self.jobs.get(job_id)

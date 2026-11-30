@@ -75,22 +75,26 @@ class LandNodeToolchainTests(unittest.TestCase):
             return 0, ""
 
         env = {"PATH": str(self.shortcuts)}
+        found = [{"kind": "npm", "path": "cs/tools/defuddle"}]
         with patch.object(_toolchains, "discover_path_dirs", return_value=()), \
+                patch.object(_land_check._land_prefetch, "projects", return_value=found), \
                 patch.object(_toolchains, "discover", return_value=()):
-            roots, web_build, node = _land_check.prepare_dependencies(
+            roots, build, node, _ = _land_check.prepare_dependencies(
                 self.root / "main", checkout, self.root / "target", scratch, self.home, env, run, record)
         self.assertEqual(calls, [(str(self.cli), str(self.prefix / "bin"))])
         pinned = os.pathsep.join((str(self.prefix / "bin"), str(self.shortcuts)))
-        self.assertEqual(_land_check.web_build_command(node, env["PATH"]),
-                         "cd clients/web && PATH=%s %s run build" % (shlex.quote(pinned), shlex.quote(str(self.cli))))
+        self.assertEqual(_land_check.build_command({"path": "web", "run": "build"}, node, env["PATH"]),
+                         "cd -- web && PATH=%s %s run build --offline"
+                         % (shlex.quote(pinned), shlex.quote(str(self.cli))))
         # Only npm commands are re-pinned; the rest of the land keeps its PATH order.
         self.assertEqual(env["PATH"], str(self.shortcuts))
         self.assertIn(str(self.prefix / "lib/node_modules"), roots)
         self.assertIn(str(self.shortcuts / "npm"), node["links"])
         self.assertEqual(record[0], {"command": "node toolchain", "status": 0, "node": str(self.node),
                                      "npm": str(self.cli), "prefixes": [str(self.prefix)]})
-        self.assertEqual(record[1], {"command": "npm ci", "status": 0})
-        self.assertFalse(web_build)
+        self.assertEqual(record[1], {"command": "npm ci", "status": 0, "kind": "npm",
+                                     "path": "cs/tools/defuddle", "result": "fetched"})
+        self.assertEqual(build, ([], {}))
 
 
 if __name__ == "__main__":

@@ -32,7 +32,7 @@ class DirectorClient
     /**
      * POST /api/v1/pair: exchange a one-time code for this device's token. Needs no credential.
      *
-     * @return array{credential_id: string, name: string, token: string}
+     * @return array{credential_id: string, name: string, token: string, installation: string}
      */
     public static function pair(string $url, string $code, int $timeout = 15): array
     {
@@ -44,11 +44,16 @@ class DirectorClient
 
         $body = self::decode($response);
 
-        if ($response->status() !== 200 || ! is_string($body['token'] ?? null) || ! is_string($body['credential_id'] ?? null)) {
+        if ($response->status() !== 200 || ! is_string($body['token'] ?? null) || ! is_string($body['credential_id'] ?? null) || ! is_string($body['installation'] ?? null)) {
             throw self::refusal($response, $body);
         }
 
-        return ['credential_id' => $body['credential_id'], 'name' => (string) ($body['name'] ?? ''), 'token' => $body['token']];
+        return [
+            'credential_id' => $body['credential_id'],
+            'name' => (string) ($body['name'] ?? ''),
+            'token' => $body['token'],
+            'installation' => $body['installation'],
+        ];
     }
 
     /**
@@ -57,7 +62,7 @@ class DirectorClient
      * management and enrollment). A spent, expired, revoked or unknown code is 403 invite_refused; too many tries
      * 429 with `retry_after` (seconds) in the refusal's body.
      *
-     * @return array{credential_id: string, name: string, token: string, member: array<string, mixed>, role: string}
+     * @return array{credential_id: string, name: string, token: string, installation: string, member: array<string, mixed>, role: string}
      */
     public static function acceptInvite(string $url, string $code, string $name, int $timeout = 15): array
     {
@@ -69,7 +74,7 @@ class DirectorClient
 
         $body = self::decode($response);
 
-        if (! in_array($response->status(), [200, 201], true) || ! is_string($body['token'] ?? null) || ! is_string($body['credential_id'] ?? null)) {
+        if (! in_array($response->status(), [200, 201], true) || ! is_string($body['token'] ?? null) || ! is_string($body['credential_id'] ?? null) || ! is_string($body['installation'] ?? null)) {
             throw self::refusal($response, $body);
         }
 
@@ -77,6 +82,7 @@ class DirectorClient
             'credential_id' => $body['credential_id'],
             'name' => (string) ($body['name'] ?? $name),
             'token' => $body['token'],
+            'installation' => $body['installation'],
             'member' => is_array($body['member'] ?? null) ? $body['member'] : [],
             'role' => (string) ($body['role'] ?? ''),
         ];

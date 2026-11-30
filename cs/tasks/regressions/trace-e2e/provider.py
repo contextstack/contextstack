@@ -2,10 +2,14 @@
 """Loopback OpenAI upstream scripted per TRACE_E2E_SCENARIO."""
 import argparse
 import json
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "_lib"))
+from http_fixture import read_request_body
 
 USAGE = (37, 12)
 CHARGE = 0.02
@@ -74,10 +78,10 @@ def main():
             self.wfile.write(body)
 
         def do_POST(self):
+            request = read_request_body(self)
             if self.path != "/v1/chat/completions":
                 self.send_error(404)
                 return
-            request = self.rfile.read(int(self.headers["Content-Length"]))
             nonlocal calls
             with lock:
                 calls += 1

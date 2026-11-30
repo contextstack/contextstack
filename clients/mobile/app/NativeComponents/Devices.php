@@ -9,16 +9,13 @@ use App\Client\Json;
 use App\Native\DirectorScreen;
 use App\Native\InviteQr;
 use Illuminate\View\View;
-use Native\Mobile\Attributes\On;
-use Native\Mobile\Events\Biometric\Completed;
-use Native\Mobile\Facades\Biometrics;
 
 /**
- * This member's devices on the Director (`GET credentials` with `member_id`, teams step 2): list them, pair another one, revoke one. Pairing and revoking first ask for this
- * device's own unlock (iOS device-owner authentication: Face ID, Touch ID or the passcode, whichever the owner set
- * up), so a lost but unlocked-once phone cannot hand out access by itself. This device cannot revoke itself here;
- * Settings forgets it instead. An owner's or admin's inventory also lists other members' devices; managing those stays
- * in Members, so they are counted here, not listed. A Director from before teams lists every device, as before.
+ * This member's devices on the Director (`GET credentials` with `member_id`, teams step 2): list them, pair another one,
+ * revoke one. Pairing and revoking go to the Director straight away: the app lock is the only device unlock. Revoke
+ * shows only on a device whose
+ * `actions.revoke` is true, which the Director never sets for this device (Settings forgets it instead) or a revoked one. An owner's or admin's inventory also lists other members' devices; managing those stays
+ * in Members, so they are counted here, not listed.
  */
 class Devices extends DirectorScreen
 {
@@ -91,11 +88,12 @@ class Devices extends DirectorScreen
             return;
         }
         $this->name = $name;
-        Biometrics::prompt()->id('pair')->prompt();
+        $this->problem = '';
+        $this->issue();
     }
 
     /**
-     * Whose device it is, in words: this member's (with the role), or the member's name before teams said otherwise.
+     * Whose device it is, in words: this member's (with the role), or '' when `me` names no member.
      *
      * @param  array<string, mixed>  $device
      */
@@ -111,28 +109,13 @@ class Devices extends DirectorScreen
 
     public function revoke(string $id): void
     {
-        if ($id === $this->thisDevice || ! in_array($id, array_map(fn (array $device): string => Json::string($device['id'] ?? null), $this->devices), true)) {
-            return;
-        }
-        Biometrics::prompt()->id('revoke:'.$id)->prompt();
-    }
+        foreach ($this->devices as $device) {
+            if (Json::string($device['id'] ?? null) === $id && self::action($device, 'revoke')) {
+                $this->problem = '';
+                $this->remove($id);
 
-    /**
-     * The device unlock answered. Only a success for the action that asked goes on to the Director.
-     */
-    #[On(Completed::class)]
-    public function unlocked(bool $success, ?string $id = null): void
-    {
-        if (! $success) {
-            $this->problem = 'Not unlocked, so nothing changed.';
-
-            return;
-        }
-
-        if ($id === 'pair') {
-            $this->issue();
-        } elseif (is_string($id) && str_starts_with($id, 'revoke:')) {
-            $this->remove(substr($id, 7));
+                return;
+            }
         }
     }
 

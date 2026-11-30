@@ -37,6 +37,7 @@ function needsOwner(array $overrides = []): array
         'reason' => 'Publish the fix', 'requesting_model' => 'opus', 'reviewer_model' => 'sonnet',
         'verdict' => 'no_go', 'review_reason' => 'Git push needs a human decision (an owner or the assigned admin).',
         'outcome' => ['status' => 'waiting_on_owner'], 'created_at' => '2026-11-21T10:00:00Z',
+        'actions' => ['decide' => true, 'answer' => true, 'clear' => false],
     ], $overrides);
 }
 
@@ -50,7 +51,7 @@ function fakeWaiting(array $approvals, array $conversations = []): void
 
 it('pairs with a code and keeps only the device token', function () {
     Http::fake([
-        DirectorUrl.'/api/v1/pair' => Http::response(['credential_id' => 'cred_ipad', 'name' => 'iPad', 'token' => 'csd_new']),
+        DirectorUrl.'/api/v1/pair' => Http::response(['credential_id' => 'cred_ipad', 'name' => 'iPad', 'token' => 'csd_new', 'installation' => 'inst_fixture']),
         DirectorUrl.'/api/v1/client/me' => Http::response(['credential_id' => 'cred_ipad', 'owner' => true]),
     ]);
 
@@ -64,8 +65,18 @@ it('pairs with a code and keeps only the device token', function () {
     $connection = app(ConnectionStore::class)->resolve();
     expect($connection->token)->toBe('csd_new')->and($connection->credentialId)->toBe('cred_ipad');
     Native::fakeBridge()->assertStored(ConnectionStore::TokenKey, 'csd_new');
-    expect(file_get_contents(config('client.settings_path')))->not->toContain('csd_new');
+    expect(file_get_contents(config('client.settings_path')))->not->toContain('csd_new')
+        ->and(json_decode((string) file_get_contents(config('client.settings_path')), true))->toMatchArray(['installation' => 'inst_fixture']);
     Http::assertSent(fn (Request $request) => $request->url() === DirectorUrl.'/api/v1/pair' && $request['code'] === 'ABCD-1234');
+});
+
+it('refuses a pairing answer that names no installation, and saves nothing', function () {
+    Http::fake([DirectorUrl.'/api/v1/pair' => Http::response(['credential_id' => 'cred_ipad', 'name' => 'iPad', 'token' => 'csd_no_installation'])]);
+
+    Native::test(Connect::class)->input('code', 'ABCD-1234')->tap('Pair')->assertNoNavigation();
+
+    $settings = (string) config('client.settings_path');
+    expect(is_file($settings) ? (string) file_get_contents($settings) : '')->not->toContain('cred_ipad');
 });
 
 it('explains a refused pairing code', function () {
@@ -202,7 +213,7 @@ it('keeps a paired device paired when the Keychain does not give its token, and 
 
 it('pairs at once from a scanned pairing code', function () {
     Http::fake([
-        DirectorUrl.'/api/v1/pair' => Http::response(['credential_id' => 'cred_ipad', 'name' => 'ipad', 'token' => 'csd_scanned']),
+        DirectorUrl.'/api/v1/pair' => Http::response(['credential_id' => 'cred_ipad', 'name' => 'ipad', 'token' => 'csd_scanned', 'installation' => 'inst_fixture']),
         DirectorUrl.'/api/v1/client/me' => Http::response(['credential_id' => 'cred_ipad', 'owner' => true]),
     ]);
 
@@ -233,8 +244,8 @@ it('fills the address and code from a pairing link and waits for Pair', function
 function fakeCredentials(): void
 {
     Http::fake([DirectorUrl.'/api/v1/client/credentials' => Http::response(['credentials' => [
-        ['id' => 'cred_ipad', 'kind' => 'device', 'name' => 'ipad', 'created_at' => '2026-11-21T10:00:00Z', 'revoked_at' => null],
-        ['id' => 'cred_phone', 'kind' => 'device', 'name' => 'phone', 'created_at' => '2026-11-21T11:00:00Z', 'revoked_at' => null],
+        ['id' => 'cred_ipad', 'kind' => 'device', 'name' => 'ipad', 'created_at' => '2026-11-21T10:00:00Z', 'revoked_at' => null, 'actions' => ['revoke' => false]],
+        ['id' => 'cred_phone', 'kind' => 'device', 'name' => 'phone', 'created_at' => '2026-11-21T11:00:00Z', 'revoked_at' => null, 'actions' => ['revoke' => true]],
         ['id' => 'cred_local', 'kind' => 'local', 'name' => 'local', 'created_at' => '2026-11-01T00:00:00Z'],
     ]])]);
 }
@@ -246,44 +257,27 @@ it('lists paired devices and marks this one', function () {
     Native::test(Devices::class)->assertSee('phone')->assertSee('This device')->assertDontSee('local');
 });
 
-it('pairs another device only after the device unlock succeeds', function () {
+it('pairs another device on the tap, with no unlock prompt', function () {
     pairDevice();
     fakeCredentials();
-    Native::fakeBridge()->respondTo('Biometric.Prompt', fn () => ['success' => true]);
     Http::fake([DirectorUrl.'/api/v1/client/pairings' => Http::response(['code' => 'QQQQ-1111', 'name' => 'phone2', 'expires_at' => '2026-11-21T12:10:00Z'])]);
 
-    $screen = Native::test(Devices::class)->input('name', 'phone2')->tap('Get a pairing code');
-    Http::assertNotSent(fn (Request $request) => str_ends_with($request->url(), '/pairings'));
-
-    $screen->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'pair'])
+    Native::test(Devices::class)->input('name', 'phone2')->tap('Get a pairing code')
+        ->assertNativeNotCalled('Biometric.Prompt')
         ->assertSee('QQQQ-1111')
         ->assertSee(DirectorUrl);
     Http::assertSent(fn (Request $request) => str_ends_with($request->url(), '/pairings') && $request['name'] === 'phone2');
 });
 
-it('changes nothing when the device unlock fails', function () {
+it('revokes another device with no unlock prompt, never itself', function () {
     pairDevice();
     fakeCredentials();
-    Native::fakeBridge()->respondTo('Biometric.Prompt', fn () => ['success' => true]);
-
-    Native::test(Devices::class)
-        ->call('revoke', 'cred_phone')
-        ->emitNative(BiometricCompleted::class, ['success' => false, 'id' => 'revoke:cred_phone'])
-        ->assertSee('Not unlocked, so nothing changed.');
-
-    Http::assertNotSent(fn (Request $request) => $request->method() === 'DELETE');
-});
-
-it('revokes another device after the unlock, never itself', function () {
-    pairDevice();
-    fakeCredentials();
-    Native::fakeBridge()->respondTo('Biometric.Prompt', fn () => ['success' => true]);
     Http::fake([DirectorUrl.'/api/v1/client/credentials/cred_phone' => Http::response(['id' => 'cred_phone', 'revoked' => true])]);
 
     Native::test(Devices::class)
         ->call('revoke', 'cred_ipad')
         ->call('revoke', 'cred_phone')
-        ->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'revoke:cred_phone']);
+        ->assertNativeNotCalled('Biometric.Prompt');
 
     Http::assertSent(fn (Request $request) => $request->method() === 'DELETE' && str_ends_with($request->url(), 'credentials/cred_phone'));
     Http::assertNotSent(fn (Request $request) => $request->method() === 'DELETE' && str_ends_with($request->url(), 'credentials/cred_ipad'));
@@ -416,7 +410,8 @@ it('gives the screens opened from another screen a back button', function () {
 
 function conversationThread(array $turns, array $conversation = []): array
 {
-    return ['conversation' => array_merge(['conversation_id' => 'con_1', 'title' => 'Planning', 'lead' => true, 'model' => 'claude-code-sonnet', 'state' => 'idle', 'held' => false], $conversation), 'turns' => $turns, 'summaries' => []];
+    return ['conversation' => array_merge(['conversation_id' => 'con_1', 'title' => 'Planning', 'lead' => true, 'model' => 'claude-code-sonnet', 'state' => 'idle', 'held' => false,
+        'actions' => ['control' => true, 'post' => true, 'archive' => false, 'adopt' => false]], $conversation), 'turns' => $turns, 'summaries' => []];
 }
 
 it('lists conversations newest first and marks the lead', function () {
@@ -486,6 +481,92 @@ it('keeps the same key when the answer to a message is lost, so sending again re
     $screen->call('post')->assertSet('message', '');
 
     expect($keys)->toHaveCount(2)->and($keys[0])->toBe($keys[1]);
+});
+
+it('offers the message box only when the conversation\'s actions.post says so', function () {
+    pairDevice();
+    Http::fake([DirectorUrl.'/api/v1/client/conversations/con_1/thread' => Http::response(conversationThread([], ['actions' => ['control' => true, 'archive' => false, 'adopt' => false]]))]);
+
+    Native::visit('/conversations/con_1')->assertNavAction('stop')->assertDontSee('Send')
+        ->set('message', 'Hello')->call('post');
+    Http::assertNotSent(fn (Request $request) => str_ends_with($request->url(), '/turns'));
+});
+
+it('offers the message box when actions.post is true, even without control', function () {
+    pairDevice();
+    Http::fake([DirectorUrl.'/api/v1/client/conversations/con_1/thread' => Http::response(conversationThread([], ['actions' => ['control' => false, 'post' => true]]))]);
+
+    Native::visit('/conversations/con_1')->assertMissingNavAction('stop')->assertSee('Send');
+});
+
+/**
+ * A project backlog with one item, `bli_1`, carrying the given actions (none when null).
+ *
+ * @param  array<string, bool>|null  $actions
+ * @param  array<string, mixed>  $over
+ */
+function fakeBacklog(?array $actions, array $over = []): void
+{
+    $item = array_merge(['item_id' => 'bli_1', 'title' => 'Pick a database', 'status' => 'next', 'priority' => 1, 'revision' => 7, 'blocked_on' => []], $over);
+    if ($actions !== null) {
+        $item['actions'] = $actions;
+    }
+    Http::fake([
+        DirectorUrl.'/api/v1/client/projects/prj_1/backlog/bli_1/update' => Http::response(['item' => array_merge($item, ['status' => 'now', 'revision' => 8])]),
+        DirectorUrl.'/api/v1/client/projects/prj_1/backlog' => Http::response(['items' => [$item]]),
+        DirectorUrl.'/api/v1/client/projects/prj_1' => Http::response(['project' => ['id' => 'prj_1', 'name' => 'ContextStack']]),
+    ]);
+}
+
+it('offers a backlog item no change when it carries no actions, and sends none', function () {
+    pairDevice();
+    fakeBacklog(null, ['status' => 'blocked', 'blocked_on' => [['kind' => 'owner']]]);
+
+    Native::visit('/projects/prj_1')->call('select', 'bli_1')
+        ->assertSee('Pick a database')->assertSee('changing it is not yours')
+        ->assertDontSee('Start')->assertDontSee('Done')->assertDontSee('Drop')->assertDontSee("I've answered: clear it")
+        ->call('setStatus', 'bli_1', 'now')->call('clearOwnerBlocker', 'bli_1');
+    Http::assertNotSent(fn (Request $request) => $request->method() === 'POST');
+});
+
+it('offers each backlog status button on its own transition action', function (array $actions, array $shown) {
+    pairDevice();
+    fakeBacklog(['edit' => false, 'answer' => false, ...$actions], ['status' => 'blocked', 'blocked_on' => [['kind' => 'owner']]]);
+
+    $screen = Native::visit('/projects/prj_1')->call('select', 'bli_1')->assertDontSee("I've answered: clear it");
+    foreach (['Start', 'Done', 'Drop', 'Reopen'] as $label) {
+        in_array($label, $shown, true) ? $screen->assertSee($label) : $screen->assertDontSee($label);
+    }
+    $screen->call('clearOwnerBlocker', 'bli_1');
+    foreach (['now' => 'Start', 'done' => 'Done', 'dropped' => 'Drop', 'next' => 'Reopen'] as $status => $label) {
+        if (! in_array($label, $shown, true)) {
+            $screen->call('setStatus', 'bli_1', $status);
+        }
+    }
+    Http::assertNotSent(fn (Request $request) => $request->method() === 'POST');
+})->with([
+    'start alone (may start an owner-blocked item, not close it)' => [['start' => true], ['Start']],
+    'done and drop' => [['done' => true, 'drop' => true], ['Done', 'Drop']],
+    'reopen alone' => [['reopen' => true], ['Reopen']],
+    'the retired set_status key' => [['set_status' => true], []],
+]);
+
+it('offers clearing a backlog item\'s owner blocker on answer alone', function () {
+    pairDevice();
+    fakeBacklog(['edit' => false, 'start' => false, 'done' => false, 'reopen' => false, 'drop' => false, 'answer' => true], ['status' => 'blocked', 'blocked_on' => [['kind' => 'owner']]]);
+    Native::visit('/projects/prj_1')->call('select', 'bli_1')
+        ->assertSee("I've answered: clear it")->assertDontSee('Start')->assertDontSee('Drop')
+        ->call('setStatus', 'bli_1', 'now');
+    Http::assertNotSent(fn (Request $request) => $request->method() === 'POST');
+});
+
+it('sends a status change from a backlog item whose actions allow it, with the revision shown', function () {
+    pairDevice();
+    fakeBacklog(['start' => true, 'done' => true, 'drop' => true]);
+
+    Native::visit('/projects/prj_1')->call('select', 'bli_1')->tap('Start')->assertSee('Now');
+    Http::assertSent(fn (Request $request) => $request->method() === 'POST' && str_ends_with($request->url(), '/backlog/bli_1/update')
+        && $request->data() === ['status' => 'now', 'revision' => 7]);
 });
 
 it('refuses an empty message without calling the Director', function () {
@@ -560,7 +641,7 @@ it('lists task lanes newest first, one row per lane', function () {
 
 it('shows a lane with the routed model and why, and its planning job', function () {
     pairDevice();
-    fakeLane(laneJob());
+    fakeLane(laneJob(['actions' => ['cancel' => true]]));
 
     Native::visit('/lanes/job_code')
         ->assertSee('harness:local-coder')
@@ -572,7 +653,7 @@ it('shows a lane with the routed model and why, and its planning job', function 
 
 it('cancels a running job with an idempotency key', function () {
     pairDevice();
-    fakeLane(laneJob());
+    fakeLane(laneJob(['actions' => ['cancel' => true]]));
     Http::fake([DirectorUrl.'/api/v1/client/jobs/job_code/cancel' => Http::response(['cancel_id' => 'can_1', 'state' => 'requested', 'revision' => 1], 202)]);
 
     Native::visit('/lanes/job_code')->tap('Cancel this job');
@@ -580,15 +661,15 @@ it('cancels a running job with an idempotency key', function () {
     Http::assertSent(fn (Request $request) => str_ends_with($request->url(), 'jobs/job_code/cancel') && $request->hasHeader('Idempotency-Key'));
 });
 
-it('approves a reported run and then shows how to land it', function () {
+it('approves a reported run', function () {
     pairDevice();
     $job = laneJob(['state' => 'done', 'run_id' => 'run_1', 'run_ids' => ['run_1']]);
-    fakeLane($job, [['run_id' => 'run_1', 'job_id' => 'job_code', 'verdict' => 'pass', 'decision' => null]]);
+    fakeLane($job, [['run_id' => 'run_1', 'job_id' => 'job_code', 'verdict' => 'pass', 'decision' => null, 'actions' => ['decide' => true]]]);
     Http::fake([DirectorUrl.'/api/v1/client/runs/run_1/decision' => Http::response(['decision_id' => 'dec_1', 'decision' => 'approve'], 201)]);
 
     Native::visit('/lanes/job_code')
         ->assertSee('Approve or reject its result')
-        ->assertSee('cs land contextstack fix-widget')
+        ->assertDontSee('cs land')
         ->tap('Approve');
 
     Http::assertSent(fn (Request $request) => str_ends_with($request->url(), 'runs/run_1/decision') && $request->method() === 'POST'
@@ -821,26 +902,21 @@ it('lists source budgets with what each has spent', function () {
         ->assertSee('off · no budget · $0.00 today, $0.00 this month');
 });
 
-it('sets a budget only after the device unlock succeeds', function () {
+it('sets a budget straight away, with no unlock prompt', function () {
     pairDevice();
     Http::fake([
         DirectorUrl.'/api/v1/client/source-budgets' => Http::response(budgetReport()),
         DirectorUrl.'/api/v1/client/source-budgets/anthropic' => Http::response(budgetReport()),
     ]);
 
-    $screen = Native::visit('/budgets')->call('edit', 'anthropic')->set('usd', '2.50')->set('period', 'Per month')->call('setBudget')
-        ->assertNativeCalled('Biometric.Prompt');
-    Http::assertNotSent(fn (Request $request) => $request->method() === 'PUT');
-
-    $screen->emitNative(BiometricCompleted::class, ['success' => false, 'id' => 'budget-set'])->assertSee('the budget did not change');
-    Http::assertNotSent(fn (Request $request) => $request->method() === 'PUT');
-
-    $screen->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'budget-set'])->assertSet('editing', '');
+    Native::visit('/budgets')->call('edit', 'anthropic')->set('usd', '2.50')->set('period', 'Per month')->call('setBudget')
+        ->assertNativeNotCalled('Biometric.Prompt')
+        ->assertSet('editing', '');
     Http::assertSent(fn (Request $request) => $request->method() === 'PUT' && str_ends_with($request->url(), 'source-budgets/anthropic')
         && $request['usd'] == 2.5 && $request['period'] === 'month');
 });
 
-it('turns off a budget after the unlock, and refuses an amount that is not a number', function () {
+it('turns off a budget with no unlock prompt, and refuses an amount that is not a number', function () {
     pairDevice();
     Http::fake([
         DirectorUrl.'/api/v1/client/source-budgets' => Http::response(budgetReport()),
@@ -848,7 +924,7 @@ it('turns off a budget after the unlock, and refuses an amount that is not a num
     ]);
 
     $screen = Native::visit('/budgets')->call('edit', 'openai')->set('usd', 'lots')->call('setBudget')->assertSee('Enter a dollar amount');
-    $screen->call('turnOff', 'openai')->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'budget-off']);
+    $screen->call('turnOff', 'openai')->assertNativeNotCalled('Biometric.Prompt');
 
     Http::assertSent(fn (Request $request) => $request->method() === 'DELETE' && str_ends_with($request->url(), 'source-budgets/openai'));
 });
@@ -891,7 +967,7 @@ it('never offers to land a rejected run or a planning job', function () {
 
 it('offers the second cancel that finishes a job whose cancel was applied', function () {
     pairDevice();
-    fakeLane(laneJob(['state' => 'accepted', 'cancel' => ['cancel_id' => 'can_1', 'state' => 'applied']]));
+    fakeLane(laneJob(['state' => 'accepted', 'cancel' => ['cancel_id' => 'can_1', 'state' => 'applied'], 'actions' => ['cancel' => true]]));
 
     Native::visit('/lanes/job_code')->assertSee('Cancel: applied')->assertSee('Cancel again to finish this job');
 });
@@ -1103,4 +1179,28 @@ it('says a turn is waiting for its machine instead of replying, and keeps readin
         ->assertDontSee('Replying…');
     $screen->call('refresh');
     expect($threads)->toBe(2);
+});
+
+it('offers Revoke only on a device whose actions allow it, and sends nothing otherwise', function () {
+    pairDevice();
+    Http::fake([DirectorUrl.'/api/v1/client/credentials' => Http::response(['credentials' => [
+        ['id' => 'cred_ipad', 'kind' => 'device', 'name' => 'ipad', 'created_at' => '2026-11-21T10:00:00Z', 'revoked_at' => null, 'actions' => ['revoke' => false]],
+        ['id' => 'cred_phone', 'kind' => 'device', 'name' => 'phone', 'created_at' => '2026-11-21T11:00:00Z', 'revoked_at' => null, 'actions' => ['revoke' => true]],
+        ['id' => 'cred_bare', 'kind' => 'device', 'name' => 'bare', 'created_at' => '2026-11-21T12:00:00Z', 'revoked_at' => null],
+        ['id' => 'cred_no', 'kind' => 'device', 'name' => 'nope', 'created_at' => '2026-11-21T13:00:00Z', 'revoked_at' => null, 'actions' => ['revoke' => false]],
+    ]])]);
+    $revokable = fn (string $headline): Closure => fn (array $node): bool => ($node['props']['headline'] ?? null) === $headline
+        && str_contains((string) ($node['props']['trailing_actions_json'] ?? ''), '"Revoke"');
+
+    Native::test(Devices::class)
+        ->assertElement('list_item', $revokable('phone'))
+        ->assertMissingElement('list_item', $revokable('bare'))
+        ->assertMissingElement('list_item', $revokable('nope'))
+        ->assertMissingElement('list_item', $revokable('ipad'))
+        ->assertSee('This device')
+        ->call('revoke', 'cred_bare')
+        ->call('revoke', 'cred_no')
+        ->assertNativeNotCalled('Biometric.Prompt');
+
+    Http::assertNotSent(fn (Request $request) => $request->method() === 'DELETE');
 });

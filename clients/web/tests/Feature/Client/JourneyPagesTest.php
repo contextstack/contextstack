@@ -16,7 +16,7 @@ function intentRecord(array $over = []): array
 {
     return [...['intent_id' => 'int_1', 'title' => 'say hello', 'node' => 'laptop', 'spec' => 'spec.yaml', 'task' => 'tasks/hello',
         'trials' => 1, 'grant' => null, 'meta' => [], 'created_at' => '2026-11-10T10:00:00Z', 'job_ids' => ['job_1'], 'project_id' => null,
-        'revision' => 5], ...$over];
+        'revision' => 5, 'actions' => ['run_again' => true]], ...$over];
 }
 
 /**
@@ -258,6 +258,27 @@ it('runs again by naming the job when its bundle has a check', function () {
     expect(session('notice'))->toBeNull();
 });
 
+it('offers Run again only when the intent\'s actions.run_again is true, and sends nothing otherwise', function (?array $actions, bool $shown) {
+    $intent = intentRecord();
+    if ($actions === null) {
+        unset($intent['actions']);
+    } else {
+        $intent['actions'] = $actions;
+    }
+    fakeIntent([jobRecord(['state' => 'done'])], [], [director('intents/int_1') => Http::response(['intent' => $intent, 'jobs' => [jobRecord(['state' => 'done'])], 'runs' => []])]);
+
+    $page = Livewire::test('pages::client.intent', ['intent' => 'int_1']);
+    $shown ? $page->assertSeeHtml('data-test="run-again"') : $page->assertDontSeeHtml('data-test="run-again"');
+    if (! $shown) {
+        $page->call('runAgain', 'job_1')->assertNoRedirect();
+        Http::assertNotSent(fn (Request $request) => $request->method() === 'POST');
+    }
+})->with([
+    'no actions' => [null, false],
+    'false' => [['control' => true, 'run_again' => false], false],
+    'true' => [['run_again' => true], true],
+]);
+
 it('says so when the Director added the "no check" check to an old bundle it runs again', function () {
     fakeIntent([jobRecord(['state' => 'error'])], [], [
         director('intents') => Http::response(['intent' => intentRecord(['intent_id' => 'int_2']),
@@ -340,10 +361,26 @@ it('makes a fresh key for every user action', function () {
     expect(DirectorClient::newKey())->toMatch('/^[A-Za-z0-9.:_-]{1,128}$/')->not->toBe(DirectorClient::newKey());
 });
 
-it('lets a run\'s decide action hide Approve and Reject from a role that could', function () {
+it('offers Approve and Reject on a run only when its actions.decide says so, whatever the role', function (?array $actions, bool $shown) {
     meOnDirector(meAs('owner'));
-    Http::fake([director('runs/run_1') => Http::response(runRecord(['actions' => ['decide' => false]]))]);
+    Http::fake([director('runs/run_1') => Http::response(runRecord($actions === null ? [] : ['actions' => $actions]))]);
     fakeDirectorBackground();
 
-    Livewire::test('pages::client.run', ['run' => 'run_1'])->assertSeeHtml('data-test="decision"')->assertDontSee('Reject');
-});
+    $page = Livewire::test('pages::client.run', ['run' => 'run_1'])->assertSeeHtml('data-test="decision"');
+    $shown ? $page->assertSee('Reject') : $page->assertDontSee('Reject');
+})->with([
+    'decide true' => [['decide' => true], true],
+    'decide false' => [['decide' => false], false],
+    'no actions' => [null, false],
+]);
+
+it('offers Request cancel on a running job only when its actions.cancel says so', function (?array $actions, bool $shown) {
+    fakeIntent([jobRecord($actions === null ? [] : ['actions' => $actions])]);
+
+    $page = Livewire::test('pages::client.intent', ['intent' => 'int_1']);
+    $shown ? $page->assertSee('Request cancel') : $page->assertDontSee('Request cancel');
+})->with([
+    'cancel true' => [['cancel' => true], true],
+    'cancel false' => [['cancel' => false], false],
+    'no actions' => [null, false],
+]);

@@ -23,7 +23,7 @@ class AdvertisedUrl
      */
     public function read(): ?string
     {
-        if ($this->identity->legacy() || ! $this->identity->can('manage_org_settings')) {
+        if (! $this->identity->can('manage_org_settings')) {
             return null;
         }
 

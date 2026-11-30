@@ -220,6 +220,8 @@ fg_rule "evidence backup accepts an unsafe long-path sender or loses retained ev
   tasks/regressions/evidence-backup-long-path/check
 fg_rule "Director WAL snapshot, encrypted backup, restore or retention regressed" \
   tasks/regressions/director-backup/check
+fg_rule "a restored backup lacks Director objects or the local credential, or stores it in plain text" \
+  tasks/regressions/director-backup-complete/check
 fg_rule "vitals parsers, resource guard, or job intake hold regressed" \
   python3 ops/bin/_vitals_test.py
 fg_rule "Linux subreaper cleanup regressed" \
@@ -391,6 +393,8 @@ bg_rule "land-backfill no longer recognises squash, merge and legacy landing sub
   tasks/regressions/land-backfill/check
 bg_rule "cs mcp no longer serves the Director's Client API as MCP tools over stdio: start_task's bundle, status, live output, wait_tasks waking on a job's end, decide, cancel, sub-agent profiles (list_agents, start_task agent= defaults and refusals, seconds over 3600), or it printed the credential" \
   tasks/regressions/cs-mcp/check
+bg_rule "remote Director credential binding or listener repoint failed (remote-director-cli)" \
+  tasks/regressions/remote-director-cli/check
 bg_rule "cs review weekly no longer pulls recent lane jobs from the Director or its task_type x agent/model table, worst-lanes two-line autopsies, provider limits, or rule-based proposals drifted" \
   tasks/regressions/weekly-review/check
 bg_rule "the weekly review schedule no longer fires once on Monday, skips the rest of the week, catches up one missed week, or fails to write the report and one attention item" \

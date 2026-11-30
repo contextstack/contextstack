@@ -55,7 +55,7 @@ pub fn handle(state: &State, call: &Call, client: &Client, parts: &[&str]) -> Re
         ("PUT" | "DELETE", ["source-budgets", source]) => {
             return one_source(state, call, source);
         }
-        _ => return refusal(404, "not_found", "no such route or record", Value::Null),
+        _ => return crate::server::unknown_route(),
     };
     match found {
         Ok(Value::Null) => refusal(404, "not_found", "no such record", Value::Null),

@@ -7,14 +7,17 @@ use App\Client\Exceptions\DirectorRefused;
 use App\Client\Exceptions\DirectorUnavailable;
 use App\Client\Json;
 use App\Native\DirectorScreen;
+use App\Native\LandRequests;
 use Illuminate\View\View;
 use Native\Mobile\Attributes\Poll;
 
 /**
  * One task lane (CLIENT-API.md: jobs, intents, runs and decisions): its state, the model it runs on and why (the
  * router's `meta.route` when it chose), where it works, the check's verdict, the other jobs of the lane, and the
- * phone's actions: approve or reject the finished run, cancel a job that is still going. Landing stays on the machine
- * (`cs land`), so the screen shows the command. Each action keeps one Idempotency-Key until it is recorded.
+ * phone's actions: approve or reject the finished run, cancel a job that is still going, and ask to land it when the
+ * job's `actions.land` says so (CLIENT-API.md "Request landing from a job"). The land request's stage is followed on
+ * the screen's own refresh; an owner confirms the pin from Waiting. Each action keeps one Idempotency-Key until it is
+ * recorded.
  */
 class Lane extends DirectorScreen
 {
@@ -34,6 +37,12 @@ class Lane extends DirectorScreen
 
     /** @var list<array{job_id: string, state: string, phase: string}> every job of the lane, oldest first */
     public array $attempts = [];
+
+    /** @var array<string, mixed> the job's newest land request (`GET land-requests/{id}`), or empty */
+    public array $landRequest = [];
+
+    /** When this screen first saw its land request expire while landing (Unix seconds), for the safety cap only. */
+    public ?int $lateOutcomeSince = null;
 
     public string $cancelKey = '';
 
@@ -82,8 +91,101 @@ class Lane extends DirectorScreen
             $this->receipt = $runId !== '' && is_array($this->run['decision'] ?? null)
                 ? Json::record($director->find('runs/'.rawurlencode($runId).'/decision'))
                 : [];
+            $this->followLandRequest($director);
             $this->loaded = true;
         });
+    }
+
+    /**
+     * Read the job's newest land request named by `land_request`, again on each refresh until its stage is final.
+     * A page load only reads; it never asks for a land to find one.
+     */
+    private function followLandRequest(DirectorClient $director): void
+    {
+        // The request just asked for is followed even before the job record names it.
+        $id = Json::string(Json::record($this->job['land_request'] ?? null)['id'] ?? null, Json::string($this->landRequest['id'] ?? null));
+        if ($id === '') {
+            $this->landRequest = [];
+
+            return;
+        }
+        if (Json::string($this->landRequest['id'] ?? null) === $id && LandRequests::finished($this->landRequest) && ! $this->awaitingLateOutcome()) {
+            return;
+        }
+        $request = $director->find('land-requests/'.rawurlencode($id));
+        $this->landRequest = $request ?? Json::record($this->job['land_request'] ?? null);
+    }
+
+    /**
+     * An expiry while landing can still move once, to landed or red, when the claiming node reports its outcome late
+     * (CLIENT-API.md `expired`). The screen reads it again on each refresh (which reads the job too) until the Director
+     * ends the wait: the request leaves `expired`, or the job's `actions.land` turns true. A safety cap stops it if
+     * neither comes.
+     */
+    public function awaitingLateOutcome(): bool
+    {
+        if (! LandRequests::expiredWhileLanding($this->landRequest) || self::action($this->job, 'land')) {
+            return false;
+        }
+        $this->lateOutcomeSince ??= now()->getTimestamp();
+
+        return now()->getTimestamp() - $this->lateOutcomeSince < LandRequests::LateOutcomeSafetyCap;
+    }
+
+    /**
+     * The Land button shows only when the job's `actions.land` is true: the Director alone says whether asking now
+     * would succeed for this caller. It sets it false while a request is on its way, and for 30 minutes after an
+     * expiry while landing, so this screen adds no rule of its own.
+     */
+    public function canLand(): bool
+    {
+        return self::action($this->job, 'land');
+    }
+
+    /**
+     * Ask the Director to land this job (POST jobs/{id}/land, no body); asking again returns the same request.
+     */
+    public function requestLand(): void
+    {
+        if (! $this->canLand()) {
+            return;
+        }
+        $action = 'land:'.$this->jobId;
+        try {
+            $answer = $this->director()->write('jobs/'.rawurlencode($this->jobId).'/land', [], $this->keyFor($action));
+        } catch (DirectorUnavailable) {
+            $this->problem = 'The Director could not be reached, so the land request may not have arrived. Asking again is safe.';
+
+            return;
+        } catch (DirectorRefused $refused) {
+            $this->answered($action);
+            $problem = $this->refused($refused);
+            $this->refresh();
+            $this->problem = $problem;
+
+            return;
+        }
+
+        $this->answered($action);
+        $this->landRequest = $answer->body;
+        $this->problem = '';
+        $this->refresh();
+    }
+
+    /**
+     * Open the land request in Waiting, where an owner reviews the pin and confirms it.
+     */
+    public function reviewLandPin(): void
+    {
+        $id = Json::string($this->landRequest['id'] ?? null);
+        if ($id !== '') {
+            $this->openLink('approval', $id);
+        }
+    }
+
+    public function mayConfirmLand(): bool
+    {
+        return LandRequests::stage($this->landRequest) === 'waiting_on_owner' && $this->mayDecideApproval($this->landRequest);
     }
 
     public function approveRun(): void
@@ -163,7 +265,7 @@ class Lane extends DirectorScreen
         $state = $this->cancelState();
 
         return ! $this->finished() && ($state === '' || $state === 'applied')
-            && (self::action($this->job, 'cancel') ?? ($this->can('control_work') && $this->mine($this->intent) && $this->mine($this->job)));
+            && self::action($this->job, 'cancel');
     }
 
     public function finished(): bool
@@ -179,7 +281,7 @@ class Lane extends DirectorScreen
     public function canDecide(): bool
     {
         return $this->run !== [] && $this->receipt === [] && ! $this->landed()
-            && (self::action($this->run, 'decide') ?? ($this->can('decide_run') && $this->mine($this->intent) && $this->mine($this->job)));
+            && self::action($this->run, 'decide');
     }
 
     public function landed(): bool
@@ -187,23 +289,29 @@ class Lane extends DirectorScreen
         return Json::string(Json::record($this->job['land'] ?? null)['state'] ?? null) === 'landed';
     }
 
-    public function landCommand(): string
+    /**
+     * A land from the command line (`cs land`) that failed or was refused, read-only: the job's own `land` record,
+     * shown only when the job has no land request (a request shows its own status instead).
+     *
+     * @return array{heading: string, reason: string}|null
+     */
+    public function commandLineLandFailure(): ?array
     {
-        $meta = Json::record($this->intent['meta'] ?? null);
-        $repo = Json::string($meta['repo'] ?? null);
-        $lane = Json::string($meta['lane'] ?? null);
-        $decision = $this->receipt['decision'] ?? null;
-        $approved = $decision === 'approve' || ($decision === null && ($this->run['verdict'] ?? null) === 'pass');
-        if ($this->planning()) {
-            return '';
+        if (($this->job['land_request'] ?? null) !== null || $this->landRequest !== []) {
+            return null;
         }
-
-        if ($this->landed() || ! $approved || ($this->job['state'] ?? null) !== 'done'
-            || ! preg_match('/\A[a-z0-9._-]+\z/', $repo) || ! preg_match('/\A[a-z0-9._-]+\z/', $lane)) {
-            return '';
+        $land = Json::record($this->job['land'] ?? null);
+        $heading = match (Json::string($land['state'] ?? null)) {
+            'failed' => 'Landing failed',
+            'refused' => 'Landing was refused',
+            default => null,
+        };
+        if ($heading === null) {
+            return null;
         }
+        $reason = trim(Json::string($land['reason'] ?? null));
 
-        return 'cs land '.$repo.' '.$lane;
+        return ['heading' => $heading, 'reason' => $reason !== '' ? $reason : 'No reason was recorded.'];
     }
 
     public function render(): View

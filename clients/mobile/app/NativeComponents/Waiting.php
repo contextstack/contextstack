@@ -11,6 +11,7 @@ use App\Native\ActsOnReleases;
 use App\Native\AnswersNeedsYou;
 use App\Native\BrowserActions;
 use App\Native\DirectorScreen;
+use App\Native\LandRequests;
 use App\Native\ReleaseApprovals;
 use App\Native\ShowsBrowserScreenshot;
 use Illuminate\View\View;
@@ -221,7 +222,7 @@ class Waiting extends DirectorScreen
     }
 
     /**
-     * Approve or deny. A release (install or rollback) or a browser action asks for the device unlock first.
+     * Approve or deny, straight away: the app lock is the only device unlock.
      */
     public function decide(string $id, string $decision): void
     {
@@ -230,22 +231,23 @@ class Waiting extends DirectorScreen
             || ($decision === 'approve' && ! ActionApprovals::decidable($approval))) {
             return;
         }
-        if (ReleaseApprovals::isRelease($approval) || BrowserActions::is($approval)) {
-            $this->askUnlock('release-decide', $id, $decision);
-
-            return;
-        }
-
+        $this->problem = '';
         $this->sendDecision($id, $decision);
     }
 
     protected function sendDecision(string $id, string $decision): void
     {
-        $release = ReleaseApprovals::isRelease($this->approvals[$id] ?? []);
-        // A browser action also stays shown, so its approved or denied state follows the decision.
-        $keep = $release || BrowserActions::is($this->approvals[$id] ?? []);
+        $approval = $this->approvals[$id] ?? [];
+        $release = ReleaseApprovals::isRelease($approval);
+        $jobLand = LandRequests::is($approval);
+        // A browser action or a job's land also stays shown, so its approved or denied state follows the decision.
+        $keep = $release || $jobLand || BrowserActions::is($approval);
+        // A job's land is confirmed against the pin it shows: its revision goes with the decision.
+        $body = $jobLand && is_int($approval['revision'] ?? null)
+            ? ['decision' => $decision, 'revision' => $approval['revision']]
+            : ['decision' => $decision];
         try {
-            $this->director()->write('action-approvals/'.rawurlencode($id).'/decide', ['decision' => $decision], $this->keyFor('decide:'.$id.':'.$decision));
+            $this->director()->write('action-approvals/'.rawurlencode($id).'/decide', $body, $this->keyFor('decide:'.$id.':'.$decision));
         } catch (DirectorRefused $refused) {
             $this->answered('decide:'.$id.':'.$decision);
             if ($refused->status === 401) {
@@ -258,6 +260,15 @@ class Waiting extends DirectorScreen
                 $this->selected = null;
                 $this->refresh();
                 $this->problem = 'This request is no longer yours to decide, or it is gone. The list now shows what waits on you.';
+
+                return;
+            }
+            if ($refused->status === 409 && $jobLand) {
+                // A stale revision, a moved lane or an unpinned request: show the new pin; never retry.
+                $this->selected = $id;
+                unset($this->approvals[$id]);
+                $this->refresh();
+                $this->problem = LandRequests::StalePin;
 
                 return;
             }
@@ -291,6 +302,9 @@ class Waiting extends DirectorScreen
         // A release stays shown, so its waiting state and then its smoke result follow the approval.
         $this->selected = $keep ? $id : null;
         $this->refresh();
+        if ($jobLand && $decision === 'approve') {
+            $this->notice = 'Confirmed. The node lands the pinned commit; open the job to follow it.';
+        }
         if ($release && $decision === 'approve') {
             $this->notice = 'Approved. The node switches releases and runs the smoke trial; if the trial fails it restores the previous release.';
         }

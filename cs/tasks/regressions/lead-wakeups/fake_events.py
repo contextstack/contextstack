@@ -5,7 +5,13 @@ from __future__ import annotations
 import json
 import queue
 import threading
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+# Importers (lead-wakeups, lead-session-host's sandbox smoke) don't all put _lib on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "_lib"))
+from http_fixture import read_request_body  # noqa: E402
 
 
 class FakeDirector:
@@ -36,11 +42,10 @@ class FakeDirector:
                 return
 
             def do_POST(self):  # noqa: N802
+                raw = read_request_body(self)
                 if not self.headers.get("Authorization", "").startswith("Bearer "):
                     self.send_error(401)
                     return
-                length = int(self.headers.get("Content-Length") or 0)
-                raw = self.rfile.read(length) if length else b"{}"
                 try:
                     payload = json.loads(raw.decode("utf-8") or "{}")
                 except ValueError:

@@ -36,7 +36,7 @@ Automatic updates are disabled for these builds; distributing an update feed rem
 
 ## Related docs
 
-- [Getting started](getting-started.md) — install ContextStack and use the browser UI via `cs ui`.
+- [Getting started](getting-started.md) — install ContextStack, and pair the app with `cs pair <name>`.
 - NativePHP: [Desktop docs](https://nativephp.com/docs/desktop/2/getting-started/installation).
 
 ## Links and menu

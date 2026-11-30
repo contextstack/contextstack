@@ -2,7 +2,7 @@
 # ops/bin/await — operator-called. Block until an enqueue id is
 # terminal. Dead running pid → close(error) so the queue learns.
 # Not a model tool.
-from _estate_io import iter_jsonl, state_dir, pid_live
+from _estate_io import iter_jsonl, state_dir, worker_live
 from _dispatch import TERMINAL, first_terminal, qid
 import json, subprocess, sys, time
 from pathlib import Path
@@ -45,7 +45,7 @@ def status(jid):
     last = last_for(jid)
     if not last:
         return None
-    if last.get("state") == "running" and not pid_live(int(last.get("pid") or 0)):
+    if last.get("state") == "running" and not worker_live(last):
         return close_dead(jid, last.get("spec", "")) or last
     return last
 

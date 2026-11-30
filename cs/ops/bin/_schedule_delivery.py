@@ -118,7 +118,7 @@ def deliver(targets, markdown, identity, config_dir, *, schedule_id=None, source
                 url = install.get("director")
                 if not url:
                     raise ValueError("conversation delivery requires a configured Director")
-                director = Director(url, config_dir.parent / "state/director/local-credential")
+                director = Director.configured(config_dir.parent, url, config=config_dir)
                 if schedule_id and install.get("node"):
                     body["schedule_key"] = "%s/%s" % (install["node"], schedule_id)
             conversation = target["conversation"]

@@ -46,6 +46,7 @@ with scratch_dir(prefix="cli-machine-finisher-") as tmp:
     assert source.count('"/tmp"') == 3, "grading scratch parents moved"
     finisher.write_text(source.replace('"/tmp"', repr(str(root))))
     (code / "ESTATE").write_text("fixture\n")
+    shutil.copytree(CS / "agents", code / "agents", dirs_exist_ok=True)
     (code / "config/repos.json").write_text(json.dumps({"demo": str(repo)}))
     (home / ".gitconfig").write_text("[user]\nname = Fixture\nemail = fixture@example.test\n")
     git = shutil.which("git")
@@ -96,8 +97,11 @@ sys.exit(_executor.main())
         ("pass", 0, "done"), ("fail", 1, "check"), ("native", 1, "executor_exit_7"),
         ("refused", 1, "preflight"),
         ("skip", 0, "preflight_skip"), ("lane", 0, "done"), ("grant", 1, "grant_paths"),
-        ("hosted", 0, "done"),
+        ("hosted", 0, "done"), ("idle", 1, "no_changes"), ("idle-reader", 0, "done"), ("committed", 0, "done"),
     )
+    lane_cases = ("lane", "grant", "idle", "idle-reader", "committed")
+    writers = {"lane": "coder", "idle": "coder", "committed": "coder", "idle-reader": "reviewer",
+               "read-only": "researcher"}
     if sys.platform == "darwin":
         cases += (("read-only", 0, "done"), ("planning", 0, "done"))
     cases += (("expired", 1, "check_timeout"),)
@@ -110,6 +114,11 @@ case "$1" in
     *) exit 2;;
 esac
 """
+        if case in ("idle", "idle-reader"):
+            agent = "#!/bin/sh\nprintf '%s\\n' 'early narration' '' 'looked around' '' " \
+                    "'Blocked: the repository is read-only.' 'No files changed.'\n"
+        if case == "committed":
+            agent = cli_script + "git add candidate.txt && git commit -qm agent\n"
         executable(fake, agent + ("exit 7\n" if case == "native" else ""))
         task = code / "tasks" / ("turn" if case == "hosted" else case)
         task.mkdir(parents=True)
@@ -123,8 +132,10 @@ exit %d
 """ % (3 if skip else 1))
         order = {"executor": "fixture", "task": str(task), "trial": 1}
         spec = "id: fixture\nmodel: fixture\ntrials: 1\n"
-        if case in ("lane", "grant"):
+        if case in lane_cases:
             spec += "repo: demo\nlane: fixture-lane\n"
+        if case in writers:
+            order["agent"] = writers[case]
         if case in ("read-only", "planning"):
             spec += "repo: demo\nrepo_read_only: true\n"
         if case == "planning":
@@ -150,7 +161,7 @@ exit %d
 
         path, child_env = reserve(code, env, order)
         # This fixture deliberately separates execution from recovery finishing.
-        lease = lane_owner(repo, "fixture-lane") if case in ("lane", "grant") else nullcontext()
+        lease = lane_owner(repo, "fixture-lane") if case in lane_cases else nullcontext()
         with patch.dict(os.environ, env, clear=True), lease as binding:
             if binding:
                 order["_cs_lane_binding"] = binding
@@ -207,6 +218,13 @@ exit %d
         assert row["stop"] == expected_stop, (case, row)
         if case == "grant":
             assert "candidate.txt" in row["note"], row
+        if case == "idle":
+            assert row["verdict"] == "fail" and "branch" not in row, row
+            assert row["reason"] == ("agent's last message: looked around / Blocked: the repository is read-only. "
+                                     "/ No files changed."), row
+            assert load(path / "terminal.json")["verdict"] == "fail"
+        if case in ("idle-reader", "committed"):
+            assert row["verdict"] == "pass", row
         if case in ("read-only", "planning"):
             assert not list(path.glob("read-only-*"))
             assert "branch" not in row
@@ -235,7 +253,7 @@ exit %d
             exclude.unlink()
         shutil.rmtree(state)
         state.mkdir()
-        if case in ("lane", "grant"):
+        if case in lane_cases:
             git_run("worktree", "remove", "--force", str(root / "fixture-lane"))
             git_run("branch", "-f", "lane/fixture-lane", base)
 

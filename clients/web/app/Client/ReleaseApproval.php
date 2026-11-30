@@ -66,48 +66,33 @@ final class ReleaseApproval
     }
 
     /**
-     * Whether this device may clear the request. The record's `actions.clear` alone decides when sent; otherwise
-     * an owner may clear an open request, one approved and not reported, an interrupted one, or a rollback still
-     * waiting on jobs, as the Director allows (director/src/lead_install.rs CLEARABLE).
+     * Whether this device may clear the request: the record's `actions.clear`.
      *
      * @param  array<string, mixed>  $approval
      */
     public static function clearable(array $approval): bool
     {
-        return RecordActions::allows($approval, 'clear', function () use ($approval): bool {
-            $outcome = is_array($approval['outcome'] ?? null) ? $approval['outcome'] : [];
-            if (($outcome['cleared'] ?? false) === true || ($outcome['acknowledged'] ?? false) === true || ! self::ownerHere()) {
-                return false;
-            }
-
-            return match ($approval['status'] ?? null) {
-                'pending', 'needs_owner' => true,
-                'approved' => in_array($outcome['status'] ?? null, [null, 'unknown', 'interrupted'], true) || self::rollbackWaiting($approval),
-                default => false,
-            };
-        });
+        return RecordActions::allows($approval, 'clear');
     }
 
     /**
-     * Whether this device may approve or deny: the record's `actions.decide`, else the owner rule (release switches
-     * are owner-only).
+     * Whether this device may approve or deny: the record's `actions.decide`.
      *
      * @param  array<string, mixed>  $approval
      */
     public static function decidable(array $approval): bool
     {
-        return ($approval['status'] ?? null) === 'needs_owner'
-            && RecordActions::allows($approval, 'decide', fn (): bool => self::ownerHere());
+        return ($approval['status'] ?? null) === 'needs_owner' && RecordActions::allows($approval, 'decide');
     }
 
     /**
-     * Whether this device may acknowledge a waiting rollback: `actions.answer`, else the owner rule.
+     * Whether this device may acknowledge a waiting rollback: the record's `actions.answer`.
      *
      * @param  array<string, mixed>  $approval
      */
     public static function acknowledgeable(array $approval): bool
     {
-        return self::rollbackWaiting($approval) && RecordActions::allows($approval, 'answer', fn (): bool => self::ownerHere());
+        return self::rollbackWaiting($approval) && RecordActions::allows($approval, 'answer');
     }
 
     /**
@@ -143,12 +128,5 @@ final class ReleaseApproval
         $id = is_array($detail) ? ($detail['approval_id'] ?? null) : null;
 
         return is_string($id) && $id !== '' ? $id : null;
-    }
-
-    private static function ownerHere(): bool
-    {
-        $identity = app(Identity::class);
-
-        return $identity->legacy() || (bool) ($identity->me()['owner'] ?? false);
     }
 }

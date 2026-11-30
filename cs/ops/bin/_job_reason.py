@@ -31,6 +31,8 @@ SECRET_SHAPES = (
     (re.compile(r"()()\b(eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_.-]+)"), r"\1\2<redacted>"),
 )
 JOB_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_PEM_START = re.compile(r"(?i)-----BEGIN [A-Z0-9 ]{0,80}PRIVATE KEY-----")
+_PEM_END = re.compile(r"(?i)-----END [A-Z0-9 ]{0,80}PRIVATE KEY-----")
 
 
 def redact(text):
@@ -39,6 +41,14 @@ def redact(text):
     for pattern, replacement in SECRET_SHAPES:
         text = pattern.sub(replacement, text)
     return text
+
+
+def redact_diagnostic(text):
+    return redact(re.sub(r"\b(?:https?|socks5h?)://[^\s<>]+", "[redacted URL]", str(text or "")))
+
+
+def diagnostic_tail(text, limit=8192):
+    return redact_diagnostic(text).encode("utf-8")[-limit:].decode("utf-8", "ignore")
 
 
 def redact_obj(value):
@@ -101,3 +111,23 @@ def append_job_log(path, text):
         out.write(body if body.endswith("\n") else body + "\n")
         out.flush()
         os.fsync(out.fileno())
+
+
+def job_log_lines(stream):
+    """Decode worker output and suppress multiline private keys before appending lines."""
+    in_key = False
+    for line in stream:
+        line = line.decode("utf-8", "replace")
+        if in_key:
+            closing = _PEM_END.search(line)
+            if not closing:
+                yield ""
+                continue
+            line = line[closing.end():]
+            in_key = False
+        line = redact(line)
+        opening = _PEM_START.search(line)
+        if opening:
+            line = line[:opening.start()] + "<redacted>\n"
+            in_key = True
+        yield line

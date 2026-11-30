@@ -30,6 +30,10 @@ fn not_found(what: &str) -> Reply {
 pub struct No(pub u16, pub &'static str, pub String, pub Value);
 
 impl No {
+    pub(crate) fn unknown_route() -> Self {
+        Self(404, "unknown_route", "no such route".into(), Value::Null)
+    }
+
     pub fn invalid(detail: &str) -> Self {
         Self(422, "invalid_request", detail.to_string(), Value::Null)
     }
@@ -432,28 +436,6 @@ fn intent_origin_fields(
     crate::work_trace::resolve_origin(db, origin, client, from_job)
 }
 
-fn submit_conversation(
-    db: &ScopedConnection,
-    client: &Client,
-    from_job: Option<&str>,
-) -> Result<Option<String>, String> {
-    if client.kind == crate::access::Kind::Lead {
-        return Ok(client.conversation_id.clone());
-    }
-    let Some(job) = from_job else {
-        return Ok(None);
-    };
-    let conversation: Option<String> = db.query_row(
-        "SELECT COALESCE((SELECT conversation_id FROM turns WHERE +org_id = :org_id AND job_id = ?1),
-                         (SELECT i.conversation_id FROM (SELECT * FROM jobs WHERE +org_id = :org_id) j JOIN (SELECT * FROM intents WHERE +org_id = :org_id) i
-                          ON i.intent_id = j.intent_id WHERE j.job_id = ?1))",
-        params![job],
-        |r| r.get::<_, Option<String>>(0),
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(conversation)
-}
-
 fn submitted_job(
     state: &State,
     db: &ScopedConnection,
@@ -548,22 +530,14 @@ pub fn submit(state: &State, call: &Call, client: &Client) -> Reply {
     let lead_conversation = (client.kind == crate::access::Kind::Lead)
         .then(|| client.conversation_id.clone())
         .flatten();
-    let conversation = match submit_conversation(&tx, client, want["source"]["from_job"].as_str()) {
-        Ok(c) => c,
-        Err(e) => return internal(&e),
+    let conversation = match crate::policy::authorized_submit_conversation(
+        &tx,
+        client,
+        want["source"]["from_job"].as_str(),
+    ) {
+        Ok(conversation) => conversation,
+        Err(reply) => return *reply,
     };
-    if let Some(id) = &conversation {
-        let allowed = client.reload_member(&tx).and_then(|fresh| {
-            fresh.map_or(Ok(false), |fresh| {
-                crate::policy::can_control_conversation(&tx, &fresh, id)
-            })
-        });
-        match allowed {
-            Ok(true) => {}
-            Ok(false) => return crate::policy::denied(),
-            Err(e) => return internal(&e),
-        }
-    }
     let mut plan = match submitted_job(state, &tx, &want, files) {
         Ok(plan) => plan,
         Err(no) => return no.reply(),

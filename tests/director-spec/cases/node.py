@@ -237,13 +237,21 @@ def _(ctx):
 def _(ctx):
     """rejected and conflict answers leave the entry in the outbox, reported failed."""
     rig = ctx.rig
-    rig.spool_run("nspec-r5")
-    for status in ("rejected", "conflict"):
+    for pending, status in enumerate(("rejected", "conflict"), start=1):
+        run_id = "nspec-r5-" + status
+        rig.spool_run(run_id)
         rig.director.envelope_answer = {"status": status, "error": "stand-in says " + status}
         rc, out, _ = rig.op("spool-send")
-        ctx.expect(rc == 0 and out.get("sent") == 0 and out.get("pending") == 1 and status in json.dumps(out.get("failed")),
+        ctx.expect(rc == 0 and out.get("sent") == 0 and out.get("pending") == pending
+                   and status in json.dumps(out.get("failed"))
+                   and (rig.state / ("outbox/" + run_id + ".json")).is_file(),
                    status + ": kept", out)
-    ctx.expect(not (rig.state / "outbox/acked/nspec-r5.json").exists(), "never moved to acked/")
+        ctx.expect(not (rig.state / ("outbox/acked/" + run_id + ".json")).exists(), "never moved to acked/")
+        if status == "rejected":
+            before = len(rig.calls("POST", "envelopes"))
+            _, retry, _ = rig.op("spool-send")
+            ctx.expect(len(rig.calls("POST", "envelopes")) == before and not retry.get("failed"),
+                       "permanent rejection is not sent or logged again", retry)
 
 
 @case(N, "envelopes", "node-send-foreign-ack-kept")

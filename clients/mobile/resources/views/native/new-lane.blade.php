@@ -27,7 +27,7 @@
             @if ($problem !== '')
                 <native:text ref="problem" class="text-sm text-theme-destructive">{{ $problem }}</native:text>
             @endif
-            @include('native.partials.signed-out')
+            @include('native.partials.signed-out', ['screen' => $this])
 
             @if ($this->can('start_work'))
                 <native:button label="Start lane" variant="primary" class="w-full" @tap="start" />

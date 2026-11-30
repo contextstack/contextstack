@@ -94,7 +94,8 @@ def close_processes(processes, captured, step=None):
         raise CleanupFailed(error, stdout, stderr, captured.get("returncode")) from error
 
 
-def run_process(command, workspace, env, timeout, input_text=None, on_started=None, memory_cap_mb=None, on_evidence=None):
+def run_process(command, workspace, env, timeout, input_text=None, on_started=None, memory_cap_mb=None,
+                on_evidence=None, merged_output=None):
     check_environment(env)
     from _job_memory import prepare_job
     command, env, marker = prepare_job(command, env)
@@ -108,7 +109,8 @@ def run_process(command, workspace, env, timeout, input_text=None, on_started=No
     try:
         proc = subprocess.Popen(command, cwd=workspace, env=env, start_new_session=True,
                                 stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                stdout=subprocess.PIPE if merged_output is None else merged_output,
+                                stderr=subprocess.PIPE if merged_output is None else subprocess.STDOUT, text=True)
         from _job_memory import JobProcesses
         processes = JobProcesses(proc.pid, workspace, marker=marker)
         if not hasattr(processes, "evidence"):
@@ -131,6 +133,14 @@ def run_process(command, workspace, env, timeout, input_text=None, on_started=No
         killed = True
     def cancel(_signum, _frame):
         raise KeyboardInterrupt()
+
+    def communicate(text=None, *, timeout):
+        stdout, stderr = proc.communicate(text, timeout=timeout)
+        if merged_output is not None:
+            merged_output.seek(0)
+            return merged_output.read(), ""
+        return stdout, stderr
+
     try:
         if monitor is not None:
             monitor.start()
@@ -140,13 +150,13 @@ def run_process(command, workspace, env, timeout, input_text=None, on_started=No
             signal.signal(signal.SIGTERM, cancel)
             if cancelled:
                 raise KeyboardInterrupt()
-            stdout, stderr = proc.communicate(input_text, timeout=timeout)
+            stdout, stderr = communicate(input_text, timeout=timeout)
         except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
             signal.signal(signal.SIGTERM, defer_cancel)
             kill_group()
             # communicate retains output read before the timeout. Reading pipes
             # directly loses it and can hang on a surviving child's open pipe.
-            stdout, stderr = proc.communicate(timeout=5)
+            stdout, stderr = communicate(timeout=5)
             captured.update(output=(stdout, stderr), returncode=proc.returncode)
             if isinstance(error, subprocess.TimeoutExpired):
                 raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr) from None

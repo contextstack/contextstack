@@ -6,14 +6,14 @@ start tick or schedule-tick). One per state root
 (<state>/node/listen.lock); a second exits 0 {"skip": "already listening"}; a host without a director receiver
 exits 0 {"skip": "not a node"}.
 
-tick runs on offers and every 60 s: it pulls jobs (job-pull, GET jobs), admits one, runs it, finalizes
+tick runs on offers and every 60 s: it pulls jobs (job-pull, GET jobs), fills free seats, finalizes
 and spools. This process runs beside the work, never queued behind it:
   work      one GET work?after=<cursor> always open (45 s timeout; the Director answers within 30 s), asked again at
             once with the returned cursor; after an error, a backoff (1 s doubling to 30 s) and a request without
             `after`. Jobs go through _node_intake.take, the same path as job-pull (queued once, accepted). A newly
-            queued job starts tick at once when nothing is running. With work running, Director turns can
+            queued job can start tick even when jobs are running. With work running, Director turns can
             start a separate turn-only tick in the reserved seat. Pending turns retry every second;
-            other jobs retry every 15 s while nothing runs.
+            other jobs retry every 15 s while queued.
   control   each message to _node_control.handle in its own thread (record first, received, act, outcome);
             unreported outcomes are retried every 10 s. After a cancel, spool-send delivers its job_terminal.
   status    POST status with the active dispatch jobs (queued, running with its run_id) whenever the set
@@ -50,7 +50,7 @@ NODE_SETTINGS = node_env()
 from _director_client import PROTOCOL, Client, DirectorUnreachable, receiver_config  # noqa: E402
 from _browser_action_jobs import poll as poll_browser_actions  # noqa: E402
 from _dispatch import TERMINAL, qid  # noqa: E402
-from _estate_io import append_jsonl, pid_live, read_jsonl  # noqa: E402
+from _estate_io import append_jsonl, worker_live, read_jsonl  # noqa: E402
 from _repos import inventory as repo_inventory  # noqa: E402
 from _node_control import handle, prepare, read_json, report_pending, write_json  # noqa: E402
 from _node_events import live_runs, send as send_events  # noqa: E402
@@ -118,7 +118,7 @@ class Listener:
             closed = {qid(row) for row in rows if row.get("state") in TERMINAL and qid(row)}
             for row in rows:
                 jid = qid(row)
-                if row.get("state") != "running" or not jid or jid in closed or pid_live(int(row.get("pid") or 0)):
+                if row.get("state") != "running" or not jid or jid in closed or worker_live(row):
                     continue
                 terminal = dict(row)
                 terminal.update({
@@ -131,9 +131,9 @@ class Listener:
                     "error": orphan_error(),
                     "reason": NODE_RESTART_REASON,
                 })
-                append_jsonl(shelf, terminal, sort_keys=False, compact=False, sync=True, encoding="utf-8")
                 if terminal.get("director_job") and terminal.get("state") in TERMINAL:
-                    spool_job_terminal(outbox_dir(), shelf, terminal)
+                    terminal = spool_job_terminal(outbox_dir(), shelf, terminal)
+                append_jsonl(shelf, terminal, sort_keys=False, compact=False, sync=True, encoding="utf-8")
                 closed.add(jid)
                 recovered.append(str(terminal.get("director_job") or jid))
         finally:
@@ -171,31 +171,35 @@ class Listener:
             return {"ok": False, "error": str(error)}
 
     def kick(self, why, now=None, popen=None):
-        """Kick ordinary work when idle, or a turn-only tick beside running work."""
+        """Kick ordinary admission or give an interactive turn the reserved seat."""
         now = time.time if now is None else now
         popen = subprocess.Popen if popen is None else popen
         if not self.dispatch:
             return
         with self.lock:
             active = self.active()
-            busy = (self.kicked is not None and self.kicked.poll() is None
-                    or any(a["state"] == "running" for a in active))
-            if busy and (not any(a["state"] == "queued" and a.get("interactive") for a in active)
-                         or any(a.get("reserved") for a in active)
-                         or (self.turn_kicked is not None and self.turn_kicked.poll() is None
-                             and now() - self.kicked_at < 1)):
+            queued = [a for a in active if a["state"] == "queued"]
+            dispatching = self.kicked is not None and self.kicked.poll() is None
+            running = any(a["state"] == "running" for a in active)
+            turn_only = ((dispatching or running)
+                         and any(a.get("interactive") for a in queued)
+                         and not any(a.get("reserved") for a in active))
+            if turn_only and (self.turn_kicked is not None and self.turn_kicked.poll() is None
+                              and now() - self.kicked_at < 1):
                 return
-            args = [sys.executable, str(HERE / "tick")]
-            if busy:
+            if not turn_only and (dispatching or (running and not queued)):
+                return
+            args = [sys.executable, str(HERE / "tick"), "--dispatch"]
+            if turn_only:
                 args.append("--turn-seat")
             proc = popen(args, stdin=subprocess.DEVNULL, cwd=str(self.code),
                          start_new_session=True)
-            if busy:
+            if turn_only:
                 self.turn_kicked = proc
             else:
                 self.kicked = proc
             self.kicked_at = now()
-        # Reaped as soon as it exits: an unreaped tick is a zombie, and a zombie's pid still looks alive to pid_live,
+        # Reaped as soon as it exits: an unreaped tick is a zombie, and a zombie's PID still exists,
         # so a "running" row it left was never closed (2026-11-11).
         threading.Thread(target=proc.wait, daemon=True).start()
         say(event="tick", why=why, pid=proc.pid)
@@ -209,7 +213,7 @@ class Listener:
                 latest[j] = r
         out = []
         for j, r in latest.items():
-            if r["state"] == "pending" or (r["state"] == "running" and pid_live(int(r.get("pid") or 0))):
+            if r["state"] == "pending" or (r["state"] == "running" and worker_live(r)):
                 out.append({"job_id": str(r.get("director_job") or j), "run_id": None,
                             "state": "queued" if r["state"] == "pending" else "running",
                             "started_at": r.get("ts") if r["state"] == "running" else None,
@@ -264,7 +268,9 @@ class Listener:
                 say(event="control", control_id=rec["control_id"], kind=rec.get("kind"), outcome=rec.get("outcome"),
                     detail=rec.get("detail"), reported=rec.get("reported"))
                 if rec.pop("applied_now", False) and rec.get("kind") == "cancel":
-                    self.op("spool-send")  # the job_terminal, after the first apply only (never on a re-list)
+                    out = self.op("spool-send")  # the job_terminal, after the first apply only (never on a re-list)
+                    if out.get("rejected"):
+                        say(event="spool", rejected=out["rejected"])
         except Exception as error:  # noqa: BLE001 — one message's failure must not end the listener; it is retried
             say(event="error", what="control", detail="%s: %s" % (type(error).__name__, str(error)[:500]))
         finally:

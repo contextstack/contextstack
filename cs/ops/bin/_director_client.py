@@ -134,7 +134,7 @@ class Client:
         data, ctype = (raw, "application/octet-stream") if raw is not None else (
             (json.dumps(body).encode("utf-8"), "application/json") if body is not None else (None, None))
         request = urllib.request.Request(self.base + path, data=data, method=method)
-        request.add_header("Authorization", "Bearer " + self.token)
+        request.add_unredirected_header("Authorization", "Bearer " + self.token)
         request.add_header("Accept", "application/json")
         sent = self.protocol
         shared_path = PROTOCOL1_PATH.fullmatch(path.split("?")[0])

@@ -13,23 +13,74 @@ def pin_lead_node(o, node):
 C = "client"
 
 
-@case(C, "lead-conversation", "land-policy-and-one-use")
+@case("director", "lead-conversation", "land-policy-finalized-runs-and-marker", impls=("rust",))
 def _(ctx):
-    import json
+    from cases.client import accept, finish, lead, submitted
+    from cases.policy import device
+
+    node, local = ctx.node2(), owner(ctx)
+    pin_lead_node(local, node)
+    member = device(ctx, "member")
+    project = local.call("POST", "projects", body={"name": "landing"}, key=new_key()).json["project"]
+    project_id = project["project_id"]
+    conv = member.call("POST", "conversations", body={
+        "node": node.name, "spec": "hosted-lead", "model": "claude-code-sonnet", "project_id": project_id,
+    }, key=new_key()).json["conversation"]
+    hosted = lead(ctx, local, conv)
+    commit, base = "1" * 40, "2" * 40
+    marker = {"requested_by": "lead"}
+    no_review = "waiting for owner: no approving review from a different vendor"
+    confirmation = "The owner must approve this pinned land request."
+    scenarios = (
+        ("lead-cross-vendor", hosted, {}, False, None),
+        ("lead-same-vendor", hosted, {}, True, no_review),
+        ("owner-marked-cross-vendor", local, marker, False, None),
+        ("owner-marked-same-vendor", local, marker, True, no_review),
+        ("member-marked-cross-vendor", member, marker, False, confirmation),
+        ("owner-unmarked-cross-vendor", local, None, False, confirmation),
+    )
+    def done(lane, actor, role, model, reported, **check_fields):
+        meta = {"repo": "fixture", "lane": lane, "agent": role,
+                "task_type": "review" if role == "reviewer" else "build"}
+        job = submitted(ctx, actor, node, project_id=project_id, meta=meta)["jobs"][0]["job_id"]
+        accept(ctx, node, job)
+        # The finalized ledger row has flat fields. The envelope carries the separate usage object.
+        row = {"model": model, "reported_model": reported, "cost_class": "subscription", "row_version": 2,
+               "branch": "lane/" + lane, "lane": {
+                   "repo": "fixture", "lane": lane, "path": lane, "branch": "lane/" + lane,
+                   "base": "main", "dirty_at_start": False,
+               }, **check_fields}
+        finish(ctx, node, job, run_id=lane + "-" + role, row_fields=row,
+               usage_source={"model": model, "class": "subscription", "reported_model": reported})
+        return job
+
+    for lane, caller, body, same_vendor, reason in scenarios:
+        actor = member if caller is member else hosted
+        model, reported = ("claude-code-sonnet", "claude-sonnet-5") if same_vendor else ("codex", "gpt-6.2-sol")
+        job = done(lane, actor, "coder", model, reported, base_sha=base)
+        done(lane, actor, "reviewer", "claude-code-opus", "claude-opus-5-5",
+             base_sha=commit, review_verdict="approve")
+        request = caller.call("POST", f"jobs/{job}/land", body=body)
+        ctx.expect(request.status == 200, lane + " request accepted", request)
+        path = "land-requests/" + request.json["id"]
+        decision = node.call("POST", path + "/inspect", body={
+            "commit": commit, "base": base, "protected": False, "tracing": False,
+            "land_check": "sandbox", "diff_stat": "1 file changed",
+        })
+        ctx.expect(decision.status == 200 and decision.json["status"] == (
+            "approved" if reason is None else "needs_owner"), lane + " policy", decision)
+        if reason:
+            ctx.expect(decision.json["review_reason"] == reason
+                       and decision.json["outcome"]["reason"] == reason, lane + " reason", decision)
+
+
+@case("director", "lead-conversation", "land-policy-and-one-use", impls=("rust",))
+def _(ctx):
     import sqlite3
-    import subprocess
-    import sys
     from contextlib import closing
-    from pathlib import Path
 
     from cases.client import accept, finish, lead, refused, submitted
     from cases.policy import device
-
-    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cs/ops/bin"))
-    try:
-        from _gate_job import run_steps, step
-    finally:
-        sys.path.pop(0)
 
     node, other, local = ctx.node2(), ctx.node2(), owner(ctx)
     pin_lead_node(local, node)
@@ -51,113 +102,168 @@ def _(ctx):
     route = "conversations/" + conv["conversation_id"] + "/land"
     commit, base = "1" * 40, "2" * 40
 
-    def done(lane, run_id, *, role=None, artifact=None, project_id=own_project, actor=local,
-             reviewed=commit, review_verdict="approve", verdict="pass"):
-        meta = {"repo": "fixture", "lane": lane}
-        if role:
-            meta["agent"] = role
+    def done(lane, run_id, *, role="coder", project_id=own_project, actor=local,
+             reviewed=commit, review_verdict="approve", model="codex", task_type=None,
+             result_commit=None, executor_template=None):
+        meta = {"repo": "fixture", "lane": lane, "agent": role}
+        if task_type:
+            meta["task_type"] = task_type
         job = submitted(ctx, actor, node, project_id=project_id, meta=meta)["jobs"][0]["job_id"]
         accept(ctx, node, job)
-        row = {"base_sha": reviewed, "verdict": verdict, "lane": {
+        row = {"base_sha": reviewed, "verdict": "pass", "model": model, "lane": {
             "repo": "fixture", "lane": lane, "path": lane, "branch": "lane/" + lane,
             "base": "main", "dirty_at_start": False,
         }}
-        if role == "gate":
-            row["model"] = "gate"
-        elif role == "reviewer":
+        reported = ("claude-opus-4-8" if model == "claude-code-opus"
+                    else model.split(":", 1)[-1] if model != "cursor-agent" else None)
+        usage_source = {"model": model, "class": "subscription"}
+        if executor_template:
+            row["executor_template"] = executor_template
+        elif reported:
+            row["reported_model"] = reported
+            usage_source["reported_model"] = reported
+        if role == "reviewer":
             row["review_verdict"] = review_verdict
-        finish(ctx, node, job, run_id=run_id, files=artifact, row_fields=row)
-
-    def gate_receipt(*, red=False, host_only=False, inconsistent=False):
-        steps = [step("fixture check", ["fixture-check"])]
-        if host_only:
-            steps.append(step("host check", ["fixture-host"], host_only=True))
-        gate = run_steps(steps, lambda item, _: subprocess.CompletedProcess(
-            item["command"], int(red), stdout="", stderr=""), timeout=30)
-        if inconsistent:
-            gate["complete"] = True  # The policy must also check uncovered independently.
-        return {"gate.json": (json.dumps(gate) + "\n").encode()}
+        if result_commit:
+            row["lane"]["commit"] = result_commit
+        finish(ctx, node, job, run_id=run_id, row_fields=row, usage_source=usage_source)
+        return job
 
     done("other-project", "land-other", project_id=other_project)
     refused(ctx, hosted.call("POST", route, body={"repo": "fixture", "lane": "other-project"}),
             404, "land_lane_not_found", "lead cannot request a foreign project's lane")
 
-    scenarios = ("green", "incomplete", "uncovered", "no-reviewer", "protected", "tracing",
-                 "stale-review", "stale-gate", "latest-red", "lead-review", "member-review", "latest-review-red")
-    for lane in scenarios:
-        done(lane, "land-writer-" + lane, actor=hosted)
-        done(lane, "land-gate-" + lane, role="gate", actor=hosted,
-             artifact=gate_receipt(host_only=lane in ("incomplete", "uncovered"),
-                                   inconsistent=lane == "uncovered"),
-             reviewed=base if lane == "stale-gate" else commit)
-        if lane == "latest-red":
-            done(lane, "land-gate-red", role="gate",
-                 artifact=gate_receipt(red=True), verdict="fail")
-        if lane != "no-reviewer":
-            done(lane, "land-review-" + lane, role="reviewer",
-                 reviewed=base if lane == "stale-review" else commit,
-                 actor={"lead-review": hosted, "member-review": member}.get(lane, local))
-        if lane == "latest-review-red":
-            done(lane, "land-review-red", role="reviewer", review_verdict="changes needed")
-        body = {"repo": "fixture", "lane": lane}
-        request = hosted.call("POST", route, body=body)
-        ctx.expect(request.status == 200 and request.json["kind"] == "land"
-                   and request.json["status"] == "pending"
-                   and "job_id" not in request.json and "run_id" not in request.json,
-                   "land recorded as a conversation approval", request)
-        approval = request.json["id"]
-        with closing(sqlite3.connect(database)) as db:
-            attribution = db.execute(
-                "SELECT org_id, requested_by_member_id FROM land_requests WHERE approval_id=?", (approval,),
-            ).fetchall()
-        ctx.expect(attribution == [(org, sponsor)], "the request records the lead's sponsoring member")
-        ctx.expect(hosted.call("POST", route, body=body).json["id"] == approval,
-                   "repeat request is coalesced", request)
-        offers = node.call("GET", "land-requests")
-        ctx.expect(any(r["id"] == approval for r in offers.json["land_requests"]), "node sees request", offers)
-        path = "land-requests/" + approval
-        evidence = {"commit": commit, "base": base, "protected": lane == "protected", "tracing": lane == "tracing"}
-        refused(ctx, other.call("POST", path + "/inspect", body=evidence), 404, "land_lane_not_found",
-                "different node cannot submit inspection")
-        decision = node.call("POST", path + "/inspect", body=evidence)
-        expected = "approved" if lane == "green" else "needs_owner"
-        ctx.expect(decision.status == 200 and decision.json["status"] == expected, lane + " policy", decision)
-        if expected == "needs_owner":
-            attention = local.call("GET", "conversations/" + conv["conversation_id"]).json["conversation"]["attention"]
-            ctx.expect(attention["action_approval_id"] == approval, "owner sees Needs you", attention)
-            refused(ctx, node.call("POST", path + "/claim", body={}), 409, "conflict", "owner has not approved")
-            chosen = local.call("POST", "action-approvals/" + approval + "/decide", body={"decision": "approve"})
-            ctx.expect(chosen.json["status"] == "approved" and chosen.json["decided_by"], "owner approved", chosen)
-        claim = node.call("POST", path + "/claim", body={})
-        ctx.expect(claim.status == 200 and claim.json["claimed_at"]
-                   and claim.json["target_run_id"] == "land-writer-" + lane,
-                   "claim authorizes only the recorded lane/run", claim)
-        refused(ctx, node.call("POST", path + "/claim", body={}), 409, "conflict", "claim consumed")
-        if lane == "green":
-            busy = {"status": "busy", "claim_revision": claim.json["revision"]}
-            released = node.call("POST", path + "/outcome", body=busy)
-            ctx.expect(released.status == 200 and not released.json.get("claimed_at"),
-                       "preflight contention releases the claim", released)
-            reclaimed = node.call("POST", path + "/claim", body={})
-            ctx.expect(reclaimed.status == 200 and reclaimed.json["revision"] > claim.json["revision"],
-                       "the same approval can be retried", reclaimed)
-            replayed = node.call("POST", path + "/outcome", body=busy)
-            ctx.expect(replayed.status == 200 and replayed.json.get("claimed_at"),
-                       "replaying old contention leaves the new claim intact", replayed)
-            run_id = claim.json["target_run_id"]
-            failed = dict(state="failed", repo="fixture", lane=lane, main="main", landed_by="hosted-lead",
-                          commit=None, reason="fixture flake")
-            landed = dict(failed, state="landed", commit=commit, reason=None)
-            ctx.expect(node.land(run_id, failed, new_key()).status == 201, "first attempt recorded")
-            result = node.land(run_id, landed, new_key())
-            ctx.expect(result.status == 201 and result.json["attempts"][0]["state"] == "failed",
-                       "retry preserves the first attempt on the run", result)
-            finished = node.call("POST", path + "/outcome",
-                                 body={"status": "succeeded", "attempts": [failed, landed]})
-            ctx.expect(finished.status == 200 and finished.json["outcome"]["status"] == "succeeded",
-                       "node recorded its outcome", finished)
+    no_review = "waiting for owner: no approving review from a different vendor"
+    scenarios = {
+        "green": None, "template-fallback": None, "no-reviewer": no_review, "same-vendor": no_review,
+        "earlier-same-vendor": no_review, "unknown-writer": no_review, "base-writer": None,
+        "unknown-reviewer": no_review, "cursor-same-vendor": no_review,
+        "stale-review": no_review, "wrong-task-type": no_review, "review-red": no_review,
+        "protected": "waiting for owner: protected paths changed",
+        "tracing": "waiting for owner: tracing paths changed",
+        "host": "waiting for owner: check runs in host mode",
+    }
+    for path_kind in ("conversation", "job"):
+        for scenario, reason in scenarios.items():
+            lane = scenario if path_kind == "conversation" else "job-" + scenario
+            if scenario in ("earlier-same-vendor", "base-writer"):
+                done(lane, "earlier-writer-" + lane, actor=hosted,
+                     reviewed="0" * 40 if scenario == "base-writer" else base,
+                     model="cursor-sonnet:claude-sonnet-5-thinking-high",
+                     result_commit=base if scenario == "base-writer" else None)
+            job = done(lane, "land-writer-" + lane, actor=hosted, model={
+                "unknown-writer": "cursor-agent",
+                "cursor-same-vendor": "cursor-sonnet:claude-sonnet-5-thinking-high",
+            }.get(scenario, "codex:gpt-6.2-sol"))
+            if scenario != "no-reviewer":
+                done(lane, "land-review-" + lane, role="reviewer", actor=hosted,
+                     reviewed=base if scenario == "stale-review" else commit,
+                     review_verdict="changes needed" if scenario == "review-red" else "go",
+                     model={"same-vendor": "cursor-sol:gpt-5.6-sol-high",
+                            "unknown-reviewer": "cursor-agent"}.get(scenario, "claude-code-opus"),
+                     executor_template={"binary": "claude", "harness": {"provider": "anthropic"}}
+                     if scenario == "template-fallback" else None,
+                     task_type="build" if scenario == "wrong-task-type" else "review")
+            body = {"repo": "fixture", "lane": lane}
+            request = hosted.call("POST", route if path_kind == "conversation" else f"jobs/{job}/land",
+                                  body=body if path_kind == "conversation" else {})
+            pin = {"commit": commit, "base": base, "protected": scenario == "protected",
+                   "tracing": scenario == "tracing", "land_check": "host" if scenario == "host" else "sandbox",
+                   "diff_stat": "1 file changed"}
+            if path_kind == "job":
+                ctx.expect(request.status == 200, "lead can request a job land", request)
+                path = "land-requests/" + request.json["id"]
+                decision = node.call("POST", path + "/inspect", body=pin)
+                ctx.expect(decision.status == 200 and decision.json["status"] == (
+                    "needs_owner" if reason else "approved"), lane + " policy", decision)
+                detail = hosted.call("GET", path)
+                ctx.expect(detail.status == 200 and detail.json["id"] == request.json["id"],
+                           "lead can read its job land request", detail)
+                if reason:
+                    ctx.expect(decision.json["review_reason"] == reason
+                               and decision.json["outcome"]["reason"] == reason, lane + " reason", decision)
+                else:
+                    claim = node.call("POST", path + "/claim", body=dict(pin, claim_id="first"))
+                    ctx.expect(claim.status == 200, "auto-approved job can reach gate", claim)
+                    attempt = {
+                        "state": "failed", "repo": "fixture", "lane": lane, "main": "main",
+                        "landed_by": "hosted-lead", "commit": None, "reason": "gate failed",
+                    }
+                    outcome = node.call("POST", path + "/outcome", body={
+                        "status": "failed", "attempts": [attempt], "claim_revision": claim.json["claim_revision"],
+                    })
+                    ctx.expect(outcome.status == 200 and hosted.call("GET", path).json["stage"] == "red",
+                               "automatic approval still lets the gate refuse landing", outcome)
+                continue
+            ctx.expect(request.status == 200 and request.json["kind"] == "land"
+                       and request.json["status"] == "pending" and request.json["stage"] == "pinning"
+                       and "job_id" not in request.json and "run_id" not in request.json,
+                       "land recorded as a conversation approval", request)
+            approval = request.json["id"]
+            with closing(sqlite3.connect(database)) as db:
+                attribution = db.execute(
+                    "SELECT org_id, requested_by_member_id FROM land_requests WHERE approval_id=?", (approval,),
+                ).fetchall()
+            ctx.expect(attribution == [(org, sponsor)], "the request records the lead's sponsoring member")
             ctx.expect(hosted.call("POST", route, body=body).json["id"] == approval,
-                       "completed request is still one use", finished)
+                       "repeat request is coalesced", request)
+            offers = node.call("GET", "land-requests")
+            ctx.expect(any(r["id"] == approval for r in offers.json["land_requests"]), "node sees request", offers)
+            path = "land-requests/" + approval
+            evidence = pin
+            refused(ctx, other.call("POST", path + "/inspect", body=evidence), 404, "land_lane_not_found",
+                    "different node cannot submit inspection")
+            decision = node.call("POST", path + "/inspect", body=evidence)
+            expected = "needs_owner" if reason else "approved"
+            ctx.expect(decision.status == 200 and decision.json["status"] == expected, lane + " policy", decision)
+            if reason:
+                ctx.expect(decision.json["review_reason"] == reason
+                           and decision.json["outcome"]["reason"] == reason, lane + " reason", decision)
+            detail = hosted.call("GET", "action-approvals/" + approval)
+            ctx.expect(detail.status == 200 and detail.json["progress"] is None
+                       and detail.json["stage"] == ("waiting_on_owner" if reason else "approved"),
+                       "lead can read its land request stage and progress", detail)
+            if expected == "needs_owner":
+                attention = local.call("GET", "conversations/" + conv["conversation_id"]).json["conversation"]["attention"]
+                ctx.expect(attention["action_approval_id"] == approval, "owner sees Needs you", attention)
+                refused(ctx, node.call("POST", path + "/claim", body={"claim_id": "first"}), 409, "conflict", "owner has not approved")
+                chosen = local.call("POST", "action-approvals/" + approval + "/decide", body={"decision": "approve"})
+                ctx.expect(chosen.json["status"] == "approved" and chosen.json["decided_by"], "owner approved", chosen)
+            claim = node.call("POST", path + "/claim", body=dict(pin, claim_id="first"))
+            ctx.expect(claim.status == 200 and claim.json["claimed_at"]
+                       and claim.json["target_run_id"] == "land-writer-" + lane,
+                       "claim authorizes only the recorded lane/run", claim)
+            refused(ctx, node.call("POST", path + "/claim", body={"claim_id": "second"}), 409, "conflict", "claim consumed")
+            if lane == "green":
+                busy = {"status": "busy", "claim_revision": claim.json["revision"]}
+                released = node.call("POST", path + "/outcome", body=busy)
+                ctx.expect(released.status == 200 and not released.json.get("claimed_at"),
+                           "preflight contention releases the claim", released)
+                reclaimed = node.call("POST", path + "/claim", body=dict(pin, claim_id="second"))
+                ctx.expect(reclaimed.status == 200 and reclaimed.json["revision"] > claim.json["revision"],
+                           "the same approval can be retried", reclaimed)
+                replayed = node.call("POST", path + "/outcome", body=busy)
+                ctx.expect(replayed.status == 200 and replayed.json.get("claimed_at"),
+                           "replaying old contention leaves the new claim intact", replayed)
+                run_id = claim.json["target_run_id"]
+                failed = dict(state="failed", repo="fixture", lane=lane, main="main", landed_by="hosted-lead",
+                              commit=None, reason="fixture flake")
+                landed = dict(failed, state="landed", commit=commit, reason=None)
+                ctx.expect(node.land(run_id, failed, new_key()).status == 201, "first attempt recorded")
+                result = node.land(run_id, landed, new_key())
+                ctx.expect(result.status == 201 and result.json["attempts"][0]["state"] == "failed",
+                           "retry preserves the first attempt on the run", result)
+                finished = node.call("POST", path + "/outcome",
+                                     body={"status": "succeeded", "attempts": [failed, landed],
+                                           "claim_revision": reclaimed.json["claim_revision"]})
+                ctx.expect(finished.status == 200 and finished.json["outcome"]["status"] == "succeeded",
+                           "node recorded its outcome", finished)
+                detail = hosted.call("GET", "action-approvals/" + approval)
+                ctx.expect(detail.status == 200 and detail.json["stage"] == "landed"
+                           and detail.json["outcome"]["attempts"][-1]["commit"] == commit,
+                           "lead can read the final land result", detail)
+                ctx.expect(hosted.call("POST", route, body=body).json["id"] == approval,
+                           "completed request is still one use", finished)
 
     lane = "stale"
     done(lane, "land-writer-stale")
@@ -172,6 +278,9 @@ def _(ctx):
     result = node.call("POST", "land-requests/" + unavailable + "/unavailable", body={})
     ctx.expect(result.status == 200 and result.json["outcome"]["status"] == "unavailable",
                "an unpinned request ends without owner attention", result)
+    detail = hosted.call("GET", "action-approvals/" + unavailable)
+    ctx.expect(detail.status == 200 and detail.json["stage"] == "expired",
+               "an unavailable pin is exposed as expired", detail)
     refused(ctx, local.call("POST", "action-approvals/" + unavailable + "/decide", body={"decision": "approve"}),
             409, "conflict", "an unavailable request cannot be approved")
     pending = request()
@@ -191,10 +300,11 @@ def _(ctx):
     path = "land-requests/" + fresh
     node.call("POST", path + "/inspect", body=evidence)
     local.call("POST", "action-approvals/" + fresh + "/decide", body={"decision": "approve"})
-    claim = node.call("POST", path + "/claim", body={})
+    claim = node.call("POST", path + "/claim", body={"claim_id": "first"})
     ctx.expect(claim.status == 200, "owner approval permits a claim", claim)
     failure = node.call("POST", path + "/outcome", body={
         "status": "failed", "attempts": [{"state": "refused", "reason": "main base changed"}],
+        "claim_revision": claim.json["claim_revision"],
     })
     ctx.expect(failure.status == 200, "refused landing is recorded", failure)
     retry = request()
@@ -441,3 +551,300 @@ def _(ctx):
     )
     refused(ctx, bad, 422, "invalid_request", "foreign job in wake-turn jobs")
 
+
+@case("director", "job-land", "paired-request-pin-and-outcome", impls=("rust",))
+@case(C, "job-land", "paired-request-pin-and-outcome")
+def _(ctx):
+    from cases.client import accept, finish, lead, refused, submitted
+    from cases.policy import device
+
+    node, local = ctx.node2(), owner(ctx)
+    paired, member, admin, viewer = (device(ctx, role) for role in ("owner", "member", "admin", "viewer"))
+    hosted = lead(ctx, local, created(ctx, local, node))
+
+    def done(actor, lane, run, verdict="pass"):
+        job = submitted(ctx, actor, node, meta={"repo": "fixture", "lane": lane})["jobs"][0]["job_id"]
+        accept(ctx, node, job)
+        finish(ctx, node, job, run_id=run, row_fields={"verdict": verdict, "lane": {
+            "repo": "fixture", "lane": lane, "path": lane, "branch": "lane/" + lane,
+            "base": "main", "dirty_at_start": False,
+        }})
+        return "jobs/" + job + "/land"
+
+    def job_record(actor, route):
+        response = actor.call("GET", route.removesuffix("/land"))
+        ctx.expect(response.status == 200, "job can be reloaded", response)
+        return response.json
+
+    def stage(actor, route, path, expected):
+        response = actor.call("GET", path)
+        ctx.expect(response.status == 200 and response.json.get("stage") == expected,
+                   "request stage is " + expected, response)
+        summary = {key: response.json[key] for key in ("id", "stage", "revision", "progress")}
+        ctx.expect(job_record(actor, route).get("land_request") == summary,
+                   "job reload exposes the current request summary", response)
+        return response.json
+
+    def pin(actor, route, mode):
+        ctx.expect(job_record(actor, route)["land_request"] is None, "a fresh job has no land request")
+        pending = actor.call("POST", route, body={})
+        ctx.expect(pending.status == 200 and pending.json["kind"] == "land"
+                   and pending.json["conversation_id"] is None and pending.json["status"] == "pending",
+                   "a finished job has a standalone pending land request", pending)
+        path = "land-requests/" + pending.json["id"]
+        decide = "action-approvals/" + pending.json["id"] + "/decide"
+        stage(actor, route, path, "pinning")
+        job = job_record(actor, route)
+        ctx.expect(job["actions"]["land"] is False, "an open request disables landing")
+        jobs = actor.call("GET", "jobs")
+        listed = next(row for row in jobs.json["jobs"] if row["job_id"] == job["job_id"])
+        ctx.expect(listed["land_request"] == job["land_request"] and listed["actions"]["land"] is False,
+                   "job list carries the same request summary and action", jobs)
+        refused(ctx, paired.call("POST", decide, body={"decision": "approve",
+                                                      "revision": pending.json["revision"]}),
+                409, "conflict", "unpinned requests cannot be approved")
+        evidence = {"commit": "1" * 40, "base": "2" * 40, "protected": mode == "host", "tracing": False,
+                    "land_check": mode, "diff_stat": "1 file changed, 2 insertions(+)"}
+        inspected = node.call("POST", path + "/inspect", body=evidence)
+        ctx.expect(inspected.status == 200 and inspected.json["status"] == "needs_owner"
+                   and all(inspected.json[key] == value for key, value in evidence.items()),
+                   "the pinned mode and diff are visible before decision", inspected)
+        got = stage(actor, route, path, "waiting_on_owner")
+        ctx.expect(got["land_check"] == mode, "requester can read the pin")
+        return path, decide, evidence, inspected.json["revision"]
+
+    route = done(local, "ui-host", "ui-host-run")
+    job = paired.call("GET", route.removesuffix("/land"))
+    ctx.expect(job.json.get("actions", {}).get("land") is True, "owner can land the current job", job)
+    for actor in (member, admin, viewer):
+        ctx.expect(job_record(actor, route)["actions"]["land"] is False, "foreign caller cannot land the job")
+        refused(ctx, actor.call("POST", route, body={}), 403, "forbidden", "job land authority")
+    ctx.expect(hosted.call("POST", route, body={}).status == 403, "scoped lead cannot request an unrelated job")
+
+    path, decide, evidence, revision = pin(paired, route, "host")
+    refused(ctx, paired.call("POST", decide, body={"decision": "approve", "revision": revision - 1}),
+            409, "conflict", "the owner must confirm the pin revision")
+    refused(ctx, paired.call("POST", decide, body={"decision": "approve"}),
+            409, "conflict", "approval requires the pin revision")
+    choice = {"decision": "approve", "revision": revision}
+    approved = paired.call("POST", decide, body=choice)
+    ctx.expect(approved.status == 200 and approved.json["status"] == "approved", "paired owner confirms", approved)
+    stage(paired, route, path, "approved")
+    refused(ctx, node.call("POST", path + "/claim", body=evidence),
+            422, "invalid_request", "claims require an ID")
+    claim_body = dict(evidence, claim_id="lost-response")
+    claim = node.call("POST", path + "/claim", body=claim_body)
+    offers = node.call("GET", "land-requests")
+    ctx.expect(any(row["id"] == claim.json["id"] for row in offers.json["land_requests"]),
+               "a claim with a lost response is visible to its node", offers)
+    recovered = node.call("POST", path + "/claim", body=claim_body)
+    ctx.expect(recovered.status == 200 and recovered.json["revision"] == claim.json["revision"],
+               "replaying a claim returns the same execution authorization", recovered)
+    refused(ctx, node.call("POST", path + "/claim", body=dict(claim_body, claim_id="second-execution")),
+            409, "conflict", "a different claim id cannot consume the same approval")
+    ctx.expect(claim.status == 200 and claim.json["target_run_id"] == "ui-host-run", "node claims the pin", claim)
+    stage(paired, route, path, "landing")
+    progress = {"step": "gate", "elapsed_s": 15, "rules_failed": 1}
+    payload = {"claim_revision": claim.json["revision"], "progress": progress}
+    refused(ctx, ctx.node2("foreign").call("POST", path + "/progress", body=payload),
+            404, "land_lane_not_found", "only the claiming node can report progress")
+    stream = paired.stream()
+    try:
+        stream.until(lambda name, data: name == "hello")
+        updated = node.call("POST", path + "/progress", body=payload)
+        ctx.expect(updated.status == 200, "the claiming node can report progress", updated)
+        event, _ = stream.until(lambda name, data: name == "land_request.updated"
+                                and data.get("id") == claim.json["id"]
+                                and data.get("progress") == progress)
+        ctx.expect(event is not None, "the request progress arrives on the event stream")
+        replay = node.call("POST", path + "/progress", body=payload)
+        ctx.expect(replay.json["revision"] == updated.json["revision"], "progress replay is idempotent", replay)
+    finally:
+        stream.close()
+    ctx.expect(stage(paired, route, path, "landing")["progress"] == progress,
+               "the client sees gate progress")
+    landed = {"state": "landed", "repo": "fixture", "lane": "ui-host", "main": "main",
+              "landed_by": "hosted-lead", "commit": "3" * 40, "reason": None}
+    ctx.expect(node.land("ui-host-run", landed, new_key()).status == 201, "node records the landed run")
+    outcome = {"status": "succeeded", "attempts": [landed]}
+    settle = dict(outcome, claim_revision=claim.json["claim_revision"])
+    ctx.expect(node.call("POST", path + "/outcome", body=settle).status == 200, "node records the outcome")
+    ctx.expect(node.call("POST", path + "/outcome", body=settle).status == 200, "outcome replay is idempotent")
+    refused(ctx, node.call("POST", path + "/claim", body=claim_body),
+            409, "conflict", "a settled claim cannot authorize another execution")
+    got = stage(paired, route, path, "landed")
+    ctx.expect(got["outcome"] == outcome, "land request exposes landed sha")
+    ctx.expect(got["progress"] == progress, "the final request retains its last snapshot")
+    stale = dict(payload, progress=dict(progress, elapsed_s=16))
+    refused(ctx, node.call("POST", path + "/progress", body=stale),
+            409, "conflict", "new progress cannot change a settled request")
+    ctx.expect(job_record(paired, route)["actions"]["land"] is False, "a landed request disables landing")
+    replay = paired.call("POST", route, body={})
+    ctx.expect(replay.status == 200 and replay.json == got, "replay returns the completed request", replay)
+
+    route = done(member, "ui-sandbox", "ui-sandbox-run")
+    ctx.expect(job_record(member, route)["actions"]["land"] is True, "member can land their own job")
+    path, decide, evidence, revision = pin(member, route, "sandbox")
+    refused(ctx, admin.call("POST", decide, body={"decision": "approve", "revision": revision}),
+            403, "forbidden", "the land decision is owner only")
+    ctx.expect(paired.call("POST", decide, body={"decision": "approve", "revision": revision}).status == 200,
+               "owner approves the member's pin")
+    moved = done(member, "ui-sandbox", "ui-sandbox-next-run")
+    ctx.expect(job_record(member, moved)["actions"]["land"] is False, "an open request blocks the lane")
+    refused(ctx, node.call("POST", path + "/claim", body=dict(evidence, claim_id="first")),
+            409, "conflict", "the node refuses a moved lane")
+    stale = stage(member, route, path, "expired")
+    ctx.expect(stale["status"] == "expired" and stale["outcome"]["reason"], "stale pin exposes its reason")
+    ctx.expect(job_record(member, route)["actions"]["land"] is False
+               and job_record(member, moved)["actions"]["land"] is True,
+               "only the current lane job can start a request")
+
+    route = done(admin, "ui-red", "ui-red-run")
+    path, decide, evidence, revision = pin(admin, route, "sandbox")
+    ctx.expect(local.call("POST", decide, body={"decision": "approve", "revision": revision}).status == 200,
+               "owner approves the admin's pin")
+    claimed = node.call("POST", path + "/claim", body=dict(evidence, claim_id="first"))
+    ctx.expect(claimed.status == 200, "node claims red fixture", claimed)
+    red = dict(landed, state="failed", lane="ui-red", commit=None, reason="gate fixture failed",
+               failed=["check: FAIL — gate fixture failed"], output_tail="fixture diagnostics")
+    recorded = node.land("ui-red-run", red, new_key())
+    ctx.expect(recorded.status == 201, "node records red detail", recorded)
+    record = job_record(admin, route)["land"]
+    ctx.expect(all(record[k] == red[k] for k in ("failed", "output_tail")),
+               "the current land record exposes red detail", record)
+    outcome = {"status": "failed", "attempts": [red]}
+    refused(ctx, node.call("POST", path + "/outcome", body=outcome),
+            409, "conflict", "settlement requires the claim revision")
+    settled = node.call("POST", path + "/outcome", body=dict(outcome, claim_revision=claimed.json["claim_revision"]))
+    ctx.expect(settled.status == 200, "node records a red outcome", settled)
+    ctx.expect(stage(admin, route, path, "red")["outcome"] == outcome, "requester sees the gate failure")
+    retry = admin.call("POST", route, body={})
+    ctx.expect(retry.status == 200 and retry.json["id"] != path.split("/")[-1],
+               "a terminal gate failure allows a fresh request", retry)
+    path = "land-requests/" + retry.json["id"]
+    stage(admin, route, path, "pinning")
+    inspected = node.call("POST", path + "/inspect", body=evidence)
+    ctx.expect(inspected.status == 200, "node pins the retry", inspected)
+    approved = local.call("POST", "action-approvals/" + retry.json["id"] + "/decide",
+                          body={"decision": "approve", "revision": inspected.json["revision"]})
+    ctx.expect(approved.status == 200, "owner approves the retry", approved)
+    claimed = node.call("POST", path + "/claim", body=dict(evidence, claim_id="first"))
+    ctx.expect(claimed.status == 200, "node claims the retry", claimed)
+    payload = {"claim_revision": claimed.json["revision"], "progress": dict(progress, rules_done=2)}
+    ctx.expect(node.call("POST", path + "/progress", body=payload).status == 200,
+               "the retry can report progress before discovering a busy lock")
+    busy = {"status": "busy", "claim_revision": claimed.json["revision"]}
+    ctx.expect(node.call("POST", path + "/outcome", body=busy).status == 200,
+               "the claim can be released after a progress revision")
+    ctx.expect(stage(admin, route, path, "approved")["progress"] is None, "release clears the snapshot")
+    reclaimed = node.call("POST", path + "/claim", body=dict(evidence, claim_id="second"))
+    ctx.expect(reclaimed.status == 200, "node reclaims the retry", reclaimed)
+    refused(ctx, node.call("POST", path + "/progress", body=payload),
+            409, "conflict", "the old claim cannot update progress after a new claim")
+    interrupted = node.call("POST", path + "/outcome", body={"status": "interrupted", "attempts": [],
+                                  "claim_revision": reclaimed.json["claim_revision"]})
+    ctx.expect(interrupted.status == 200 and stage(admin, route, path, "refused")["outcome"]["reason"],
+               "an interrupted retry exposes a refusal reason", interrupted)
+
+    route = done(local, "ui-denied", "ui-denied-run")
+    path, decide, _, _ = pin(paired, route, "sandbox")
+    denied = paired.call("POST", decide, body={"decision": "deny"})
+    ctx.expect(denied.status == 200, "owner denies the pin", denied)
+    stage(paired, route, path, "denied")
+
+    import sqlite3
+    from contextlib import closing
+
+    route = done(local, "ui-expired", "ui-expired-run")
+    pending = paired.call("POST", route, body={})
+    ctx.expect(pending.status == 200, "owner starts a request that will time out", pending)
+    with closing(sqlite3.connect(ctx.target.data / "director.sqlite")) as db, db:
+        db.execute("UPDATE action_approvals SET created_at=? WHERE id=?",
+                   ("2000-01-01T00:00:00Z", pending.json["id"]))
+    early = stage(paired, route, "land-requests/" + pending.json["id"], "expired")
+    ctx.expect(not (early.get("outcome") or {}).get("while_landing"), "an expiry before the claim is not while_landing", early)
+
+    def expire_claim(lane):
+        route = done(local, lane, lane + "-run")
+        path, decide, evidence, revision = pin(paired, route, "host")
+        ctx.expect(paired.call("POST", decide, body={"decision": "approve", "revision": revision}).status == 200,
+                   "owner approves the lease fixture")
+        claim_body = dict(evidence, claim_id="lease-fixture")
+        lease = node.call("POST", path + "/claim", body=claim_body)
+        ctx.expect(lease.status == 200, "node acquires the lease", lease)
+        heartbeat = {"claim_revision": lease.json["claim_revision"], "progress": progress}
+        ctx.expect(node.call("POST", path + "/progress", body=heartbeat).status == 200,
+                   "new progress renews the lease")
+        with closing(sqlite3.connect(ctx.target.data / "director.sqlite")) as db, db:
+            db.execute("UPDATE action_approvals SET claimed_at=? WHERE id=?",
+                       ("2000-01-01T00:00:00Z", lease.json["id"]))
+        stage(paired, route, path, "landing")
+        with closing(sqlite3.connect(ctx.target.data / "director.sqlite")) as db, db:
+            db.execute("UPDATE action_approvals SET request=json_set(request,'$.claim_progress_at',?) WHERE id=?",
+                       ("2000-01-01T00:00:00Z", lease.json["id"]))
+        expired = stage(paired, route, path, "expired")
+        ctx.expect("lease expired" in expired["outcome"]["reason"], "lease expiry has a distinct reason")
+        ctx.expect(expired["outcome"].get("while_landing") is True, "lease expiry is marked while_landing", expired)
+        return route, path, evidence, claim_body, lease, expired
+
+    route, path, _, claim_body, lease, _ = expire_claim("ui-lease")
+    ctx.expect(job_record(paired, route)["actions"]["land"] is False,
+               "a recently expired claim suppresses Land again")
+    replay = paired.call("POST", route, body={})
+    ctx.expect(replay.status == 200 and replay.json["id"] == lease.json["id"],
+               "Land replays a recently expired claim", replay)
+    refused(ctx, node.call("POST", path + "/claim", body=claim_body),
+            409, "conflict", "an expired claim cannot be resumed")
+    late = {"status": "succeeded", "attempts": [dict(landed, lane="ui-lease")],
+            "claim_id": claim_body["claim_id"], "claim_revision": lease.json["claim_revision"]}
+    refused(ctx, node.call("POST", path + "/outcome", body=dict(late, claim_id="another-claim")),
+            409, "conflict", "a late outcome requires the original claim ID")
+    refused(ctx, node.call("POST", path + "/outcome", body=dict(late, claim_revision=0)),
+            409, "conflict", "a late outcome requires the original claim revision")
+    refused(ctx, node.call("POST", path + "/outcome", body={k: v for k, v in late.items() if k != "claim_id"}),
+            409, "conflict", "a late outcome requires an explicit claim ID")
+    settled = node.call("POST", path + "/outcome", body=late)
+    ctx.expect(settled.status == 200,
+               "the original claim can report a landing after its lease expired", settled)
+    late_detail = paired.call("GET", path)
+    ctx.expect(late_detail.status == 200 and late_detail.json["stage"] == "landed",
+               "the original request now shows landed", late_detail)
+    ctx.expect(job_record(paired, route)["actions"]["land"] is False,
+               "a job with a late landed outcome cannot land again")
+    replay = node.call("POST", path + "/outcome", body=late)
+    ctx.expect(replay.status == 200 and replay.json["revision"] == settled.json["revision"],
+               "a late outcome replay does not change the request", replay)
+    refused(ctx, node.call("POST", path + "/outcome", body=dict(late, status="interrupted", attempts=[])),
+            409, "conflict", "a settled late outcome cannot be overwritten")
+
+    retry_route, retry_expired_path, evidence, retry_claim, retry_lease, expired = expire_claim("ui-lease-retry")
+    with closing(sqlite3.connect(ctx.target.data / "director.sqlite")) as db, db:
+        db.execute("UPDATE changes SET at=strftime('%Y-%m-%dT%H:%M:%SZ', at, '-31 minutes') WHERE seq=?",
+                   (expired["revision"],))
+    ctx.expect(job_record(paired, retry_route)["actions"]["land"] is True,
+               "an eligible job can land again after the late outcome window")
+    replacement = paired.call("POST", retry_route, body={})
+    ctx.expect(replacement.status == 200 and replacement.json["id"] != retry_lease.json["id"],
+               "the expired claim no longer blocks a fresh request", replacement)
+    retry_path = "land-requests/" + replacement.json["id"]
+    inspected = node.call("POST", retry_path + "/inspect", body=evidence)
+    ctx.expect(inspected.status == 200 and inspected.json["status"] == "needs_owner",
+               "a fresh request can pin the same commit for a new owner decision", inspected)
+    ctx.expect(paired.call("POST", "action-approvals/" + replacement.json["id"] + "/decide",
+                           body={"decision": "approve", "revision": inspected.json["revision"]}).status == 200,
+               "the owner can approve a replacement")
+    ctx.expect(node.call("POST", retry_path + "/claim", body=dict(evidence, claim_id="first")).status == 200,
+               "the replacement can claim the same pin")
+    retry_late = dict(late, attempts=[dict(landed, lane="ui-lease-retry")],
+                      claim_id=retry_claim["claim_id"], claim_revision=retry_lease.json["claim_revision"])
+    ctx.expect(node.call("POST", retry_expired_path + "/outcome", body=retry_late).status == 200,
+               "the original claim can still report its outcome after a replacement claims the pin")
+
+    job = submitted(ctx, local, node)["jobs"][0]["job_id"]
+    accept(ctx, node, job)
+    finish(ctx, node, job)
+    ctx.expect(job_record(local, "jobs/" + job + "/land")["actions"]["land"] is False,
+               "a successful non-lane job cannot land")
+    failed = done(local, "ui-failed", "ui-failed-run", verdict="fail")
+    ctx.expect(job_record(local, failed)["actions"]["land"] is False,
+               "a finished lane job with a failed verdict cannot land")

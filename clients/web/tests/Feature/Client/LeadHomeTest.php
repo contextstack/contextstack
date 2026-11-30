@@ -292,7 +292,7 @@ it('shows a model the Director lists more than once only once', function () {
 });
 
 it('refuses an empty or overlong chief-of-staff name, asking the Director nothing', function (string $name) {
-    meOnDirector(['credential_id' => 'cred_local', 'owner' => true]);
+    meOnDirector([...meAs('owner'), 'credential_id' => 'cred_local']);
     Http::fake([
         director('lead-node') => Http::response(['error' => 'Not Found', 'code' => 'not_found'], 404),
     ]);
@@ -308,7 +308,7 @@ it('refuses an empty or overlong chief-of-staff name, asking the Director nothin
 })->with(['empty' => [''], 'too long' => [str_repeat('a', 41)]]);
 
 it('keeps the chief of staff as it was and says why when the Director refuses, as it does for a paired device', function () {
-    meOnDirector(['credential_id' => 'cred_phone', 'owner' => false]);
+    meOnDirector([...meAs('owner'), 'credential_id' => 'cred_phone']);
     Http::fake([
         director('lead-node') => Http::response(['error' => 'Not Found', 'code' => 'not_found'], 404),
         director('chief-of-staff') => Http::response(['error' => 'Forbidden', 'code' => 'owner_only', 'detail' => 'only the owner can change the chief of staff'], 403),
@@ -355,7 +355,7 @@ it('lists a page of conversations at a time, with "Show more" while there are ol
 
 it('reads and saves the chief of staff on the Director, so every client shows the same', function () {
     chiefOfStaffOnDirector(['enabled' => false, 'name' => 'Ada', 'conversation_id' => 'con_chief']);
-    meOnDirector(['credential_id' => 'cred_local', 'owner' => true]);
+    meOnDirector([...meAs('owner'), 'credential_id' => 'cred_local']);
     Http::fake([
         director('lead-node') => Http::response(['node' => 'workstation', 'source' => 'set']),
         director('chief-of-staff') => Http::response(['chief_of_staff' => ['enabled' => true, 'name' => 'Ada', 'conversation_id' => 'con_chief', 'revision' => 2]]),

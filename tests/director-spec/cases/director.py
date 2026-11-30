@@ -98,6 +98,17 @@ def body_limit(ctx):
     refused(ctx, oversized, 413, "payload_too_large", "normal route over 1 MiB")
 
 
+@case(D, "routing", "unknown-node-route-vs-missing-job")
+def _(ctx):
+    n = ctx.node()
+    answer = n.call("GET", "no-such-route")
+    refused(ctx, answer, 404, "unknown_route", "unknown node route")
+    ctx.expect(answer.json.get("detail") == "no such route", "unknown route detail", answer)
+    stamped(ctx, answer, n, "unknown node route")
+    answer = n.call("POST", "jobs/no-such-job/accept", body={"bundle_sha256": sha(b"absent")})
+    refused(ctx, answer, 404, "not_found", "missing node job")
+
+
 # ---- §2 protocol version and installation ID ----
 @case(D, "protocol", "protocol-accepted-headers")
 def _(ctx):

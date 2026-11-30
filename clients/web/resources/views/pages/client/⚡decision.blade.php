@@ -4,6 +4,7 @@ use App\Client\DirectorClient;
 use App\Client\Exceptions\DirectorRefused;
 use App\Client\Exceptions\DirectorUnavailable;
 use App\Client\Exceptions\NotConnected;
+use App\Client\RecordActions;
 use App\Livewire\DirectorPage;
 use App\Livewire\Forms\DecisionForm;
 use Livewire\Attributes\Layout;
@@ -14,7 +15,8 @@ use Livewire\Attributes\Title;
  * One decision log entry (CLIENT-API.md "Project decision log"): its content, its history (earlier revisions, oldest
  * first), and the writes: revise (only what changed, against the revision shown), supersede by another active entry,
  * retire. Every write names the revision it was made against; a stale one is refused (409) and the page shows the
- * entry as it now is. A closed entry cannot be changed, and there is no delete.
+ * entry as it now is. A closed entry cannot be changed, and there is no delete. Revise, supersede and retire show only
+ * when the entry's `actions.edit` is true (CLIENT-API.md §3).
  */
 new #[Layout('layouts::client')] #[Title('Decision')] class extends DirectorPage
 {
@@ -85,7 +87,7 @@ new #[Layout('layouts::client')] #[Title('Decision')] class extends DirectorPage
     public function edit(): void
     {
         $entry = $this->entry();
-        if ($entry === null || ($entry['status'] ?? null) !== 'active') {
+        if ($entry === null || ($entry['status'] ?? null) !== 'active' || ! RecordActions::allows($entry, 'edit')) {
             return;
         }
         $this->form->fillFrom($entry);
@@ -111,7 +113,7 @@ new #[Layout('layouts::client')] #[Title('Decision')] class extends DirectorPage
     public function save(): void
     {
         $entry = $this->entry();
-        if ($entry === null) {
+        if ($entry === null || ! RecordActions::allows($entry, 'edit')) {
             return;
         }
         $changes = $this->form->changesFrom($entry);
@@ -128,6 +130,9 @@ new #[Layout('layouts::client')] #[Title('Decision')] class extends DirectorPage
     public function supersede(): void
     {
         $entry = $this->entry();
+        if (! RecordActions::allows($entry, 'edit')) {
+            return;
+        }
         $this->validate(['supersededBy' => ['required', 'string', 'in:'.implode(',', array_keys($this->replacements))]],
             ['supersededBy.required' => __('Choose the decision that replaces this one.')]);
         if ($entry !== null && $this->send('supersede', ['revision' => $entry['revision'], 'superseded_by' => $this->supersededBy])) {
@@ -138,6 +143,9 @@ new #[Layout('layouts::client')] #[Title('Decision')] class extends DirectorPage
     public function retire(): void
     {
         $entry = $this->entry();
+        if (! RecordActions::allows($entry, 'edit')) {
+            return;
+        }
         if ($entry !== null && $this->send('retire', ['revision' => $entry['revision']])) {
             $this->modal('retire-decision')->close();
         }
@@ -264,7 +272,7 @@ new #[Layout('layouts::client')] #[Title('Decision')] class extends DirectorPage
         @endif
         <x-slot:actions>
             @if ($entry && ($entry['status'] ?? null) === 'active' && ! $editing)
-                @capable('edit_decision_log')
+                @allowed($entry, 'edit')
                 <flux:button size="sm" icon="pencil-square" wire:click="edit" data-test="edit-decision">{{ __('Edit') }}</flux:button>
                 <flux:dropdown>
                     <flux:button size="sm" variant="ghost" icon="ellipsis-horizontal" square :aria-label="__('More')" />
@@ -277,7 +285,7 @@ new #[Layout('layouts::client')] #[Title('Decision')] class extends DirectorPage
                         </flux:modal.trigger>
                     </flux:menu>
                 </flux:dropdown>
-                @endcapable
+                @endallowed
             @endif
             <x-client.stream-dot />
         </x-slot:actions>
@@ -320,7 +328,7 @@ new #[Layout('layouts::client')] #[Title('Decision')] class extends DirectorPage
             @empty
                 <p class="text-sm text-zinc-500">
                     {{ __('None recorded yet.') }}
-                    @if (($entry['status'] ?? null) === 'active')
+                    @if (($entry['status'] ?? null) === 'active' && \App\Client\RecordActions::allows($entry, 'edit'))
                         <flux:link wire:click="edit" class="cursor-pointer" data-test="add-alternatives">{{ __('Add the options you weighed') }}</flux:link>
                     @endif
                 </p>

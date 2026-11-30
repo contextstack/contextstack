@@ -62,8 +62,8 @@ function connectClientWeb(string $token = 'csl_local_test'): string
 
     // A Director without the shared chief-of-staff slot unless a test gives it one (chiefOfStaffOnDirector).
     $GLOBALS['cs_test_chief_of_staff'] = null;
-    // `GET me` (Identity) answers as a Director from before teams (an owner, no capabilities) unless a test gives it
-    // other answers with meOnDirector. Stubs for `me` given to Http::fake later never match: this one comes first.
+    // `GET me` (Identity) answers as the local owner (meAs('owner')) unless a test gives it other answers with
+    // meOnDirector. Stubs for `me` given to Http::fake later never match: this one comes first.
     $GLOBALS['cs_test_me'] = [];
     // `GET advertised-url` answers unset unless a test sets one with advertisedUrlOnDirector.
     $GLOBALS['cs_test_advertised_url'] = null;
@@ -76,7 +76,7 @@ function connectClientWeb(string $token = 'csl_local_test'): string
         }
         if (str_ends_with($request->url(), '/api/v1/client/me')) {
             $answers = $GLOBALS['cs_test_me'];
-            $answer = count($answers) > 1 ? array_shift($GLOBALS['cs_test_me']) : ($answers[0] ?? [['credential_id' => 'cred_local', 'owner' => true], 200]);
+            $answer = count($answers) > 1 ? array_shift($GLOBALS['cs_test_me']) : ($answers[0] ?? [[...meAs('owner'), 'credential_id' => 'cred_local'], 200]);
 
             return $answer === ['unreachable'] ? Http::failedConnection() : Http::response(...$answer);
         }
@@ -128,7 +128,7 @@ function director(string $path): string
  */
 function capabilitiesOf(string $role): array
 {
-    $viewer = ['read_work', 'manage_own_devices'];
+    $viewer = ['read_work', 'manage_own_devices', 'read_member_directory', 'rename_self'];
     $member = [...$viewer, 'start_work', 'control_work', 'decide_run', 'edit_backlog', 'edit_decision_log', 'sponsor_lead'];
     $admin = [...$member, 'approve_action', 'read_source_budgets', 'manage_director_budgets', 'manage_members', 'manage_member_devices', 'edit_projects', 'manage_schedules'];
     $owner = [...$admin, 'manage_source_budgets', 'manage_org_settings', 'land'];
@@ -149,7 +149,21 @@ function capabilitiesOf(string $role): array
 function meAs(string $role, string $memberId = 'mem_me', string $name = 'Robin'): array
 {
     return ['credential_id' => 'cred_this', 'owner' => $role === 'owner', 'member' => ['id' => $memberId, 'display_name' => $name],
-        'role' => $role, 'capabilities' => capabilitiesOf($role)];
+        'role' => $role, 'capabilities' => capabilitiesOf($role), ...rolesOf($role)];
+}
+
+/**
+ * The roles a teams Director offers each role to give (CLIENT-API.md §2: `assignable_roles`, `invitable_roles`).
+ *
+ * @return array{assignable_roles: list<string>, invitable_roles: list<string>}
+ */
+function rolesOf(string $role): array
+{
+    return match ($role) {
+        'owner' => ['assignable_roles' => ['owner', 'admin', 'member', 'viewer'], 'invitable_roles' => ['admin', 'member', 'viewer']],
+        'admin' => ['assignable_roles' => ['member', 'viewer'], 'invitable_roles' => ['member', 'viewer']],
+        default => ['assignable_roles' => [], 'invitable_roles' => []],
+    };
 }
 
 /**
@@ -177,6 +191,7 @@ function fakeDirectorBackground(): void
         '*/api/v1/client/projects/*/heartbeat' => Http::response(['project_id' => 'prj_1', 'interval_seconds' => null, 'conversation_id' => null]),
         '*/api/v1/client/action-approvals*' => Http::response(['action_approvals' => []]),
         '*/api/v1/client/members' => Http::response(['members' => []]),
+        '*/api/v1/client/conversations/*/peer-messages' => Http::response(['peers' => []]),
         '*/api/v1/client/members/directory' => Http::response(['error' => 'Not Found', 'code' => 'not_found', 'detail' => 'no such route'], 404),
         '*/api/v1/client/models' => Http::response(['models' => [], 'default_model' => null]),
     ]);

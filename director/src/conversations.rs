@@ -88,10 +88,10 @@ pub fn handle(state: &State, call: &Call, client: &Client, parts: &[&str]) -> Re
         ("GET", ["summaries", id]) => {
             records::one(&db(), Record::Summary, id).map(Option::unwrap_or_default)
         }
-        _ => Ok(Value::Null),
+        _ => return crate::server::unknown_route(),
     };
     match found {
-        Ok(Value::Null) => refusal(404, "not_found", "no such route or record", Value::Null),
+        Ok(Value::Null) => refusal(404, "not_found", "no such record", Value::Null),
         Ok(v) => json(200, &v),
         Err(e) => internal(&e),
     }
@@ -1296,6 +1296,19 @@ fn archive(state: &State, call: &Call, client: &Client, id: &str, word: &str) ->
     }
 }
 
+pub(crate) fn check_delete_idle(db: &ScopedConnection, id: &str) -> Result<(), No> {
+    let busy: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE +org_id = :org_id AND conversation_id = ?1 AND state NOT IN ('done', 'error', 'stopped'))", [id], |r| r.get(0)).map_err(|e| No::internal(&e))?;
+    if busy {
+        return Err(No(
+            409,
+            "busy",
+            "stop the conversation first".into(),
+            Value::Null,
+        ));
+    }
+    Ok(())
+}
+
 fn delete(state: &State, call: &Call, client: &Client, id: &str) -> Reply {
     if client.kind == Kind::Lead {
         return crate::lead::denied();
@@ -1326,15 +1339,7 @@ fn delete(state: &State, call: &Call, client: &Client, id: &str) -> Reply {
             ));
         }
         scoped_prior(&tx, &key, &sha, client)?;
-        let busy: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE +org_id = :org_id AND conversation_id = ?1 AND state NOT IN ('done', 'error', 'stopped'))", [id], |r| r.get(0)).map_err(|e| No::internal(&e))?;
-        if busy {
-            return Err(No(
-                409,
-                "busy",
-                "stop the conversation first".into(),
-                Value::Null,
-            ));
-        }
+        check_delete_idle(&tx, id)?;
         let credentials = tx
             .prepare("SELECT id FROM credentials WHERE +org_id = :org_id AND conversation_id = ?1 AND kind = 'lead'")
             .and_then(|mut s| {

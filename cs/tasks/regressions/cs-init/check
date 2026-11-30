@@ -480,7 +480,7 @@ def test_failed_first_job_ending():
     sys.path.insert(0, str(CODE_ROOT / "scripts"))
     import cs_init
     init = cs_init.Init.__new__(cs_init.Init)
-    init.args = SimpleNamespace(no_first_job=False, first_job=False, no_open=True, yes=True, timeout=1)
+    init.args = SimpleNamespace(no_first_job=False, first_job=False, yes=True, timeout=1)
     init.url = "http://fixture"
     init.data = Path("/fixture/state/director")
     init.cs = SimpleNamespace(PLATFORM="macos")
@@ -731,7 +731,7 @@ def test_api_keys():
         try:
             os.dup2(read_fd, 0)
             os.close(read_fd)
-            with patch.object(_node_services, "launchctl", side_effect=lambda *args: restarts.append(args)):
+            with patch.object(_node_services, "launchctl", side_effect=lambda *args, **kw: restarts.append(args) or subprocess.CompletedProcess(args, 0, "", "")):
                 init.step_keys()
         finally:
             os.dup2(saved_stdin, 0)
@@ -767,25 +767,29 @@ def test_api_keys():
                "--api-key with CSGATEWAY_CREDENTIALS unset uses the default file store: %r" % refused)
 
 
-def test_browser_handoff():
+def test_welcome_and_pairing_ending():
     from unittest.mock import patch
     sys.path.insert(0, str(CODE_ROOT / "scripts"))
     import cs_init
-    import cs_ui
     with scratch_dir(prefix="cs-init-test-") as tmp:
-        data = Path(tmp)
+        root = Path(tmp)
+        data = root / "state/director"
+        data.mkdir(parents=True)
         (data / "local-credential").write_text("fixture-only")
         init = cs_init.Init.__new__(cs_init.Init)
         init.data, init.url = data, "http://127.0.0.1:8780"
+        init.root, init.config = root, root / "config"
+        init.config.mkdir()
+        (init.config / "install.json").write_text(json.dumps({"serve_director_rs": True}))
         init.cs = SimpleNamespace(PLATFORM="macos")
         init.nr = SimpleNamespace(load_record=lambda: {})
-        init.args = SimpleNamespace(yes=False, no_open=False, no_first_job=False, timeout=1)
+        init.args = SimpleNamespace(yes=False, no_first_job=False, verbose=False, timeout=1)
         marker = {"node": "fixture", "first_job": {"state": "done", "agent": "codex"}}
         init.marker_data = lambda: marker.copy()
         init.write_marker = lambda value: marker.update(value)
         output = []
         init.say = output.append
-        requests, opened = [], []
+        requests = []
 
         def response(req, timeout):
             requests.append(req)
@@ -795,70 +799,30 @@ def test_browser_handoff():
                 {"turn": {"turn_id": "turn-1"}}
             ).encode())
 
-        def opener(argv, **kwargs):
-            opened.append(Path(argv[1]).read_text())
-            expect(argv[0] == "open", "browser handoff invokes open")
-            return SimpleNamespace(returncode=0)
-
-        make_temp = tempfile.mkdtemp
-        with patch("urllib.request.urlopen", side_effect=response), patch("sys.stdin.isatty", return_value=True), \
-             patch.object(cs_ui, "issue_url", return_value="http://127.0.0.1:8780/ui/#code=secret"), \
-             patch.object(cs_ui.subprocess, "run", side_effect=opener), patch.object(cs_ui.subprocess, "Popen"), \
-             patch.object(cs_ui.tempfile, "mkdtemp", side_effect=lambda **kw: make_temp(dir=data, prefix="pair-")):
+        ending = ["ContextStack is ready.",
+                  "Open the ContextStack desktop app. On this Mac it connects by itself; to pair another device, "
+                  "run: cs pair <name>",
+                  "Later: cs lead create sets up the hosted lead · cs doctor checks for problems"]
+        with patch("urllib.request.OpenerDirector.open", side_effect=response), \
+             patch("subprocess.Popen", side_effect=AssertionError("init opens nothing")):
             init.next_steps()
             init.next_steps()
             expect(len(requests) == 3, "welcome conversation and turn are created once, then verified on rerun")
-            expect(output == ["ContextStack is ready.", "Opened your first conversation in the browser.",
-                              "Later: cs ui opens it again · cs lead create sets up the hosted lead · cs doctor checks for problems"] * 2,
-                   "successful browser opens never print the pairing URL")
-            expect(all("#code=secret" in page and "conversation=welcome-1" in page for page in opened),
-                   "open receives a private redirect to the paired conversation")
-            init.args.no_open = True
-            init.next_steps()
-            expect(len(opened) == 2 and "#code=secret&conversation=welcome-1" in output[-2] and
-                   "expires in 5 minutes" in output[-2] and "works once" in output[-2],
-                   "--no-open prints the one-time URL and its expiry, skipping the opener")
-            init.args.no_open = False
-            with patch("sys.stdin.isatty", return_value=False):
-                init.next_steps()
-            expect(len(opened) == 2 and "#code=secret&conversation=welcome-1" in output[-2] and
-                   "expires in 5 minutes" in output[-2] and "works once" in output[-2],
-                   "non-TTY prints the one-time URL and its expiry, skipping the opener")
-            init.args.yes = True
-            init.next_steps()
-            expect(len(opened) == 2 and "#code=secret&conversation=welcome-1" in output[-2] and
-                   "expires in 5 minutes" in output[-2] and "works once" in output[-2],
-                   "--yes prints the paired conversation URL without opening")
-            init.args.yes = False
-            with patch.object(cs_ui, "open_browser", return_value=False):
-                init.next_steps()
-            expect(output[-3] == "ContextStack is ready." and "#code=secret" in output[-2],
-                   "opener failure prints URL and reason")
-            marker["welcome"].pop("turn")
-            marker["welcome"].pop("turn_id")
-            with patch("urllib.request.urlopen", side_effect=OSError("turn POST failed")):
-                init.next_steps()
-            expect("turn POST failed" in output[-4] and output[-2] == "Opened your first conversation in the browser."
-                   and "conversation=welcome-1" in opened[-1],
-                   "turn POST failure still opens the existing conversation and reports failure")
+            expect(output == ending * 2, "init ends on the desktop app and cs pair, with no link: %r" % output)
             marker.pop("welcome")
-            with patch("urllib.request.urlopen", side_effect=OSError("fixture offline")):
+            output.clear()
+            with patch("urllib.request.OpenerDirector.open", side_effect=OSError("fixture offline")):
                 init.next_steps()
-            expect("fixture offline" in output[-4] and output[-2] == "Opened your first conversation in the browser.",
-                   "welcome creation failure reports its reason and still opens the browser")
-            with patch.object(cs_ui, "issue_url", side_effect=RuntimeError("link unavailable")):
-                init.next_steps()
-            expect("http://127.0.0.1:8780/ui/" in output[-1] and "link unavailable" in output[-1],
-                   "link failure prints base URL and reason without failing init")
+            expect("fixture offline" in output[0] and output[1:] == ending,
+                   "welcome failure reports its reason and still says how to continue: %r" % output)
 
 
 def test_quiet_details():
     from unittest.mock import patch
     sys.path.insert(0, str(CODE_ROOT / "scripts"))
     import cs_init
-    import cs_ui
     init = cs_init.Init.__new__(cs_init.Init)
-    init.args = SimpleNamespace(verbose=False, yes=True, no_open=True)
+    init.args = SimpleNamespace(verbose=False, yes=True)
     init.root = Path("/fixture/.contextstack")
     init.data, init.url = init.root / "state/director", "http://fixture"
     init.cs = SimpleNamespace(PLATFORM="macos")
@@ -875,17 +839,16 @@ def test_quiet_details():
         expect(output[:2] == ["Warning: FileVault is off.",
                "Turn on FileVault: System Settings › Privacy & Security › FileVault"], "concise FileVault warning")
         expect(("0600" in "\n".join(output)) == verbose, "disk explanation only under verbose")
-        with patch.object(cs_ui, "issue_url", return_value="http://fixture/ui/#code=once"):
-            init.next_steps()
+        init.next_steps()
         expect(output[-3:] == ["ContextStack is ready.",
-               "Open your first conversation: http://fixture/ui/#code=once (works once, expires in 5 minutes)",
-               "Later: cs ui opens it again · cs lead create sets up the hosted lead · cs doctor checks for problems"],
+               "Open the ContextStack desktop app. On this Mac it connects by itself; to pair another device, "
+               "run: cs pair <name>",
+               "Later: cs lead create sets up the hosted lead · cs doctor checks for problems"],
                "manual ending is exactly three lines")
         for detail in ("next: cs status", "Director API:", "Owner credential:"):
             expect((detail in "\n".join(output)) == verbose, detail + " only under verbose")
         init.nr.load_record = lambda: {"serve_client_web": "127.0.0.1:8781"}
-        with patch.object(cs_ui, "issue_url", return_value="http://fixture/ui/#code=once"):
-            init.next_steps()
+        init.next_steps()
         expect("Also available: client-web at http://127.0.0.1:8781" in output, "served client-web is optional")
         init.nr.load_record = lambda: {}
     with scratch_dir(prefix="cs-init-output-") as tmp:
@@ -928,10 +891,15 @@ def test_welcome_completion():
     sys.path.insert(0, str(CODE_ROOT / "scripts"))
     import cs_init
     with scratch_dir(prefix="cs-welcome-test-") as tmp:
-        data = Path(tmp)
+        root = Path(tmp)
+        data = root / "state/director"
+        data.mkdir(parents=True)
         (data / "local-credential").write_text("fixture-only")
         init = cs_init.Init.__new__(cs_init.Init)
-        init.data, init.url = data, "http://fixture"
+        init.data, init.url = data, "http://127.0.0.1:8780"
+        init.root, init.config = root, root / "config"
+        init.config.mkdir()
+        (init.config / "install.json").write_text(json.dumps({"serve_director_rs": True}))
         init.args = SimpleNamespace(no_first_job=False, timeout=0)
         marker = {"node": "fixture", "first_job": {"state": "done", "agent": "codex"}}
         init.marker_data = lambda: json.loads(json.dumps(marker))
@@ -960,7 +928,7 @@ def test_welcome_completion():
             else:
                 expect(False, "welcome must report %s" % expected)
 
-        with patch("urllib.request.urlopen", side_effect=response):
+        with patch("urllib.request.OpenerDirector.open", side_effect=response):
             prepare_error("timed out")
             expect(not marker["welcome"].get("turn") and marker["welcome"].get("turn_id"),
                    "timeout retains conversation and pending turn without marking completion")
@@ -1070,7 +1038,7 @@ def main():
     test_machine_name_refusal()
     test_api_keys()
     test_quiet_details()
-    test_browser_handoff()
+    test_welcome_and_pairing_ending()
     test_welcome_completion()
     target = CODE_ROOT.parent / "target/release"
     missing = [f for f in REAL.values() if not os.access(target / f, os.X_OK)]

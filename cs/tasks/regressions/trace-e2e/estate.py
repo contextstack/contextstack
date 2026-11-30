@@ -339,7 +339,7 @@ time.sleep(300)
 
                         def call(self, method, path, body):
                             forwarded.extend(body["events"])
-                            return {"confirmed": max(event["seq"] for event in body["events"])}
+                            return {"confirmed": max((event["seq"] for event in forwarded), default=0)}
 
                     def live():
                         for run, _ in live_runs(state, active).values():

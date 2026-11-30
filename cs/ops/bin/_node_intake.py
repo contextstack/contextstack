@@ -122,9 +122,9 @@ def ensure_queued(state, target):
                        error={"class": "node_config", "code": "grant", "source": "job-pull", "retryable": False,
                               "detail": refusal[:512]})
             row["reason"] = reason_of(row)
-        append_jsonl(shelf, row, sort_keys=False, compact=False, sync=True, encoding="utf-8")
         if refusal:
-            spool_job_terminal(outbox_dir(), shelf, row)
+            row = spool_job_terminal(outbox_dir(), shelf, row)
+        append_jsonl(shelf, row, sort_keys=False, compact=False, sync=True, encoding="utf-8")
         return True
 
 

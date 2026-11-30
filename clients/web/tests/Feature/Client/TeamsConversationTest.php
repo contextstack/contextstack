@@ -59,7 +59,7 @@ function landApproval(array $over = []): array
 
 it('shows the sponsor and responsible member by name, and lets an owner adopt with a keyed PATCH', function () {
     meOnDirector(meAs('owner'));
-    fakeTeamThread(teamConversation(), more: [
+    fakeTeamThread(teamConversation(['actions' => ['control' => true, 'archive' => true, 'adopt' => true]]), more: [
         director('conversations/con_team') => Http::response(['conversation' => teamConversation(['sponsor_member_id' => 'mem_me', 'revision' => 4])]),
     ]);
 
@@ -74,6 +74,20 @@ it('shows the sponsor and responsible member by name, and lets an owner adopt wi
     Http::assertSent(fn (Request $request) => $request->method() === 'PATCH' && $request->url() === director('conversations/con_team')
         && $request->data() === ['sponsor_member_id' => 'mem_me'] && $request->hasHeader('Idempotency-Key'));
 });
+
+it('offers no adoption to an owner when the conversation carries no actions.adopt, and adopts nothing when asked anyway', function (array $over) {
+    meOnDirector(meAs('owner'));
+    fakeTeamThread(teamConversation($over));
+
+    Livewire::test('pages::client.conversation', ['conversation' => 'con_team'])
+        ->assertDontSeeHtml('data-test="adopt"')
+        ->call('adopt');
+
+    Http::assertNotSent(fn (Request $request) => $request->method() === 'PATCH');
+})->with([
+    'no actions' => [[]],
+    'adopt false' => [['actions' => ['control' => true, 'archive' => true, 'adopt' => false]]],
+]);
 
 it('offers no adoption to a member, and shows the sponsor\'s ID compactly when it cannot list members', function () {
     meOnDirector(meAs('member'));
@@ -99,7 +113,7 @@ it('says a turn is paused because its sponsor can no longer run work', function 
 it('renders a needs-you question as option buttons with the default highlighted, and answers only when pressed', function () {
     meOnDirector(meAs('admin'));
     $attention = ['question' => 'Push the branch?', 'set_at' => '2026-11-27T10:00:00Z', 'assignee_member_id' => 'mem_me', 'action_approval_id' => 'apr_1',
-        'options' => [['id' => 'go', 'label' => 'Go'], ['id' => 'no_go', 'label' => 'No go']], 'default' => 'no_go', 'links' => ['approval' => 'apr_1', 'job' => 'job_7']];
+        'options' => [['id' => 'go', 'label' => 'Go'], ['id' => 'no_go', 'label' => 'No go']], 'default' => 'no_go', 'links' => ['approval' => 'apr_1', 'job' => 'job_7'], 'actions' => ['decide' => true, 'answer' => true, 'clear' => false]];
     fakeTeamThread(teamConversation(['attention' => $attention]), more: [
         director('action-approvals/apr_1/answer') => Http::response(['id' => 'apr_1', 'status' => 'approved', 'decided_by' => 'mem_me', 'revision' => 6]),
         director('action-approvals/apr_1') => Http::response(['id' => 'apr_1', 'status' => 'needs_owner', 'argv' => ['git', 'push'], 'assignee_member_id' => 'mem_me', 'revision' => 5]),
@@ -134,7 +148,7 @@ it('shows a needs-you item assigned to someone else without answer controls', fu
 it('answers a backlog choice with its revision, and refreshes when the Director says it changed (409)', function () {
     meOnDirector(meAs('member'));
     $attention = ['question' => 'Which database?', 'set_at' => '2026-11-27T10:00:00Z', 'project_id' => 'prj_1', 'revision' => 12,
-        'options' => [['id' => 'pg', 'label' => 'Postgres'], ['id' => 'sqlite', 'label' => 'SQLite']], 'default' => 'pg', 'links' => ['backlog' => 'bli_3']];
+        'options' => [['id' => 'pg', 'label' => 'Postgres'], ['id' => 'sqlite', 'label' => 'SQLite']], 'default' => 'pg', 'links' => ['backlog' => 'bli_3'], 'actions' => ['answer' => true]];
     fakeTeamThread(teamConversation(['attention' => $attention, 'sponsor_member_id' => 'mem_me']), more: [
         director('projects/prj_1/backlog/bli_3/answer') => Http::response(['error' => 'Conflict', 'code' => 'conflict', 'detail' => 'stale revision'], 409),
     ]);
@@ -150,7 +164,7 @@ it('answers a backlog choice with its revision, and refreshes when the Director 
 
 it('says an answer is unavailable after a 403', function () {
     meOnDirector(meAs('member'));
-    $attention = ['question' => 'Which database?', 'project_id' => 'prj_1', 'revision' => 12, 'options' => [['id' => 'pg', 'label' => 'Postgres']], 'links' => ['backlog' => 'bli_3']];
+    $attention = ['question' => 'Which database?', 'project_id' => 'prj_1', 'revision' => 12, 'options' => [['id' => 'pg', 'label' => 'Postgres']], 'links' => ['backlog' => 'bli_3'], 'actions' => ['answer' => true]];
     fakeTeamThread(teamConversation(['attention' => $attention]), more: [
         director('projects/prj_1/backlog/bli_3/answer') => Http::response(['error' => 'Forbidden', 'code' => 'forbidden', 'detail' => 'no'], 403),
     ]);
@@ -158,10 +172,13 @@ it('says an answer is unavailable after a 403', function () {
     Livewire::test('pages::client.conversation', ['conversation' => 'con_team'])->call('answerChoice', 'pg')->assertSee('no longer yours to answer');
 });
 
-it('shows a land approval with its repository, lane, full commit, review reason and both flags, and lets only the owner decide', function (string $role, bool $decides) {
-    meOnDirector(meAs($role));
+it('shows a land approval with its repository, lane, full commit, review reason and both flags, and lets its actions.answer decide', function (?bool $answer, bool $decides) {
+    meOnDirector(meAs('owner'));
     $attention = ['question' => 'Land fix-widget?', 'set_at' => '2026-11-27T10:00:00Z', 'assignee_member_id' => 'mem_me', 'action_approval_id' => 'apr_land',
         'options' => [['id' => 'go', 'label' => 'Land it'], ['id' => 'no_go', 'label' => 'Do not land']], 'default' => 'no_go', 'links' => ['approval' => 'apr_land']];
+    if ($answer !== null) {
+        $attention['actions'] = ['decide' => $answer, 'answer' => $answer, 'clear' => false];
+    }
     fakeTeamThread(teamConversation(['attention' => $attention]), more: [director('action-approvals/apr_land') => Http::response(landApproval())]);
 
     $page = Livewire::test('pages::client.conversation', ['conversation' => 'con_team'])
@@ -173,7 +190,27 @@ it('shows a land approval with its repository, lane, full commit, review reason 
         ->assertSeeInOrder(['Protected paths changed', 'yes', 'Changes tracing/', 'no']);
 
     $decides ? $page->assertSeeHtml('data-test="needs-you-options"') : $page->assertDontSeeHtml('data-test="needs-you-options"');
-})->with([['owner', true], ['admin', false]]);
+})->with(['answer true' => [true, true], 'answer false' => [false, false], 'no actions' => [null, false]]);
+
+it('shows a needs-you item without actions.answer read-only, and answers nothing when asked anyway', function (array $links) {
+    meOnDirector(meAs('owner'));
+    $attention = ['question' => 'Which way?', 'set_at' => '2026-11-27T10:00:00Z', 'project_id' => 'prj_1', 'revision' => 12,
+        'options' => [['id' => 'go', 'label' => 'Go']], 'default' => 'go', 'links' => $links];
+    fakeTeamThread(teamConversation(['attention' => $attention]), more: [
+        director('action-approvals/apr_1') => Http::response(['id' => 'apr_1', 'status' => 'needs_owner', 'argv' => ['git', 'push'], 'revision' => 5]),
+    ]);
+
+    Livewire::test('pages::client.conversation', ['conversation' => 'con_team'])
+        ->assertSeeHtml('data-test="needs-you-choices"')
+        ->assertDontSeeHtml('data-test="needs-you-options"')
+        ->assertSeeHtml('data-test="needs-you-read-only"')
+        ->call('answerChoice', 'go');
+
+    Http::assertNotSent(fn (Request $request) => str_ends_with($request->url(), '/answer'));
+})->with([
+    'action approval' => [['approval' => 'apr_1']],
+    'backlog item' => [['backlog' => 'bli_3']],
+]);
 
 it('holds land decisions until the commit is pinned', function () {
     meOnDirector(meAs('owner'));
@@ -204,7 +241,7 @@ it('renders a peer brief as untrusted text with its sender, never as Markdown', 
 
 it('sends a brief with a stable key and stops after the hourly limit (429)', function () {
     meOnDirector(meAs('owner'));
-    fakeTeamThread(teamConversation(), more: [
+    fakeTeamThread(teamConversation(['actions' => ['brief' => true]]), more: [
         director('conversations/con_team/peer-messages') => Http::sequence()
             ->push(['peers' => ['con_other']])
             ->push(['error' => 'Too Many Requests', 'code' => 'peer_rate_limited', 'detail' => 'limit'], 429),

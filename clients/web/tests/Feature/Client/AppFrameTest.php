@@ -17,7 +17,7 @@ it('frames every page with the icon rail and the collapsible thread panel', func
 });
 
 it('leaves the theme to the system unless the settings page picks one', function () {
-    meOnDirector(['credential_id' => 'cred_local', 'owner' => true]);
+    meOnDirector([...meAs('owner'), 'credential_id' => 'cred_local']);
     fakeDirectorBackground();
 
     $this->get(route('fleet'))->assertDontSee('<html lang="en" class="dark"', false);
@@ -29,7 +29,8 @@ it('leaves the theme to the system unless the settings page picks one', function
 
 it('puts a thread\'s details in its side panel, with the lanes first on a lead', function () {
     $conversation = ['conversation_id' => 'con_lead', 'title' => 'my lead', 'node' => 'workstation', 'model' => 'claude-code-sonnet', 'spec' => 'spec.yaml',
-        'state' => 'idle', 'attention' => null, 'queued_turn_ids' => [], 'turns' => 0, 'created_at' => '2026-11-14T10:00:00Z', 'revision' => 1, 'lead' => true];
+        'state' => 'idle', 'attention' => null, 'queued_turn_ids' => [], 'turns' => 0, 'created_at' => '2026-11-14T10:00:00Z', 'revision' => 1, 'lead' => true,
+        'actions' => ['post' => true]];
     Http::fake([
         director('models') => Http::response(['models' => [], 'default_model' => null]),
         director('conversations/con_lead/thread') => Http::response(['conversation' => $conversation, 'turns' => [], 'summaries' => []]),
@@ -48,7 +49,8 @@ it('puts a thread\'s details in its side panel, with the lanes first on a lead',
 
 it('writes messages in Flux\'s editor, which sends Markdown through the same post', function () {
     $conversation = ['conversation_id' => 'con_chat', 'title' => 'chat', 'node' => 'workstation', 'model' => 'local-coder', 'spec' => 'spec.yaml',
-        'state' => 'idle', 'attention' => null, 'queued_turn_ids' => [], 'turns' => 0, 'created_at' => '2026-11-14T10:00:00Z', 'revision' => 1, 'lead' => false];
+        'state' => 'idle', 'attention' => null, 'queued_turn_ids' => [], 'turns' => 0, 'created_at' => '2026-11-14T10:00:00Z', 'revision' => 1, 'lead' => false,
+        'actions' => ['post' => true]];
     Http::fake([
         director('models') => Http::response(['models' => [], 'default_model' => null]),
         director('conversations/con_chat/thread') => Http::response(['conversation' => $conversation, 'turns' => [], 'summaries' => []]),

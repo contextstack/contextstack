@@ -20,6 +20,31 @@ fn opt_text(m: &Map<String, Value>, field: &str, max: usize) -> Result<Option<St
     }
 }
 
+const LAND_METADATA: [&str; 3] = ["host_probe_coverage", "failed", "output_tail"];
+
+pub(crate) fn red_detail(m: &Map<String, Value>) -> Result<(), No> {
+    let failed = m.get("failed");
+    let tail = opt_text(m, "output_tail", 8192)?;
+    if (failed.is_some() || tail.is_some())
+        && m.get("state").and_then(Value::as_str) != Some("failed")
+    {
+        return Err(No::invalid("land failure details require a failed state"));
+    }
+    if failed.is_some_and(|value| {
+        !value.as_array().is_some_and(|rules| {
+            rules.len() <= 20
+                && rules
+                    .iter()
+                    .all(|rule| rule.as_str().is_some_and(|s| s.len() <= 400))
+        })
+    }) {
+        return Err(No::invalid(
+            "failed must contain at most 20 rule messages of up to 400 bytes each",
+        ));
+    }
+    Ok(())
+}
+
 /// Validate and normalise a land report body for idempotent storage.
 pub fn parse_body(m: &Map<String, Value>) -> Result<Value, No> {
     let state = m
@@ -59,6 +84,12 @@ pub fn parse_body(m: &Map<String, Value>) -> Result<Value, No> {
     }
     let mut body = json!({"state": state, "repo": repo, "lane": lane, "main": main, "commit": commit,
                           "reason": reason, "landed_by": landed_by});
+    red_detail(m)?;
+    for key in ["failed", "output_tail"] {
+        if let Some(value) = m.get(key) {
+            body[key] = value.clone();
+        }
+    }
     if let Some(coverage) = m.get("host_probe_coverage") {
         let valid = coverage.as_object().is_some_and(|obj| {
             obj.len()
@@ -158,16 +189,18 @@ fn next_attempts(
 }
 
 // The existing attempts JSON stores a bare array on older records.
-pub(crate) fn decode_attempts(raw: &str) -> (Value, Option<Value>) {
+pub(crate) fn decode_attempts(raw: &str) -> (Value, Map<String, Value>) {
     match serde_json::from_str::<Value>(raw) {
-        Ok(value) if value.is_array() => (value, None),
-        Ok(Value::Object(mut data)) => (
-            data.remove("attempts")
+        Ok(value) if value.is_array() => (value, Map::new()),
+        Ok(Value::Object(mut data)) => {
+            let attempts = data
+                .remove("attempts")
                 .filter(Value::is_array)
-                .unwrap_or_else(|| json!([])),
-            data.remove("host_probe_coverage"),
-        ),
-        _ => (json!([]), None),
+                .unwrap_or_else(|| json!([]));
+            data.retain(|key, _| LAND_METADATA.contains(&key.as_str()));
+            (attempts, data)
+        }
+        _ => (json!([]), Map::new()),
     }
 }
 
@@ -199,13 +232,19 @@ fn write_land(db: &mut ScopedConnection, land: &Incoming<'_>) -> Result<String, 
         )
         .map_err(|e| e.to_string())?;
     }
-    let attempts = match land.body.get("host_probe_coverage") {
-        Some(coverage) => json!({
-            "attempts": decode_attempts(land.attempts).0,
-            "host_probe_coverage": coverage,
+    let mut metadata: Map<String, Value> = LAND_METADATA
+        .iter()
+        .filter_map(|&key| {
+            land.body
+                .get(key)
+                .map(|value| (key.to_owned(), value.clone()))
         })
-        .to_string(),
-        None => land.attempts.to_owned(),
+        .collect();
+    let attempts = if metadata.is_empty() {
+        land.attempts.to_owned()
+    } else {
+        metadata.insert("attempts".into(), decode_attempts(land.attempts).0);
+        Value::Object(metadata).to_string()
     };
     tx.execute(
         "INSERT INTO lands (org_id, land_id, run_id, state, repo, lane, main, \"commit\", reason, landed_by,

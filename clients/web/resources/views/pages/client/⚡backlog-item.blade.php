@@ -4,6 +4,7 @@ use App\Client\DirectorClient;
 use App\Client\Exceptions\DirectorRefused;
 use App\Client\Exceptions\DirectorUnavailable;
 use App\Client\Exceptions\NotConnected;
+use App\Client\RecordActions;
 use App\Livewire\DirectorPage;
 use App\Livewire\Forms\BacklogItemForm;
 use Livewire\Attributes\Layout;
@@ -14,7 +15,9 @@ use Livewire\Attributes\Title;
  * One backlog item (CLIENT-API.md "Project backlog and heartbeat"): its content, what blocks it, the work and decisions
  * linked to it, and its history. Edits send only the changed fields against the revision shown; a stale one is
  * refused (409) and the page shows the item as it now is. Quick actions set the status (start, done, drop) or clear
- * the owner blocker. There is no delete: dropping an item keeps its history.
+ * the owner blocker. There is no delete: dropping an item keeps its history. Each control follows the item's own
+ * `actions`: `edit` for field edits; `start`, `done`, `reopen` and `drop`, each for its own status change on the item as
+ * it is now; `answer` for clearing the owner blocker (CLIENT-API.md §3 and "Project backlog and heartbeat").
  */
 new #[Layout('layouts::client')] #[Title('Backlog item')] class extends DirectorPage
 {
@@ -78,7 +81,7 @@ new #[Layout('layouts::client')] #[Title('Backlog item')] class extends Director
     public function edit(): void
     {
         $item = $this->item();
-        if ($item === null) {
+        if ($item === null || ! RecordActions::allows($item, 'edit')) {
             return;
         }
         $this->form->fillFrom($item);
@@ -104,7 +107,7 @@ new #[Layout('layouts::client')] #[Title('Backlog item')] class extends Director
     public function save(): void
     {
         $item = $this->item();
-        if ($item === null) {
+        if ($item === null || ! RecordActions::allows($item, 'edit')) {
             return;
         }
         $changes = $this->form->changesFrom($item);
@@ -118,10 +121,14 @@ new #[Layout('layouts::client')] #[Title('Backlog item')] class extends Director
         }
     }
 
+    /** The status each transition action submits (CLIENT-API.md "Project backlog and heartbeat"). */
+    public const array StatusActions = ['now' => 'start', 'done' => 'done', 'next' => 'reopen', 'dropped' => 'drop'];
+
     public function setStatus(string $status): void
     {
         $item = $this->item();
-        if ($item === null || ! in_array($status, BacklogItemForm::Statuses, true) || ($item['status'] ?? null) === $status) {
+        $action = self::StatusActions[$status] ?? null;
+        if ($item === null || $action === null || ! RecordActions::allows($item, $action) || ($item['status'] ?? null) === $status) {
             return;
         }
         $this->send(['status' => $status, 'revision' => $item['revision']]);
@@ -133,7 +140,7 @@ new #[Layout('layouts::client')] #[Title('Backlog item')] class extends Director
     public function clearOwnerBlocker(): void
     {
         $item = $this->item();
-        if ($item === null) {
+        if ($item === null || ! RecordActions::allows($item, 'answer')) {
             return;
         }
         $remaining = array_values(array_filter((array) ($item['blocked_on'] ?? []), fn ($blocker): bool => is_array($blocker) && ($blocker['kind'] ?? null) !== 'owner'));
@@ -256,20 +263,22 @@ new #[Layout('layouts::client')] #[Title('Backlog item')] class extends Director
         @endif
         <x-slot:actions>
             @if ($item && ! $editing)
-                @capable('edit_backlog')
-                @if (in_array($item['status'] ?? 'next', ['next', 'blocked'], true))
+                {{-- Each status button follows its own transition action; the Director judges it against the item as it is. --}}
+                @allowed($item, 'start')
                     <flux:button size="sm" wire:click="setStatus('now')" data-test="start-item">{{ __('Start') }}</flux:button>
-                @endif
-                @if (in_array($item['status'] ?? 'next', ['next', 'now', 'blocked'], true))
+                @endallowed
+                @allowed($item, 'done')
                     <flux:button size="sm" icon="check" wire:click="setStatus('done')" data-test="done-item">{{ __('Done') }}</flux:button>
-                @else
+                @endallowed
+                @allowed($item, 'reopen')
                     <flux:button size="sm" wire:click="setStatus('next')" data-test="reopen-item">{{ __('Reopen') }}</flux:button>
-                @endif
+                @endallowed
+                @allowed($item, 'edit')
                 <flux:button size="sm" icon="pencil-square" wire:click="edit" data-test="edit-item">{{ __('Edit') }}</flux:button>
-                @if (($item['status'] ?? null) !== 'dropped')
+                @endallowed
+                @allowed($item, 'drop')
                     <flux:button size="sm" variant="ghost" wire:click="setStatus('dropped')" wire:confirm="{{ __('Drop this item? It leaves the backlog and keeps its history; you can reopen it.') }}" data-test="drop-item">{{ __('Drop') }}</flux:button>
-                @endif
-                @endcapable
+                @endallowed
             @endif
             <x-client.stream-dot />
         </x-slot:actions>
@@ -299,9 +308,11 @@ new #[Layout('layouts::client')] #[Title('Backlog item')] class extends Director
                 @if (! empty($item['stop']))
                     <flux:callout.text>{{ __('The project\'s heartbeat is paused until you clear this.') }}</flux:callout.text>
                 @endif
-                <x-slot:actions>
-                    <flux:button size="sm" wire:click="clearOwnerBlocker" data-test="clear-owner-blocker">{{ __('I\'ve answered: clear it') }}</flux:button>
-                </x-slot:actions>
+                @allowed($item, 'answer')
+                    <x-slot:actions>
+                        <flux:button size="sm" wire:click="clearOwnerBlocker" data-test="clear-owner-blocker">{{ __('I\'ve answered: clear it') }}</flux:button>
+                    </x-slot:actions>
+                @endallowed
             </flux:callout>
         @endif
 

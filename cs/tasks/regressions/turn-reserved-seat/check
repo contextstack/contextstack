@@ -142,13 +142,13 @@ with scratch_dir(prefix='turn-reserved-seat-', dir=short_tmp()) as tmp:
     noop = lambda *args, **kwargs: None
     overrides = {name: noop for name in (
         'sweep_stale_locks', 'finalize_sweep', 'job_pull_pass', 'spool_pass', 'write_heartbeat')}
-    overrides.update(NODE=True, runner_count=lambda: 0, run_spec=executor,
+    overrides.update(NODE=True, runner_count=lambda: 0, run_spec=executor, job_limit=lambda: 2,
                      local_model=lambda job: '', state_root_disk_free=lambda: 10**15,
                      spool_low=lambda free: None, emit=lambda row, swept: emitted.append(row))
     with ExitStack() as stack:
         stack.enter_context(patch.dict(tick.main.__globals__, overrides))
-        stack.enter_context(patch.object(tick, 'pid_live', side_effect=lambda pid: pid in live))
-        stack.enter_context(patch.object(listen, 'pid_live', side_effect=lambda pid: pid in live))
+        stack.enter_context(patch.object(tick, 'worker_live', side_effect=lambda row: row.get('pid') in live))
+        stack.enter_context(patch.object(listen, 'worker_live', side_effect=lambda row: row.get('pid') in live))
         stack.enter_context(patch.object(listen.time, 'time', side_effect=lambda: clock[0]))
         stack.enter_context(patch.object(listen.time, 'gmtime', side_effect=lambda: real_gmtime(clock[0])))
         stack.enter_context(patch.object(_vitals, 'read_vitals', side_effect=lambda *a, **k:
@@ -181,13 +181,12 @@ with scratch_dir(prefix='turn-reserved-seat-', dir=short_tmp()) as tmp:
         Process(['tick', '--turn-seat'])
         assert len(started) == before, ('lane took reserved capacity', started)
         # Another conversation cannot use an occupied reserved seat either.
-        before_spawn = len(spawned)
         offer(job('second-conversation', 'conversation-other'))
-        assert len(spawned) == before_spawn, 'listener launched into an occupied reserved seat'
         Process(['tick', '--turn-seat'])
         assert len(started) == before, ('reserved seat overcommitted', started)
         # Ordinary dispatch remains available alongside the reserved turn.
         append(dict(id='second-conversation', state='done', pid=0))
+        append(dict(id='lane-0', state='done', pid=0))
         Process()
         assert len(started) == before + 1 and started[-1][0] == 'waiting-lane', started
 

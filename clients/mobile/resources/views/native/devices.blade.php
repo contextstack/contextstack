@@ -6,7 +6,7 @@
             @if ($problem !== '')
                 <native:text ref="problem" class="text-sm text-theme-destructive">{{ $problem }}</native:text>
             @endif
-            @include('native.partials.signed-out')
+            @include('native.partials.signed-out', ['screen' => $this])
 
             @if ($loaded && ! $allowed)
                 <native:text class="text-base text-theme-on-surface-variant">The Director does not let this credential manage devices. On the Director's machine, `cs device` can.</native:text>
@@ -36,15 +36,11 @@
                 <native:text class="mt-4 text-sm font-bold text-theme-on-surface">Paired devices</native:text>
                 @foreach ($devices as $device)
                     @php($id = (string) ($device['id'] ?? ''))
-                    @if ($id === $thisDevice)
-                        <native:list-item native:key="device-{{ $id }}" headline="{{ $device['name'] ?? $id }}" supporting="{{ trim('This device · '.$this->owner($device), ' ·') }}" leadingIcon="ipad" />
-                    @elseif (! empty($device['revoked_at']))
-                        <native:list-item native:key="device-{{ $id }}" headline="{{ $device['name'] ?? $id }}" supporting="Revoked" leadingIcon="xmark.circle" />
-                    @else
-                        <native:list-item native:key="device-{{ $id }}" headline="{{ $device['name'] ?? $id }}" supporting="{{ trim('Paired · '.$this->owner($device), ' ·') }}"
-                            leadingIcon="laptopcomputer.and.iphone"
-                            :trailing-actions="[['method' => 'revoke(\''.$id.'\')', 'label' => 'Revoke', 'icon' => 'trash', 'role' => 'destructive']]" />
-                    @endif
+                    @php($status = $id === $thisDevice ? 'This device' : (! empty($device['revoked_at']) ? 'Revoked' : 'Paired'))
+                    <native:list-item native:key="device-{{ $id }}" headline="{{ $device['name'] ?? $id }}"
+                        supporting="{{ $status === 'Revoked' ? $status : trim($status.' · '.$this->owner($device), ' ·') }}"
+                        leadingIcon="{{ $status === 'This device' ? 'ipad' : ($status === 'Revoked' ? 'xmark.circle' : 'laptopcomputer.and.iphone') }}"
+                        :trailing-actions="App\Native\DirectorScreen::action($device, 'revoke') ? [['method' => 'revoke(\''.$id.'\')', 'label' => 'Revoke', 'icon' => 'trash', 'role' => 'destructive']] : []" />
                 @endforeach
                 @if ($others > 0)
                     @if ($this->can('manage_member_devices'))

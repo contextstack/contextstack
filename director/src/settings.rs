@@ -31,7 +31,7 @@ pub struct Args {
 }
 
 /// Flags that take no value.
-const SWITCHES: [&str; 1] = ["help"];
+const SWITCHES: [&str; 2] = ["help", "immediate"];
 
 impl Args {
     /// Parse `args` (without the program name).
@@ -44,6 +44,7 @@ impl Args {
                 continue;
             };
             let (name, value) = match flag.split_once('=') {
+                Some(("immediate", _)) => return Err("--immediate takes no value".into()),
                 Some((n, v)) => (n.to_string(), v.to_string()),
                 None if SWITCHES.contains(&flag) => (flag.to_string(), String::new()),
                 None => (
@@ -89,7 +90,7 @@ impl Args {
     pub fn unknown(&self, known: &[&str]) -> Option<String> {
         self.flags
             .keys()
-            .find(|k| !known.contains(&k.as_str()) && !SWITCHES.contains(&k.as_str()))
+            .find(|k| !known.contains(&k.as_str()) && *k != "help")
             .map(|k| format!("--{k}"))
     }
 

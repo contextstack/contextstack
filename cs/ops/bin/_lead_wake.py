@@ -42,24 +42,9 @@ WAKE_SPOOL_BACKOFF_S = 1.0
 WAKE_SPOOL_BACKOFF_MAX_S = 60.0
 
 
-def resolve_director_url(config_root: Path, meta: dict | None = None) -> str | None:
-    """The Director this conversation's lead talks to: the override, the conversation's own metadata (what its
-    turns use), then the install record in the config root (``<config root>/install.json``)."""
-    override = os.environ.get("LEAD_WAKE_DIRECTOR_URL", "").strip()
-    if override:
-        return override.rstrip("/")
-    url = str((meta or {}).get("director") or "").strip()
-    if url:
-        return url.rstrip("/")
-    for path in (config_root / "install.json", config_root / "config/install.json"):
-        try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        url = str(record.get("director") or "").strip()
-        if url:
-            return url.rstrip("/")
-    return None
+def resolve_director_url(meta: dict | None) -> str | None:
+    """Read the origin already associated with the conversation's credential."""
+    return str((meta or {}).get("director") or "").strip().rstrip("/") or None
 
 
 def nudge_jobs(nudge: str) -> list[str]:
@@ -195,10 +180,11 @@ class DirectorClient:
 
     def request(self, method: str, path: str, *, stream: bool = False, timeout: float = 30):
         def attempt():
-            headers = {"Authorization": "Bearer " + self.token()}
+            headers = {}
             if stream:
                 headers["Accept"] = "text/event-stream"
             req = urllib.request.Request(self.base + path, method=method, headers=headers)
+            req.add_unredirected_header("Authorization", "Bearer " + self.token())
             try:
                 answer = urllib.request.urlopen(req, timeout=timeout)
             except urllib.error.HTTPError as e:
@@ -238,12 +224,12 @@ class DirectorClient:
     ) -> tuple[int, dict | str]:
         def attempt():
             headers = {
-                "Authorization": "Bearer " + self.token(),
                 "Content-Type": "application/json",
                 "Idempotency-Key": idempotency_key,
             }
             data = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
+            req.add_unredirected_header("Authorization", "Bearer " + self.token())
             try:
                 answer = urllib.request.urlopen(req, timeout=timeout)
             except urllib.error.HTTPError as e:
@@ -707,7 +693,7 @@ def start_wake(host, config_root: Path) -> WakeCoordinator | None:
         meta = host.conversation_meta()
     except Exception:
         meta = None
-    url = resolve_director_url(config_root, meta)
+    url = resolve_director_url(meta)
     if not url:
         _log_no_wake(host, "no Director address for wake-ups")
         return None

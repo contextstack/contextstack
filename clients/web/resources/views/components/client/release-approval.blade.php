@@ -5,8 +5,9 @@
     owner-only install or rollback of the node's release. While the node inspects: the bundle (or local main) and the
     inspection status. On needs_owner: the full commit, the target hash, current and target schema, and the release
     notes diff as text, with Approve and Deny. After approval: a waiting state until the node reports, then the
-    current release, the smoke result and the reason. An owner may clear a stuck request. The host page extends
-    ApprovalsPage (decideApproval, clearApproval, acknowledgeRelease).
+    current release, the smoke result and the reason. Each control shows only when the record's `actions` allow it
+    (`decide`, `answer`, `clear`). The host page extends ApprovalsPage (decideApproval, clearApproval,
+    acknowledgeRelease).
 --}}
 @php
     use App\Client\ReleaseApproval;

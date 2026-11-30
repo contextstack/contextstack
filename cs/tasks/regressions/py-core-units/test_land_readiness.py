@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,7 +22,10 @@ class LandReadinessTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             repo = root / "repo"
-            (repo / ".git").mkdir(parents=True)
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+            for name in ("package.json", "package-lock.json"):
+                (repo / name).write_text("{}")
             config = root / "config"
             config.mkdir()
             repos = config / "repos.json"
@@ -46,6 +50,22 @@ class LandReadinessTest(unittest.TestCase):
                 self.assertIn('"land_check": "host"', mac["land check host mode"]["detail"])
                 self.assertEqual([mac["land check repo " + name]["detail"]
                                   for name in ("default", "explicit", "legacy")], ["host", "sandbox", "host"])
+                self.assertEqual(mac["land check pre-fetch explicit"]["detail"], "discovered in the checkout: npm .")
+                self.assertNotIn("land check pre-fetch legacy", mac)
+                self.assertEqual(mac["land check build explicit"]["detail"], "no land_build configured: none")
+                self.assertNotIn("land check build legacy", mac)
+                plain = repos.read_text()
+                data = json.loads(plain)
+                data["explicit"]["land_build"] = [{"path": ".", "run": "build"}]
+                repos.write_text(json.dumps(data))
+                self.assertEqual(self.findings(cli, "macos")["land check build explicit"]["detail"],
+                                 "from land_build: npm run build in .")
+                repos.write_text(plain)
+                (repo / "package.json").unlink()
+                (repo / "package.json").symlink_to("package-lock.json")
+                refused = self.findings(cli, "macos")["land check pre-fetch explicit"]
+                self.assertFalse(refused["ok"])
+                self.assertIn(".: package.json is a symlink", refused["detail"])
                 owner_list = config / "land-host-probes.json"
                 owner_list.touch()
                 linux = self.findings(cli, "linux")

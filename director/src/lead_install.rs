@@ -241,7 +241,7 @@ pub fn node(state: &State, call: &Call, node: i64, path: &str) -> Reply {
                 }
                 outcome(state, &tx, id, &row, &body)?
             }
-            _ => return Ok(crate::client_api::not_found()),
+            _ => return Ok(crate::server::unknown_route()),
         };
         if changed == 0 {
             return Ok(conflict());

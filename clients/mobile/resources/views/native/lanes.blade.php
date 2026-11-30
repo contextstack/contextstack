@@ -15,7 +15,7 @@
             @if ($problem !== '')
                 <native:text ref="problem" class="text-sm text-theme-destructive">{{ $problem }}</native:text>
             @endif
-            @include('native.partials.signed-out')
+            @include('native.partials.signed-out', ['screen' => $this])
 
             @if ($loaded && $lanes === [])
                 <native:text class="text-base text-theme-on-surface-variant">No task lanes yet. Tap + to start one.</native:text>

@@ -375,8 +375,7 @@ pub fn build(input: &Value, code: &std::path::Path) -> Result<BuiltBundle, No> {
     if let Some(system) = get("system")?.filter(|s| !s.is_empty()) {
         prompt = system.into();
     }
-    let mut meta =
-        json!({"lane":lane.unwrap_or(&task_slug),"model":model,"agent":agent.unwrap_or(model)});
+    let mut meta = json!({"lane":lane.unwrap_or(&task_slug),"model":model,"agent":agent.unwrap_or(model),"writes":(!read_only).to_string()});
     if let Some(repo) = repo {
         meta["repo"] = json!(repo);
     }

@@ -16,7 +16,7 @@ beforeEach(fn () => connectClientWeb());
  */
 function fakeHomeMachine(?array $leadNode, bool $owner = true, array $over = []): void
 {
-    meOnDirector(['credential_id' => 'cred_local', 'owner' => $owner]);
+    meOnDirector([...meAs($owner ? 'owner' : 'member'), 'credential_id' => 'cred_local']);
     Http::fake([...[
         director('lead-node') => $leadNode === null
             ? Http::response(['error' => 'Not Found', 'code' => 'not_found', 'detail' => 'no route'], 404)

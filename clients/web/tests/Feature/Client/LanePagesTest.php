@@ -223,10 +223,10 @@ it('lists lane jobs and shows the lane detail with live output and result', func
         ->assertSee('pass')
         ->assertSee('README.md')
         ->assertSee('Done.')
-        ->assertSee("cs land 'contextstack' 'ui-lanes'");
+        ->assertDontSee('cs land');
 });
 
-it('approves a lane run and shows the land command', function () {
+it('approves a lane run and offers no land command of its own', function () {
     Http::fake([
         director('jobs/job_lane') => Http::response(laneJobRecord(['state' => 'done', 'run_id' => 'run_lane', 'run_ids' => ['run_lane']])),
         director('intents/int_lane') => Http::response([
@@ -248,7 +248,7 @@ it('approves a lane run and shows the land command', function () {
 
     $page = Livewire::test('pages::client.lane', ['job' => 'job_lane']);
     $key = $page->get('decisionKey');
-    $page->call('approve')->assertSee("cs land 'contextstack' 'ui-lanes'");
+    $page->call('approve')->assertDontSee('cs land');
 
     Http::assertSent(fn (Request $request) => $request->method() === 'POST'
         && $request->url() === director('runs/run_lane/decision')
@@ -276,6 +276,43 @@ it('requests cancel on a running lane', function () {
         && $request->hasHeader('Idempotency-Key', $key));
 });
 
+it('offers Cancel on a running lane only when its job says actions.cancel', function (?array $actions, bool $shown) {
+    $job = laneJobRecord($actions === null ? [] : ['actions' => $actions]);
+    Http::fake([
+        director('jobs/job_lane') => Http::response($job),
+        director('intents/int_lane') => Http::response(['intent' => laneIntentRecord(), 'jobs' => [$job], 'runs' => []]),
+        director('runs/*/events*') => Http::response(['events' => [], 'confirmed' => 0]),
+    ]);
+    fakeDirectorBackground();
+
+    $page = Livewire::test('pages::client.lane', ['job' => 'job_lane']);
+    $shown ? $page->assertSeeHtml('wire:submit="requestCancel"') : $page->assertDontSeeHtml('wire:submit="requestCancel"');
+})->with([
+    'cancel true' => [['cancel' => true, 'land' => false], true],
+    'cancel false' => [['cancel' => false, 'land' => false], false],
+    'no actions' => [null, false],
+]);
+
+it('offers Approve and Reject on a lane\'s run only when the run says actions.decide', function (?array $actions, bool $shown) {
+    $run = ['run_id' => 'run_lane', 'job_id' => 'job_lane', 'intent_id' => 'int_lane', 'verdict' => 'pass', 'files' => [], 'decision' => null, 'revision' => 9];
+    if ($actions !== null) {
+        $run['actions'] = $actions;
+    }
+    Http::fake([
+        director('jobs/job_lane') => Http::response(laneJobRecord(['state' => 'done', 'run_id' => 'run_lane', 'run_ids' => ['run_lane']])),
+        director('intents/int_lane') => Http::response(['intent' => laneIntentRecord(), 'jobs' => [laneJobRecord(['state' => 'done', 'run_id' => 'run_lane'])], 'runs' => [$run]]),
+        director('runs/run_lane/events*') => Http::response(['events' => [], 'confirmed' => 0]),
+    ]);
+    fakeDirectorBackground();
+
+    $page = Livewire::test('pages::client.lane', ['job' => 'job_lane'])->assertSeeHtml('data-test="lane-decision"');
+    $shown ? $page->assertSeeText('Reject') : $page->assertDontSeeText('Reject');
+})->with([
+    'decide true' => [['decide' => true], true],
+    'decide false' => [['decide' => false], false],
+    'no actions' => [null, false],
+]);
+
 it('summarises diff and transcript evidence like cs mcp', function () {
     $diff = RunEvidence::diffStat("--- a/x\n+++ b/x\n+one\n");
     expect($diff['files'])->toBe(['x'])->and($diff['added'])->toBe(1);
@@ -298,33 +335,6 @@ it('shows the agent\'s last message, not its progress notes or a result that rep
     $long = RunEvidence::finalMessage($say(str_repeat("line of the report\n", 400)), 1000);
     expect($long)->toStartWith('…line of the report')->and(mb_strlen($long))->toBeLessThanOrEqual(1001);
 });
-
-it('withholds land commands for adversarial metadata', function (string $field, string $value) {
-    $meta = laneIntentRecord()['meta'];
-    $meta[$field] = $value;
-    Http::fake([
-        director('jobs/job_lane') => Http::response(laneJobRecord(['state' => 'done', 'run_id' => 'run_lane'])),
-        director('intents/int_lane') => Http::response([
-            'intent' => laneIntentRecord(['meta' => $meta]),
-            'jobs' => [laneJobRecord(['state' => 'done', 'run_id' => 'run_lane'])],
-            'runs' => [['run_id' => 'run_lane', 'job_id' => 'job_lane', 'intent_id' => 'int_lane', 'verdict' => 'pass', 'files' => [], 'revision' => 9]],
-        ]),
-        director('runs/run_lane/events*') => Http::response(['events' => [], 'confirmed' => 0]),
-    ]);
-    fakeDirectorBackground();
-
-    $page = Livewire::test('pages::client.lane', ['job' => 'job_lane'])
-        ->assertDontSee('data-test="land-command"', false);
-
-    expect($page->instance()->landCommand())->toBeNull();
-})->with([
-    'lane shell separator' => ['lane', 'foo; touch /tmp/x'],
-    'repo command substitution' => ['repo', '$(touch /tmp/x)'],
-    'lane quote' => ['lane', "foo'bar"],
-    'repo newline' => ['repo', "foo\n"],
-    'lane whitespace' => ['lane', 'foo bar'],
-    'empty repo' => ['repo', ''],
-]);
 
 /**
  * A finished lane whose job and run carry the given land record (CLIENT-API.md §6.4).
@@ -376,27 +386,54 @@ it('shows where a landed lane went and no longer offers to judge or land it', fu
         ->assertDontSee('data-test="land-command"', false);
 });
 
-it('says why a land failed and still offers the command', function () {
+it('lists a failed land, and the lane page offers no command or land of its own', function () {
     fakeLandedLane(landRecord(['state' => 'failed', 'commit' => null, 'reason' => 'check failed: harness line cap']));
 
     Livewire::test('pages::client.lane', ['job' => 'job_lane'])
-        ->assertSeeText('Landing failed')
-        ->assertSeeText('check failed: harness line cap')
-        ->assertSee("cs land 'contextstack' 'ui-lanes'")
+        ->assertDontSee('cs land')
+        ->assertDontSee('data-test="request-land"', false)
         ->assertSee('data-test="lane-decision"', false)
         ->assertDontSee('data-test="lane-landed"', false);
 
     Livewire::test('pages::client.lanes')->assertSeeText('land failed');
 });
 
+it('shows why a land from the command line failed or was refused, read-only and to any role', function (string $state, string $heading, string $role) {
+    meOnDirector(meAs($role));
+    fakeLandedLane(landRecord(['state' => $state, 'commit' => null, 'reason' => 'check failed: harness line cap']));
+
+    Livewire::test('pages::client.lane', ['job' => 'job_lane'])
+        ->assertSeeHtml('data-test="land-problem" data-state="'.$state.'"')
+        ->assertSeeText($heading)
+        ->assertSeeText('check failed: harness line cap')
+        ->assertDontSee('cs land')
+        ->assertDontSeeHtml('data-test="request-land"')
+        ->assertDontSeeHtml('data-test="lane-landed"');
+})->with([
+    'failed, for the owner' => ['failed', 'Landing failed', 'owner'],
+    'refused, for a viewer' => ['refused', 'Landing was refused', 'viewer'],
+]);
+
+it('says no reason was recorded when a failed land carries none', function () {
+    fakeLandedLane(landRecord(['state' => 'failed', 'commit' => null, 'reason' => null]));
+    Livewire::test('pages::client.lane', ['job' => 'job_lane'])
+        ->assertSeeHtml('data-test="land-problem"')
+        ->assertSeeText('No reason was recorded.');
+});
+
+it('shows no land problem for a landed lane', function () {
+    fakeLandedLane(landRecord());
+    Livewire::test('pages::client.lane', ['job' => 'job_lane'])->assertDontSeeHtml('data-test="land-problem"');
+});
+
 it('turns a lane page to landed when the land arrives on the stream', function () {
     fakeLandedLane(null);
-    $page = Livewire::test('pages::client.lane', ['job' => 'job_lane'])->assertSee('data-test="land-command"', false);
+    $page = Livewire::test('pages::client.lane', ['job' => 'job_lane'])->assertDontSee('data-test="lane-landed"', false);
 
     $page->call('applyStream', [['kind' => 'job', 'id' => 'job_lane', 'revision' => 20,
         'record' => laneJobRecord(['state' => 'done', 'run_id' => 'run_lane', 'run_ids' => ['run_lane'], 'land' => landRecord(), 'land_state' => 'landed', 'revision' => 20])]]);
 
-    $page->assertSee('data-test="lane-landed"', false)->assertDontSee('data-test="land-command"', false);
+    $page->assertSee('data-test="lane-landed"', false);
 });
 
 it('does not offer approve or reject on a run that landed undecided', function () {

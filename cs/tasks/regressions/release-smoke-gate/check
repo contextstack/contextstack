@@ -119,7 +119,7 @@ print(json.dumps({"job_id": job}))
         current = root / "current"
         current.unlink(missing_ok=True)
         current.symlink_to("releases/old")
-        (config / "install.json").write_text(json.dumps({"history": ["old"], "node": "fixture", "director": url, "keep": 1, "default_agent": "claude", "default_model": "claude-code"}))
+        (config / "install.json").write_text(json.dumps({"history": ["old"], "node": "fixture", "director": url, "keep": 1, "default_agent": "claude", "default_model": "claude-code", "serve_director_rs": True, "director_rs_listen": [url.split("://", 1)[1]]}))
         (config / "hosted-lead.json").unlink(missing_ok=True)
         server.order.write_text("")
         now = datetime.now(timezone.utc)
@@ -206,12 +206,16 @@ print(json.dumps({"job_id": job}))
         (config / "hosted-lead.json").write_text(json.dumps({"director": url, "conversation_id": "fixture"}))
         server.fail = True
         assert "hosted-lead" in activate(ok=False)
-        # A first install or a node of another machine's Director has no local Director credential: skipped, not rolled back.
+        # A node of another machine's Director (serve_director_rs not recorded), even with a stale local credential,
+        # checks that Director and never rolls back: no agent trial runs, and an unreachable Director only warns.
         reset()
-        (data / "local-credential").rename(data / "local-credential.aside")
+        record = json.loads((config / "install.json").read_text())
+        record.pop("serve_director_rs")
+        (config / "install.json").write_text(json.dumps(record))
         report = json.loads(activate(overrides={"FAIL_AGENT": "codex"}))["smoke"]
-        assert report["ok"] and report.get("skipped") and not report["checks"], report
-        (data / "local-credential.aside").rename(data / "local-credential")
+        assert report["ok"] and [c["name"] for c in report["checks"]] == ["services"], report
+        record["serve_director_rs"] = True
+        (config / "install.json").write_text(json.dumps(record))
         smoke = subprocess.run([sys.executable, "-I", str(root / "current/cs/scripts/cs"), "smoke", "--agents", "codex", "--json"], env=env, capture_output=True, text=True, timeout=30)
         assert [r["name"] for r in json.loads(smoke.stdout)["checks"] if r["name"] != "hosted-lead"] == ["codex"]
         assert "bootstrap" in (home / "service-calls").read_text()

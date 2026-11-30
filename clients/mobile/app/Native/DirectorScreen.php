@@ -24,7 +24,8 @@ use ReflectionProperty;
  * so no screen renders a stack trace or a spinner that never ends. With the app lock on, a screen that is showing
  * when the app comes back after long enough away gives way to the locked screen.
  *
- * Controls are offered from the capabilities `GET me` advertises (`can()`), never from the role's name. A 401 clears
+ * A control on a record is offered only when the record's `actions` says so (`action()`); a screen or section is
+ * offered from the capabilities `GET me` advertises (`can()`), never from the role's name. A 401 clears
  * what the screen shows and offers to pair again or forget the Director; a 403 or 404 reads `me` again, since the
  * member's role or an assignment may have changed (docs/design/teams-step2.md, "Both clients").
  */
@@ -88,8 +89,16 @@ abstract class DirectorScreen extends NativeComponent
     }
 
     /**
-     * Whether to offer an action: the Director advertises the capability (or predates capabilities). Its refusals
-     * still win.
+     * Whether `me` was read but came without `capabilities`: the Director predates this app and nothing is offered,
+     * so every screen says so (partials/signed-out) rather than showing an empty screen.
+     */
+    public function directorTooOld(): bool
+    {
+        return $this->identity()?->directorTooOld() === true;
+    }
+
+    /**
+     * Whether to offer an action: the Director advertises the capability. Its refusals still win.
      */
     public function can(string $capability): bool
     {
@@ -158,17 +167,18 @@ abstract class DirectorScreen extends NativeComponent
     }
 
     /**
-     * What the record's own `actions` says about an action (`control`, `cancel`, `decide`, `answer`, `adopt`,
-     * `archive`), or null when the Director does not send `actions`. When it is sent, it alone decides whether the
-     * control shows.
+     * Whether the record's own `actions` offers an action (`control`, `cancel`, `decide`, `answer`, `adopt`,
+     * `archive`, `post`, `clear`, `land`, a backlog item's `start`, `done`, `reopen` and `drop`, a member's `rename`, `set_role`, `reactivate`, `reissue`, `disable` and
+     * `recovery_codes`, a credential's `revoke`) to this caller. It alone decides whether the control shows: a record without
+     * `actions`, or without that key, offers nothing.
      *
      * @param  array<string, mixed>  $record
      */
-    public static function action(array $record, string $action): ?bool
+    public static function action(array $record, string $action): bool
     {
         $actions = $record['actions'] ?? null;
 
-        return is_array($actions) ? ($actions[$action] ?? false) === true : null;
+        return is_array($actions) && ($actions[$action] ?? false) === true;
     }
 
     /**
@@ -189,49 +199,13 @@ abstract class DirectorScreen extends NativeComponent
     }
 
     /**
-     * Whether to offer the decision on an action or land approval: the credential may approve actions, and the item
-     * is assigned to this member, or this is an owner, who may take over any eligible item (docs/design/teams-step2.md).
+     * Whether to offer the decision on an action or land approval: the item's `actions.decide`.
      *
      * @param  array<string, mixed>  $item
      */
     public function mayDecideApproval(array $item): bool
     {
-        $told = self::action($item, 'decide');
-        if ($told !== null) {
-            return $told;
-        }
-        if (! $this->can('approve_action')) {
-            return false;
-        }
-        $identity = $this->identity();
-        $assignee = Json::nullableString($item['assignee_member_id'] ?? null);
-
-        if ($identity === null || $identity->legacy()) {
-            return $identity !== null;
-        }
-        // Only an owner decides a land, install, rollback or browser action approval.
-        if (ActionApprovals::isLand($item) || ReleaseApprovals::isRelease($item) || BrowserActions::is($item)) {
-            return $identity->owner;
-        }
-
-        return $identity->owner || $assignee === null || $identity->isMe($assignee);
-    }
-
-    /**
-     * Whether to offer controls on a record's work (stop, go on, send, cancel, decide): a credential that manages
-     * members may act on anyone's work; anyone else only on records attributed to them. A record without
-     * `responsible_member_id` (a Director before teams) keeps the old behaviour. The Director decides.
-     *
-     * @param  array<string, mixed>  $record
-     */
-    public function mine(array $record): bool
-    {
-        $responsible = Json::nullableString($record['responsible_member_id'] ?? null);
-        if ($responsible === null || $this->can('manage_members')) {
-            return true;
-        }
-
-        return $this->identity()?->isMe($responsible) === true;
+        return self::action($item, 'decide');
     }
 
     /**

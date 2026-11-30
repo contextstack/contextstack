@@ -17,6 +17,8 @@ DOC = """cs: see and control this machine's ContextStack install.
   cs jobs [--json]                           jobs this machine is running or queueing
   cs release list|switch ID|rollback         list, activate, or roll back a release
   cs doctor [--json] [--repin [TEMPLATE|all]]  problems and how to fix them; --repin re-records CLI binary pins
+  cs director set-url URL                    validate and change the configured Director address
+  cs director retire-local-owner            remove the old host's Director owner credential file
   cs repo add PATH [--name NAME] [--branch BRANCH] [--gate CMD]
   cs repo list | remove NAME                 register, list or remove this machine's repos
   cs land REPO LANE [-m MSG] [--job JOB] [--json]
@@ -37,14 +39,17 @@ DOC = """cs: see and control this machine's ContextStack install.
                                              weekly task-lane review from the Director
   cs review schedule [--state PATH]          install the weekly review schedule on this machine
   cs backup init|run|status|restore          encrypted off-machine Director and eval backups
+  cs pair NAME [--director URL] [--credential-file PATH] [--url ADDRESS] [--json]
+                                             pair the desktop app or a phone: prints a one-time code and app link
+                                             from the configured Director, local or remote
+  cs pair --accept CODE [--director URL]     pair this command line with a Director on another machine
   cs device list|pair NAME|revoke ID        manage credentials from the Director host
-  cs ui [--print]                            open or print a one-time Director UI pairing URL (five minutes, once)
   cs trace check [RUN_ID ...] [--last N] [--json]
                                              grade run traces with the release's tracing/check-trace
 
 Most commands read ~/.contextstack and change nothing. Exceptions: `cs land` commits locally; `cs init` and `cs update`
-write install configuration and activate releases. Pairing commands print a one-time code or URL. Env CS_PLATFORM overrides the platform
-probe (tests).
+write install configuration and activate releases. Pairing commands print a one-time code; `cs pair --accept` saves a
+credential. Env CS_PLATFORM overrides the platform probe (tests).
 """
 import argparse
 import functools
@@ -251,6 +256,35 @@ def receiver():
     return r if isinstance(r, dict) and r.get("kind") == "director" else None
 
 
+def configured_director():
+    rec = receiver() or {}
+    record = read_json(CONFIG / "install.json", {}) or {}
+    if rec.get("url") or record.get("director"):
+        return {**rec, "url": rec.get("url") or record["director"],
+                "token_env": rec.get("token_env") or record.get("token_env") or "CONTEXTSTACK_NODE_TOKEN"}
+    return None
+
+
+def director_module():
+    return load_script("cs_director", Path(__file__).resolve().with_name("cs_director.py"))
+
+
+def director_connection(rec):
+    module = director_module()
+    if rec:
+        try:
+            token = parse_node_env(NODE_ENV).get(rec["token_env"])
+        except (OSError, ValueError):
+            token = None
+        return module.probe(rec["url"], token, expected_installation=rec.get("installation"))
+    _, local = service_config(DIRECTOR)
+    if local:
+        args = local.get("ProgramArguments") or []
+        listen = [args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "--listen"]
+        return module.probe("http://" + (listen or ["127.0.0.1:8780"])[0])
+    return None
+
+
 def state_root():
     _, node = service_config(NODE)
     return Path(((node or {}).get("EnvironmentVariables") or {}).get("CS_STATE_ROOT") or ROOT / "state")
@@ -376,21 +410,22 @@ def status_data(backend=None):
                        "providers_active": health.get("providers_active"),
                        "discovery_stale": health.get("discovery_stale") or [],
                        "credentials": credential_mode(((gw or {}).get("EnvironmentVariables") or {}))}
-    rec = receiver()
+    rec = configured_director()
+    connection = director_connection(rec)
     init_marker = read_json(CONFIG / "cs-init.json", {}) or {}
     machine = read_text(CONFIG / "ESTATE") or record.get("node") or init_marker.get("node")
     node = {"role": "node" if rec else "director host", "estate": read_text(CONFIG / "ESTATE"), "machine": machine}
     if rec:
         url = str(rec.get("url") or "")
-        code = curl(url.rstrip("/") + "/api/v1/nodes/me")[0] if url else 0
-        token_env = rec.get("token_env") or "CONTEXTSTACK_NODE_TOKEN"
-        node.update({"director": url, "director_answers": code != 0, "director_http": code,
+        token_env = rec["token_env"]
+        node.update({"director": url, "director_answers": connection["reachable"], "director_http": connection["http"],
                      "token": "set in node.env" if tokens.get(token_env) else "not set (%s in config/node.env)" % token_env})
     node["last_pull"] = last_tick()
     outbox = state_root() / "outbox"
     node["outbox_waiting"] = len([p for p in outbox.glob("*.json") if not p.name.startswith(".")]) if outbox.is_dir() else 0
     data["node"] = node
     data["director"] = director_data()
+    data["director_connection"] = connection
     data["client_web"] = client_web_data()
     data["limits"] = limits_data()
     tunnels = []
@@ -707,9 +742,10 @@ def print_status(d):
     else:
         print("gateway   /v1/health %s; credentials %s" % ("HTTP %d" % g["http"] if g["http"] else "no answer", g["credentials"]))
     n = d["node"]
-    if "director" in n:
-        print("node      director %s (%s), token %s"
-              % (n["director"], "answers HTTP %d" % n["director_http"] if n["director_answers"] else "no answer", n["token"]))
+    connection = d.get("director_connection")
+    if connection:
+        print("director  %s (%s)%s" % (connection["url"], director_module().summary(connection),
+              ", token " + n["token"] if "token" in n else ""))
     pull = n["last_pull"]
     print("          last pull %s; outbox %d waiting to send"
           % ("%s (%s)" % (pull["result"], pull["at"]) if pull else "never (no tick logged)", n["outbox_waiting"]))
@@ -1052,7 +1088,8 @@ def land_check_findings():
     if not (ops / "_land_check.py").is_file():
         return
     lanes = load_script("_lanes", ops / "_lanes.py")
-    from _land_check import KILL_SWITCH, sandbox_readiness
+    from _land_check import KILL_SWITCH, sandbox_readiness, tool_environment
+    from _land_prefetch import build_steps, describe, projects
     from _land_host_probes import config_path, last_merge, policy_drift, policy_repair
 
     def info(check, detail):
@@ -1082,13 +1119,30 @@ def land_check_findings():
         repos = lanes.read_repos() if lanes.repos_file().exists() else {}
         for name in sorted(repos):
             try:
-                mode = lanes.repo_config(name, repos=repos)["land_check"]
+                config = lanes.repo_config(name, repos=repos)
+                mode = config["land_check"]
             except lanes.LaneError as error:
                 yield dict(check="land check repo " + name, ok=False, detail=str(error),
                            fix="correct the entry in %s" % lanes.repos_file())
                 continue
             sandbox_configured |= mode == "sandbox"
             yield info("land check repo " + name, mode)
+            if mode != "sandbox":
+                continue
+            check, override = "land check pre-fetch " + name, config["land_prefetch"]
+            try:
+                found = projects(config["path"], override, {
+                    **tool_environment(), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+                source = "discovered in the checkout" if override is None else "from land_prefetch"
+                yield info(check, "%s: %s" % (source, describe(found)))
+                check, configured = "land check build " + name, config["land_build"]
+                steps = build_steps(config["path"], found, configured)
+                source = "no land_build configured" if configured is None else "from land_build"
+                yield info(check, "%s: %s" % (source, ", ".join(
+                    "npm run %s in %s" % (step["run"], step["path"]) for step in steps) or "none"))
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                yield dict(check=check, ok=False, detail=str(error), fix="set land_prefetch, land_build or "
+                           '"land_check": "host" for the repo in %s' % lanes.repos_file())
     except lanes.LaneError as error:
         yield dict(check="land check repos", ok=False, detail=str(error),
                    fix="correct %s" % lanes.repos_file())
@@ -1105,6 +1159,18 @@ def doctor():
     out = model_problems()
     out.extend(land_check_findings())
     add = lambda check, ok, detail="", fix="": out.append({"check": check, "ok": ok, "detail": detail, "fix": fix})
+    connection = director_connection(configured_director())
+    if connection:
+        add("configured Director " + connection["url"], connection["reachable"] and not connection.get("installation_mismatch"),
+            director_module().summary(connection),
+            "Check the Director service and network route to " + connection["url"])
+    record = read_json(CONFIG / "install.json", {}) or {}
+    url = record.get("director") or (connection or {}).get("url")
+    if url:
+        mismatch = director_module().credential_mismatch(CONFIG, url)
+        if mismatch:
+            add("Director client credential", False, f"{mismatch}; configured Director is {url}",
+                f"pair this machine: cs pair --accept CODE --director {url}")
     sources, api_problem = api_limit()
     path = CONFIG / "gateway/limits.json"
     if api_problem:
@@ -1188,7 +1254,7 @@ def doctor():
     if PLATFORM != "macos":
         add("launchd agents", True, "not supported here yet (%s)" % PLATFORM)
         return out
-    node = receiver() is not None
+    node = configured_director() is not None
     dr = director_data()
     if dr:
         add("director %s (installation %s)" % (dr["url"], dr["installation"] or "none yet"), dr["answers"],
@@ -1301,7 +1367,7 @@ def cmd_doctor(args):
                 elif summary not in printed_summaries:
                     print("info  " + summary)
                     printed_summaries.add(summary)
-            elif f["ok"] and f["check"] == "spend limits":
+            elif f["ok"] and (f["check"] == "spend limits" or f["check"].startswith("configured Director ")):
                 print("ok    %s: %s" % (f["check"], f["detail"]))
             elif f["ok"]:
                 print("ok    %s%s" % (f["check"], " (%s)" % f["detail"] if "not supported" in f["detail"] else ""))
@@ -1330,7 +1396,9 @@ def cmd_land(args):
     expected = tuple(args.request_pin) if args.request_pin else None
     code, result = lanes.land(args.repo, args.lane, args.message, allow_agent_config=args.allow_agent_config,
                               state=state_root(), expected=expected, owner_approved=args.request_owner,
-                              host_probes=args.host_probes, yes_host_probes=args.yes_host_probes)
+                              host_probes=args.host_probes, yes_host_probes=args.yes_host_probes,
+                              expected_check=args.request_land_check,
+                              progress_dir=args.request_progress_dir if expected else None)
     if expected:
         print(json.dumps(result, sort_keys=True))
         return code
@@ -1402,14 +1470,14 @@ def cmd_device(args):
     binary = release_bin(CURRENT, "cs-director")
     if not os.access(binary, os.X_OK):
         raise Stop("cs device: the Director is not installed on this machine (no %s)" % binary)
-    ui = load_script("cs_ui", Path(__file__).resolve().with_name("cs_ui.py"))
+    pair = load_script("cs_pair", Path(__file__).resolve().with_name("cs_pair.py"))
     commands = {"list": ["credential", "list"], "pair": ["pair"], "revoke": ["credential", "revoke"]}
     command = commands[args.action]
     if args.action != "list":
         if args.value.startswith("--"):
             raise Stop("cs device: invalid name or credential ID", 2)
         command.append(args.value)
-    result = run([str(binary), *command, "--data-dir", str(ui.data_dir(argparse.Namespace(**globals())))], timeout=30)
+    result = run([str(binary), *command, "--data-dir", str(pair.data_dir(argparse.Namespace(**globals())))], timeout=30)
     if result.stdout:
         print(result.stdout, end="")
     if result.stderr:
@@ -1417,10 +1485,9 @@ def cmd_device(args):
     return result.returncode
 
 
-def cmd_ui(args):
-    """One-time Director UI pairing URL (scripts/cs_ui.py; ADR 0022). Never logs the URL."""
-    need_install()
-    return load_script("cs_ui", Path(__file__).resolve().parent / "cs_ui.py").run(
+def cmd_pair(args):
+    """Pair a client with the configured Director (scripts/cs_pair.py). Works without a local install."""
+    return load_script("cs_pair", Path(__file__).resolve().with_name("cs_pair.py")).run(
         args, argparse.Namespace(**globals()))
 
 
@@ -1493,7 +1560,6 @@ def main(argv=None):
     it.add_argument("--verbose", action="store_true", help="show activation JSON details")
     it.add_argument("--first-job", action="store_true", help="run a first job again on an initialised machine")
     it.add_argument("--no-first-job", action="store_true")
-    it.add_argument("--no-open", action="store_true", help="print the UI URL instead of opening a browser")
     it.add_argument("--timeout", type=int, default=300, help="seconds to wait for the first job")
     rl = sub.add_parser("release")
     rl.add_argument("action", choices=("list", "switch", "rollback"))
@@ -1516,7 +1582,9 @@ def main(argv=None):
     ld.add_argument("-m", "--message")
     ld.add_argument("--job", help="Director job whose run this landing records (default: newest finished job for this repo and lane)")
     ld.add_argument("--json", action="store_true")
+    ld.add_argument("--request-land-check", choices=("host", "sandbox"), help=argparse.SUPPRESS)
     ld.add_argument("--request-pin", nargs=2, help=argparse.SUPPRESS)
+    ld.add_argument("--request-progress-dir", type=Path, help=argparse.SUPPRESS)
     ld.add_argument("--request-owner", action="store_true", help=argparse.SUPPRESS)
     ld.add_argument("--allow-agent-config", action="store_true",
                     help="owner override: permit protected agent, hook, editor and CI configuration changes")
@@ -1533,7 +1601,7 @@ def main(argv=None):
     lead_create.add_argument("--title", help="conversation title (default: Hosted lead)")
     lead_create.add_argument("--name", help="lead credential name (default: hosted-lead)")
     lead_create.add_argument("--director", help="Director URL (default: install.json / cs status)")
-    lead_create.add_argument("--credential-file", help="owner credential file (default: state/director/local-credential)")
+    lead_create.add_argument("--credential-file", help="credential bound to this Director (default: local or paired)")
     lead_create.add_argument("--config-root", help="where to write lead config (default: ~/.contextstack)")
     rev = sub.add_parser("review")
     rev.add_argument("period", nargs="?", default="weekly", choices=("weekly", "schedule"))
@@ -1542,7 +1610,7 @@ def main(argv=None):
     rev.add_argument("--json", action="store_true", help="emit JSON instead of markdown")
     rev.add_argument("--plist", action="store_true", help="print the weekly launchd plist template and exit")
     rev.add_argument("--director", help="Director URL (default: install.json)")
-    rev.add_argument("--credential-file", help="owner credential file (default: state/director/local-credential)")
+    rev.add_argument("--credential-file", help="credential bound to this Director (default: local or paired)")
     rev.add_argument("--node", help="default node name")
     backup = sub.add_parser("backup", help="back up the Director database and evals off-machine")
     # Load only on demand so minimal releases keep their existing commands.
@@ -1550,13 +1618,17 @@ def main(argv=None):
         backup_module = load_script("cs_backup", Path(__file__).resolve().with_name("cs_backup.py"))
         backup_module.add_arguments(backup)
     device = sub.add_parser("device", help="manage client credentials on the Director host")
+    director = sub.add_parser("director", help="manage the configured Director address")
+    director_actions = director.add_subparsers(dest="director_action", required=True)
+    director_actions.add_parser("set-url").add_argument("url", metavar="URL")
+    director_actions.add_parser("retire-local-owner", help="remove the old host's owner credential file after a move")
     device_actions = device.add_subparsers(dest="action", required=True)
     device_actions.add_parser("list")
     device_actions.add_parser("pair").add_argument("value", metavar="NAME")
     device_actions.add_parser("revoke").add_argument("value", metavar="ID")
-    ui = sub.add_parser("ui", help="open a one-time Director UI pairing URL")
-    ui.add_argument("--print", dest="print_url", action="store_true",
-                    help="print the URL instead of opening it (one-time, expires in five minutes)")
+    pair = sub.add_parser("pair", help="pair the desktop app, a phone or this command line with the Director")
+    if argv[:1] == ["pair"]:
+        load_script("cs_pair", Path(__file__).resolve().with_name("cs_pair.py")).add_arguments(pair)
     trace = sub.add_parser("trace", help="grade run traces with tracing/check-trace")
     if argv[:1] == ["trace"]:
         load_script("cs_trace", Path(__file__).resolve().with_name("cs_trace.py")).add_arguments(trace)
@@ -1567,10 +1639,21 @@ def main(argv=None):
         args.action = args.cmd
     handler = {"status": cmd_status, "logs": cmd_logs, "models": cmd_models, "jobs": cmd_jobs, "doctor": cmd_doctor,
                "smoke": cmd_smoke, "update": cmd_update, "release": cmd_release, "land": cmd_land, "init": cmd_init, "lead": cmd_lead,
-               "review": cmd_review, "ui": cmd_ui, "repo": cmd_repo, "device": cmd_device, "trace": cmd_trace}.get(args.cmd, cmd_service)
+               "review": cmd_review, "pair": cmd_pair, "repo": cmd_repo, "device": cmd_device, "trace": cmd_trace}.get(args.cmd, cmd_service)
     node_env()  # its values join the redactor before anything prints
     client_web_env()  # and client-web's APP_KEY
     try:
+        if args.cmd == "director":
+            module = director_module()
+            from _node_layout import Refused
+
+            try:
+                context = argparse.Namespace(**globals())
+                if args.director_action == "retire-local-owner":
+                    return module.retire_local_owner(context)
+                return module.set_url(context, args.url)
+            except (OSError, ValueError, Refused) as error:
+                raise Stop(f"cs director {args.director_action}: {error}") from None
         return handler(args)
     except (Stop, service_module().Refused) as stop:
         print(str(stop), file=sys.stderr)

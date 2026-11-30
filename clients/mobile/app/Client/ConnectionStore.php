@@ -69,14 +69,14 @@ class ConnectionStore
         return $this->normaliseUrl(Json::string($this->saved()['url'] ?? null, $this->defaultUrl));
     }
 
-    public function saveDevice(string $url, string $token, string $credentialId, string $name): void
+    public function saveDevice(string $url, string $token, string $credentialId, string $name, string $installation): void
     {
         if (! SecureStorage::set(self::TokenKey, $token)) {
             throw new RuntimeException('The device token could not be saved in the Keychain.');
         }
 
         $this->write(['url' => $this->normaliseUrl($url), 'credential_id' => $credentialId,
-            'name' => $name, 'paired_at' => now()->utc()->format('Y-m-d\TH:i:s\Z')]);
+            'name' => $name, 'installation' => $installation, 'paired_at' => now()->utc()->format('Y-m-d\TH:i:s\Z')]);
     }
 
     public function forget(): void

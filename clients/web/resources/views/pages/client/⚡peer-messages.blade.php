@@ -49,7 +49,7 @@ new #[Layout('layouts::client')] #[Title('Messages between conversations')] clas
     public function refetch(): void
     {
         $identity = app(Identity::class);
-        $this->allowed = $identity->legacy() ? (bool) ($identity->me()['owner'] ?? false) : $identity->can('manage_org_settings');
+        $this->allowed = $identity->can('manage_org_settings');
         if (! $this->allowed) {
             $this->pairs = [];
 

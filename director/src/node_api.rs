@@ -1,7 +1,8 @@
 //! The node API, protocols 1 and 2 (`tests/director-spec/NODE-PROTOCOL.md`): five calls under `/api/v1/nodes/me/`,
 //! and protocol 2's six more (§9), which exist only for a request that names version 2.
 //!
-//! Order on every call: node token (401), protocol version (426), installation (421), then the route.
+//! Except for the read-only connectivity probe, checks go in order: node token (401), protocol version (426),
+//! installation (421), then the route.
 //! Every answer names this Director's installation and the versions it speaks; an answer whose request
 //! version was accepted also names that version.
 
@@ -13,6 +14,7 @@ use std::sync::Arc;
 
 /// Where the node routes live.
 pub const PREFIX: &str = "/api/v1/nodes/me/";
+pub const STATUS_PATH: &str = "/api/v1/nodes/me/status";
 /// The protocol versions this Director speaks, ascending.
 pub const SUPPORTED: [u32; 2] = [1, 2];
 
@@ -45,6 +47,9 @@ fn version(sent: Option<&str>) -> Option<u32> {
 
 /// Serve one node call; `rest` is the path after [`PREFIX`].
 pub async fn handle(state: &Arc<State>, call: &Call, rest: &str) -> Reply {
+    if call.method == "GET" && call.path == STATUS_PATH {
+        return status(state, call);
+    }
     let Some(token) = call.bearer() else {
         return refusal(
             401,
@@ -53,7 +58,15 @@ pub async fn handle(state: &Arc<State>, call: &Call, rest: &str) -> Reply {
             Value::Null,
         );
     };
-    let principal = match access::node(&state.store, token) {
+    let sent = version(call.header(H_PROTOCOL));
+    let installation = &state.store.installation;
+    let installation_matches = call.header(H_INSTALLATION) == Some(installation.as_str());
+    let valid_protocol = sent.filter(|v| SUPPORTED.contains(v));
+    let principal = match access::authenticate_node(
+        &state.store,
+        token,
+        installation_matches && valid_protocol.is_some(),
+    ) {
         Ok(Some(found)) => found,
         Ok(None) => {
             return refusal(
@@ -67,8 +80,7 @@ pub async fn handle(state: &Arc<State>, call: &Call, rest: &str) -> Reply {
     };
     let node_id = principal.id;
     let name = principal.name;
-    let sent = version(call.header(H_PROTOCOL));
-    let Some(v) = sent.filter(|v| SUPPORTED.contains(v)) else {
+    let Some(v) = valid_protocol else {
         return refusal(
             426,
             "protocol_unsupported",
@@ -79,8 +91,7 @@ pub async fn handle(state: &Arc<State>, call: &Call, rest: &str) -> Reply {
             json!({"protocol": {"node": sent, "supported": SUPPORTED}}),
         );
     };
-    let installation = &state.store.installation;
-    let mut reply = if call.header(H_INSTALLATION) == Some(installation.as_str()) {
+    let mut reply = if installation_matches {
         let noted = {
             let db = state.store.db();
             debug_assert_eq!(db.scope().org_id, principal.registered_by.scope.org_id);
@@ -125,11 +136,40 @@ pub async fn handle(state: &Arc<State>, call: &Call, rest: &str) -> Reply {
     reply
 }
 
-fn not_found() -> Reply {
+/// A read-only probe, including the authenticated node's most recent work contact.
+fn status(state: &State, call: &Call) -> Reply {
+    let mut body = json!({"schema_version": crate::store::SCHEMA_VERSION});
+    if let Some(token) = call.bearer() {
+        match access::authenticate_node(&state.store, token, false) {
+            Ok(Some(node)) => {
+                match state.store.db().query_row(
+                    "SELECT last_seen_at FROM nodes WHERE +org_id = :org_id AND (id = ?1)",
+                    rusqlite::params![node.id],
+                    |row| row.get::<_, Option<String>>(0),
+                ) {
+                    Ok(seen) => body["last_seen_at"] = json!(seen),
+                    Err(error) => return internal(&error),
+                }
+            }
+            Ok(None) => {
+                return refusal(
+                    401,
+                    "unauthenticated",
+                    "unknown or revoked node token",
+                    body,
+                );
+            }
+            Err(error) => return internal(&error),
+        }
+    }
+    json(200, &body)
+}
+
+fn object_not_found() -> Reply {
     refusal(
         404,
         "not_found",
-        "no such node route, job or object for this node",
+        "no such object for this node",
         Value::Null,
     )
 }
@@ -157,7 +197,9 @@ fn route(state: &State, call: &Call, node: &Node, rest: &str) -> Reply {
         ("POST", ["jobs", job_id, "accept"]) => {
             match jobs::accept(&state.store.db(), node_id, job_id, &call.body) {
                 Ok(jobs::Accept::State(s)) => json(200, &json!({"job_id": job_id, "state": s})),
-                Ok(jobs::Accept::NotFound) => not_found(),
+                Ok(jobs::Accept::NotFound) => {
+                    refusal(404, "not_found", "no such job for this node", Value::Null)
+                }
                 Ok(jobs::Accept::Conflict) => refusal(
                     409,
                     "conflict",
@@ -177,9 +219,9 @@ fn route(state: &State, call: &Call, node: &Node, rest: &str) -> Reply {
             match jobs::node_may_read(&state.store.db(), node_id, sha) {
                 Ok(true) => match state.store.read_object(sha) {
                     Some(data) => bytes(200, "application/octet-stream", data.into()),
-                    None => not_found(),
+                    None => object_not_found(),
                 },
-                Ok(false) => not_found(),
+                Ok(false) => object_not_found(),
                 Err(e) => internal(&e),
             }
         }
@@ -198,7 +240,8 @@ fn route(state: &State, call: &Call, node: &Node, rest: &str) -> Reply {
             }
         }
         ("POST", ["envelopes"]) => json(200, &envelope::receive(&state.store, node_id, &call.body)),
-        _ => not_found(),
+        ("GET" | "PUT", ["objects", _]) => object_not_found(),
+        _ => crate::server::unknown_route(),
     }
 }
 

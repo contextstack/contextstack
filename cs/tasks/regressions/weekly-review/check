@@ -38,7 +38,7 @@ def lay_out_home(home: Path, director_url: str, owner_token: str, node: str):
     (rel / "cs/scripts").mkdir(parents=True)
     (rel / "cs/ops/bin").mkdir(parents=True)
     (rel / ".complete").write_text("", encoding="utf-8")
-    for name in ("cs", "cs_mcp.py", "cs_agents.py", "cs_runs.py", "cs_review.py"):
+    for name in ("cs", "cs_mcp.py", "cs_agents.py", "cs_runs.py", "cs_review.py", "cs_pair.py"):
         shutil.copy2(KIT / "scripts" / name, rel / "cs/scripts" / name)
     for name in ("_lead_socket.py", "_job_reason.py", "_review_collect.py", "_review_render.py", "_review_score.py"):
         shutil.copy2(KIT / "ops/bin" / name, rel / "cs/ops/bin" / name)
@@ -46,7 +46,8 @@ def lay_out_home(home: Path, director_url: str, owner_token: str, node: str):
     os.symlink("releases/r1", root / "current")
     (root / "config").mkdir(parents=True)
     (root / "config/install.json").write_text(
-        json.dumps({"director": director_url, "node": node}),
+        json.dumps({"director": director_url, "node": node, "serve_director_rs": True,
+                    "director_rs_listen": [director_url.split("://", 1)[1]]}),
         encoding="utf-8",
     )
     cred_dir = root / "state/director"

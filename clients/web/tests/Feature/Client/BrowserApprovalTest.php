@@ -126,7 +126,7 @@ it('shows no warning when the Director sends none or says false', function (arra
     'false' => [['has_field_warning' => false, 'masked_or_hidden_count' => 3]],
 ]);
 
-it('lets the record\'s actions.decide decide Approve and Deny, falling back to owner-only', function (string $role, ?bool $decide, bool $shown) {
+it('lets the record\'s actions.decide alone decide Approve and Deny; without actions, none', function (string $role, ?bool $decide, bool $shown) {
     meOnDirector(meAs($role));
     $approval = browserApproval();
     if ($decide === null) {
@@ -147,7 +147,7 @@ it('lets the record\'s actions.decide decide Approve and Deny, falling back to o
     'owner told no' => ['owner', false, false],
     'admin told yes' => ['admin', true, true],
     'admin without actions' => ['admin', null, false],
-    'owner without actions' => ['owner', null, true],
+    'owner without actions' => ['owner', null, false],
 ]);
 
 it('approves with a keyed decide POST and links the follow-up job\'s task, not a lane', function () {

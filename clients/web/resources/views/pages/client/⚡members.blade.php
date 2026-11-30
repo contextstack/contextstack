@@ -8,6 +8,7 @@ use App\Client\Exceptions\DirectorUnavailable;
 use App\Client\Exceptions\NotConnected;
 use App\Client\Identity;
 use App\Client\QrCode;
+use App\Client\RecordActions;
 use App\Client\TailscaleAddress;
 use App\Livewire\DirectorPage;
 use Flux\Flux;
@@ -23,12 +24,14 @@ use Livewire\Attributes\Title;
  * until Done or leaving the page, and empties itself before wire:navigate keeps a copy of the page for Back.
  * The Director writes the link: from the owner's advertised URL when one is set, else from the address another device
  * uses, which this desktop sends with each code (X-ContextStack-Invite-Origin, honoured only from loopback). Reissuing
- * gives a pending member a fresh code. A recovery pairing code lets an active member pair a new device. Anyone renames
- * their own member record here; a manager renames the members they manage (PATCH members/{id} {display_name}).
+ * gives a pending member a fresh code. A recovery pairing code lets an active member pair a new device. Each member row's
+ * `actions` (rename, set_role, reactivate, reissue, disable, recovery_codes) alone decide which controls it shows and
+ * which writes this page sends. Without manage_members the page reads this device's own row from `GET members/directory`,
+ * so its owner can rename themselves when that row's `actions.rename` is true (PATCH members/{id} {display_name}).
  */
 new #[Layout('layouts::client')] #[Title('Members')] class extends DirectorPage
 {
-    /** @var list<array{id: string, display_name: string, role: string, status: string}> */
+    /** @var list<array{id: string, display_name: string, role: string, status: string, actions: array<string, bool>, assignable_roles: list<string>}> */
     #[Locked]
     public array $members = [];
 
@@ -75,7 +78,7 @@ new #[Layout('layouts::client')] #[Title('Members')] class extends DirectorPage
     {
         $this->allowed = app(Identity::class)->can('manage_members');
         if (! $this->allowed) {
-            $this->members = [];
+            $this->members = $this->ownRow();
             $this->invites = [];
 
             return;
@@ -90,15 +93,62 @@ new #[Layout('layouts::client')] #[Title('Members')] class extends DirectorPage
         $this->members = [];
         foreach ((array) ($members['members'] ?? []) as $member) {
             if (is_array($member) && is_string($member['id'] ?? null)) {
-                $this->members[] = [
-                    'id' => $member['id'],
-                    'display_name' => (string) ($member['display_name'] ?? $member['id']),
-                    'role' => (string) ($member['role'] ?? ''),
-                    'status' => (string) ($member['status'] ?? ''),
-                ];
+                $this->members[] = self::row($member, (string) ($member['status'] ?? ''));
             }
         }
         $this->invites = array_values(array_filter((array) ($invites['invites'] ?? []), fn ($invite): bool => is_array($invite) && is_string($invite['id'] ?? null)));
+    }
+
+    /**
+     * This device's own row from `GET members/directory`, the one record a member or viewer can act on here; none when
+     * the Director refuses the directory (a lead) or lists no such row.
+     *
+     * @return list<array{id: string, display_name: string, role: string, status: string, actions: array<string, bool>, assignable_roles: list<string>}>
+     */
+    private function ownRow(): array
+    {
+        $identity = app(Identity::class);
+        if ($identity->memberId() === null) {
+            return [];
+        }
+        try {
+            $directory = $this->director()->get('members/directory');
+        } catch (DirectorRefused|DirectorUnavailable|NotConnected) {
+            return [];
+        }
+        foreach ($directory as $member) {
+            if (is_array($member) && $identity->isMe($member['id'] ?? null)) {
+                return [self::row($member, ($member['active'] ?? false) === true ? 'active' : '')];
+            }
+        }
+
+        return [];
+    }
+
+    /**
+     * @param  array<mixed>  $member
+     * @return array{id: string, display_name: string, role: string, status: string, actions: array<string, bool>, assignable_roles: list<string>}
+     */
+    private static function row(array $member, string $status): array
+    {
+        $id = (string) ($member['id'] ?? '');
+
+        return [
+            'id' => $id,
+            'display_name' => (string) ($member['display_name'] ?? $id),
+            'role' => (string) ($member['role'] ?? ''),
+            'status' => $status,
+            'actions' => array_filter(is_array($member['actions'] ?? null) ? $member['actions'] : [], fn ($allowed): bool => $allowed === true),
+            'assignable_roles' => array_values(array_filter(is_array($member['assignable_roles'] ?? null) ? $member['assignable_roles'] : [], fn ($role): bool => is_string($role) && $role !== '')),
+        ];
+    }
+
+    /**
+     * Whether the Director allows this action on this member's row.
+     */
+    public function may(string $memberId, string $action): bool
+    {
+        return RecordActions::allows($this->member($memberId), $action);
     }
 
     protected function follows(array $change): bool
@@ -115,32 +165,38 @@ new #[Layout('layouts::client')] #[Title('Members')] class extends DirectorPage
     }
 
     /**
-     * Roles this device can give: the Director's `me.invitable_roles` or `me.assignable_roles` when it sends them;
-     * otherwise an owner gives any (owner only by role change) and an admin manages members and viewers.
+     * Roles an invite can carry: exactly the Director's `me.invitable_roles`; without them no role is offered.
      *
      * @return list<string>
      */
-    public function roles(bool $forInvite = false): array
+    public function roles(): array
     {
-        $identity = app(Identity::class);
-        $advertised = $identity->me()[$forInvite ? 'invitable_roles' : 'assignable_roles'] ?? null;
-        if (is_array($advertised)) {
-            return array_values(array_filter($advertised, fn ($role): bool => is_string($role) && $role !== ''));
+        $advertised = app(Identity::class)->me()['invitable_roles'] ?? null;
+        if (! is_array($advertised)) {
+            return [];
         }
 
-        $roles = $identity->role() === 'admin' ? ['member', 'viewer'] : ['admin', 'member', 'viewer'];
-        if (! $forInvite && $identity->role() === 'owner') {
-            array_unshift($roles, 'owner');
-        }
+        return array_values(array_filter($advertised, fn ($role): bool => is_string($role) && $role !== ''));
+    }
 
-        return $roles;
+    /**
+     * The roles this caller may give this member: the member row's own `assignable_roles` (the Director computes it with
+     * the role route's rules), other than the role they hold now.
+     *
+     * @return list<string>
+     */
+    public function rolesFor(string $memberId): array
+    {
+        $member = $this->member($memberId);
+
+        return array_values(array_diff(is_array($member['assignable_roles'] ?? null) ? $member['assignable_roles'] : [], [$member['role'] ?? '']));
     }
 
     public function invite(DirectorClient $director): void
     {
         $this->validate([
             'inviteName' => ['required', 'string', 'max:100'],
-            'inviteRole' => ['required', 'in:'.implode(',', $this->roles(true))],
+            'inviteRole' => ['required', 'in:'.implode(',', $this->roles())],
         ]);
 
         if ($this->issue($director, ['display_name' => trim($this->inviteName), 'role' => $this->inviteRole], trim($this->inviteName))) {
@@ -151,7 +207,7 @@ new #[Layout('layouts::client')] #[Title('Members')] class extends DirectorPage
     public function reissue(DirectorClient $director, string $memberId): void
     {
         $member = $this->member($memberId);
-        if ($member === null || $member['status'] !== 'pending') {
+        if ($member === null || ! RecordActions::allows($member, 'reissue')) {
             return;
         }
 
@@ -160,7 +216,7 @@ new #[Layout('layouts::client')] #[Title('Members')] class extends DirectorPage
 
     public function changeRole(DirectorClient $director, string $memberId, string $role): void
     {
-        if ($this->member($memberId) === null || ! in_array($role, $this->roles(), true)) {
+        if (! $this->may($memberId, 'set_role') || ! in_array($role, $this->rolesFor($memberId), true)) {
             return;
         }
 
@@ -169,7 +225,8 @@ new #[Layout('layouts::client')] #[Title('Members')] class extends DirectorPage
 
     public function setStatus(DirectorClient $director, string $memberId, string $status): void
     {
-        if ($this->member($memberId) === null || ! in_array($status, ['active', 'disabled'], true)) {
+        $action = ['active' => 'reactivate', 'disabled' => 'disable'][$status] ?? null;
+        if ($action === null || ! $this->may($memberId, $action)) {
             return;
         }
 
@@ -179,8 +236,7 @@ new #[Layout('layouts::client')] #[Title('Members')] class extends DirectorPage
     }
 
     /**
-     * Open the rename modal for a member: this device's own record always, another member's when this device manages
-     * members (the Director still checks the hierarchy).
+     * Open the rename modal for a member whose row allows `rename`.
      */
     public function startRename(string $memberId): void
     {
@@ -222,21 +278,30 @@ new #[Layout('layouts::client')] #[Title('Members')] class extends DirectorPage
     }
 
     /**
-     * The current name of a member this device may rename, or null.
+     * The current name of a member whose row allows `rename`, or null.
      */
     public function renameable(string $memberId): ?string
     {
-        $identity = app(Identity::class);
-        if ($identity->isMe($memberId) && ! is_string($identity->me()['conversation_id'] ?? null)) {
-            return (string) ($this->member($memberId)['display_name'] ?? $identity->displayName() ?? '');
-        }
-
-        return $this->allowed ? $this->member($memberId)['display_name'] ?? null : null;
+        return $this->may($memberId, 'rename') ? $this->member($memberId)['display_name'] ?? null : null;
     }
 
+    /**
+     * The members a recovery pairing code may be issued for: rows whose `actions.recovery_codes` is true.
+     *
+     * @return list<array{id: string, display_name: string, role: string, status: string, actions: array<string, bool>, assignable_roles: list<string>}>
+     */
+    public function recoverable(): array
+    {
+        return array_values(array_filter($this->members, fn (array $member): bool => RecordActions::allows($member, 'recovery_codes')));
+    }
+
+    /**
+     * Cancel an open invite (`DELETE invites/{id}`, keyed) when its row's `actions.revoke` is true.
+     */
     public function cancelInvite(DirectorClient $director, string $inviteId): void
     {
-        if (! in_array($inviteId, array_column($this->invites, 'id'), true)) {
+        $invite = collect($this->invites)->firstWhere('id', $inviteId);
+        if (! is_array($invite) || ! RecordActions::allows($invite, 'revoke')) {
             return;
         }
 
@@ -249,7 +314,7 @@ new #[Layout('layouts::client')] #[Title('Members')] class extends DirectorPage
     public function recover(DirectorClient $director): void
     {
         $this->validate([
-            'recoveryMember' => ['required', 'in:'.implode(',', array_column(array_filter($this->members, fn (array $m): bool => $m['status'] === 'active'), 'id'))],
+            'recoveryMember' => ['required', 'in:'.implode(',', array_column($this->recoverable(), 'id'))],
             'recoveryName' => ['required', 'string', 'max:100', 'regex:/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/'],
         ], [
             'recoveryName.regex' => __('Use letters, numbers, dots, dashes or underscores, starting with a letter or number (for example ipad).'),
@@ -286,7 +351,7 @@ new #[Layout('layouts::client')] #[Title('Members')] class extends DirectorPage
     }
 
     /**
-     * @return array{id: string, display_name: string, role: string, status: string}|null
+     * @return array{id: string, display_name: string, role: string, status: string, actions: array<string, bool>, assignable_roles: list<string>}|null
      */
     private function member(string $memberId): ?array
     {
@@ -431,7 +496,7 @@ new #[Layout('layouts::client')] #[Title('Members')] class extends DirectorPage
             <form wire:submit="invite" class="flex flex-wrap items-end gap-3">
                 <flux:input wire:model="inviteName" :label="__('Name')" class="min-w-48 flex-1" data-test="invite-name" />
                 <flux:select wire:model="inviteRole" :label="__('Role')" class="max-w-40">
-                    @foreach ($this->roles(true) as $role)
+                    @foreach ($this->roles() as $role)
                         <flux:select.option :value="$role">{{ __(ucfirst($role)) }}</flux:select.option>
                     @endforeach
                 </flux:select>
@@ -449,40 +514,37 @@ new #[Layout('layouts::client')] #[Title('Members')] class extends DirectorPage
                             {{ __(ucfirst($member['role'])) }} · {{ match ($member['status']) { 'pending' => __('invited, not joined yet'), 'disabled' => __('disabled'), default => __('active') } }}
                         </div>
                     </div>
-                    @if (app(\App\Client\Identity::class)->isMe($member['id']))
-                        <div class="flex flex-wrap items-center gap-2">
+                    <div class="flex flex-wrap items-center gap-2">
+                        @if (app(\App\Client\Identity::class)->isMe($member['id']))
                             <flux:badge size="sm">{{ __('You') }}</flux:badge>
-                            @if ($this->renameable($member['id']) !== null)
+                        @endif
+                        @allowed($member, 'rename')
                             <flux:button size="sm" variant="ghost" wire:click="startRename('{{ $member['id'] }}')" data-test="rename">{{ __('Rename') }}</flux:button>
-                            @endif
-                        </div>
-                    @else
-                        <div class="flex flex-wrap items-center gap-2">
-                            <flux:button size="sm" variant="ghost" wire:click="startRename('{{ $member['id'] }}')" data-test="rename">{{ __('Rename') }}</flux:button>
-                            @if ($member['status'] === 'pending')
-                                <flux:button size="sm" wire:click="reissue('{{ $member['id'] }}')" data-test="reissue">{{ __('New invite code') }}</flux:button>
-                            @else
-                                <flux:dropdown>
-                                    <flux:button size="sm" icon:trailing="chevron-down" data-test="change-role">{{ __('Role') }}</flux:button>
-                                    <flux:menu>
-                                        @foreach ($this->roles() as $role)
-                                            @if ($role !== $member['role'])
-                                                <flux:menu.item wire:click="changeRole('{{ $member['id'] }}', '{{ $role }}')">{{ __('Make :role', ['role' => __($role)]) }}</flux:menu.item>
-                                            @endif
-                                        @endforeach
-                                    </flux:menu>
-                                </flux:dropdown>
-                                @if ($member['status'] === 'disabled')
-                                    <flux:button size="sm" wire:click="setStatus('{{ $member['id'] }}', 'active')" data-test="reactivate">{{ __('Reactivate') }}</flux:button>
-                                @else
-                                    <flux:button size="sm" variant="danger" wire:click="setStatus('{{ $member['id'] }}', 'disabled')" data-test="disable"
-                                        wire:confirm="{{ __('Disable :name? Their devices stop working at once and their scheduled work pauses until someone takes it over.', ['name' => $member['display_name']]) }}">
-                                        {{ __('Disable') }}
-                                    </flux:button>
-                                @endif
-                            @endif
-                        </div>
-                    @endif
+                        @endallowed
+                        @allowed($member, 'reissue')
+                            <flux:button size="sm" wire:click="reissue('{{ $member['id'] }}')" data-test="reissue">{{ __('New invite code') }}</flux:button>
+                        @endallowed
+                        @php($otherRoles = $this->rolesFor($member['id']))
+                        @if (\App\Client\RecordActions::allows($member, 'set_role') && $otherRoles !== [])
+                            <flux:dropdown>
+                                <flux:button size="sm" icon:trailing="chevron-down" data-test="change-role">{{ __('Role') }}</flux:button>
+                                <flux:menu>
+                                    @foreach ($otherRoles as $role)
+                                        <flux:menu.item wire:click="changeRole('{{ $member['id'] }}', '{{ $role }}')">{{ __('Make :role', ['role' => __($role)]) }}</flux:menu.item>
+                                    @endforeach
+                                </flux:menu>
+                            </flux:dropdown>
+                        @endif
+                        @allowed($member, 'reactivate')
+                            <flux:button size="sm" wire:click="setStatus('{{ $member['id'] }}', 'active')" data-test="reactivate">{{ __('Reactivate') }}</flux:button>
+                        @endallowed
+                        @allowed($member, 'disable')
+                            <flux:button size="sm" variant="danger" wire:click="setStatus('{{ $member['id'] }}', 'disabled')" data-test="disable"
+                                wire:confirm="{{ __('Disable :name? Their devices stop working at once and their scheduled work pauses until someone takes it over.', ['name' => $member['display_name']]) }}">
+                                {{ __('Disable') }}
+                            </flux:button>
+                        @endallowed
+                    </div>
                 </div>
             @empty
                 <flux:text>{{ __('No members you can manage yet.') }}</flux:text>
@@ -500,14 +562,16 @@ new #[Layout('layouts::client')] #[Title('Members')] class extends DirectorPage
                         · {{ __(ucfirst((string) ($invite['role'] ?? ''))) }}
                         · {{ __('until') }} <x-client.time :at="(string) ($invite['expires_at'] ?? '')" />
                     </div>
-                    <flux:button size="sm" variant="ghost" wire:click="cancelInvite('{{ $invite['id'] }}')" data-test="cancel-invite">{{ __('Cancel') }}</flux:button>
+                    @allowed($invite, 'revoke')
+                        <flux:button size="sm" variant="ghost" wire:click="cancelInvite('{{ $invite['id'] }}')" data-test="cancel-invite">{{ __('Cancel') }}</flux:button>
+                    @endallowed
                 </div>
             @empty
                 <flux:text>{{ __('No open invites.') }}</flux:text>
             @endforelse
         </div>
 
-        @php($active = array_values(array_filter($members, fn (array $member): bool => $member['status'] === 'active' && ! app(\App\Client\Identity::class)->isMe($member['id']))))
+        @php($active = $this->recoverable())
         @if ($active !== [])
             <flux:card class="flex flex-col gap-3" data-test="recovery">
                 <flux:heading size="lg" level="2">{{ __('Pair a device for someone') }}</flux:heading>

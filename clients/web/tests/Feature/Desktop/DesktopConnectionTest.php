@@ -53,7 +53,7 @@ it('shows a not-running screen on desktop when the Director cannot be reached', 
 it('serves normal pages on desktop when the Director answers', function () {
     connectClientWeb();
     enableNativeDesktop();
-    meOnDirector(['credential_id' => 'cred_local', 'owner' => true]);
+    meOnDirector([...meAs('owner'), 'credential_id' => 'cred_local']);
     Http::fake([
         director('intents*') => Http::response(['intents' => [], 'jobs' => []]),
     ]);
@@ -88,7 +88,7 @@ it('rechecks from the desktop gate without a full reload', function () {
             throw new ConnectionException('Connection refused');
         }
 
-        return Http::response(['credential_id' => 'cred_local', 'owner' => true]);
+        return Http::response([...meAs('owner'), 'credential_id' => 'cred_local']);
     });
     fakeDirectorBackground();
 
@@ -117,9 +117,9 @@ it('lets a Mac without cs init reach Settings from the gate and pair with a Dire
     connectClientWeb();
     unlink(config('client.local_credential'));
     enableNativeDesktop();
-    meOnDirector(['credential_id' => 'cred_mac', 'owner' => true]);
+    meOnDirector([...meAs('owner'), 'credential_id' => 'cred_mac']);
     Http::fake([
-        'http://other.test/api/v1/pair' => Http::response(['credential_id' => 'cred_mac', 'name' => 'mac', 'token' => 'csd_mac_token']),
+        'http://other.test/api/v1/pair' => Http::response(['credential_id' => 'cred_mac', 'name' => 'mac', 'token' => 'csd_mac_token', 'installation' => 'inst_fixture']),
         'http://other.test/api/v1/client/intents?*' => Http::response(['intents' => [], 'jobs' => []]),
     ]);
     fakeDirectorBackground();
@@ -151,7 +151,7 @@ it('serves pages on a desktop that has only a paired device token, with that tok
         'mode' => 'device', 'url' => 'http://other.test', 'token' => 'csd_mac_token', 'credential_id' => 'cred_mac', 'name' => 'mac',
     ]));
     enableNativeDesktop();
-    meOnDirector(['credential_id' => 'cred_mac', 'owner' => true]);
+    meOnDirector([...meAs('owner'), 'credential_id' => 'cred_mac']);
     Http::fake([
         'http://other.test/api/v1/client/intents?*' => Http::response(['intents' => [], 'jobs' => []]),
     ]);

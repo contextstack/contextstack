@@ -48,6 +48,22 @@ expect()->extend('toBeOne', function () {
 
 const DirectorUrl = 'http://192.0.2.1:8780';
 
+/** Every capability the Director advertises to an owner. */
+const OwnerCapabilities = ['read_work', 'start_work', 'control_work', 'decide_run', 'approve_action', 'read_source_budgets', 'manage_source_budgets',
+    'manage_director_budgets', 'manage_own_devices', 'manage_members', 'manage_member_devices', 'edit_projects', 'edit_backlog',
+    'edit_decision_log', 'manage_schedules', 'manage_org_settings', 'sponsor_lead'];
+
+/**
+ * The owner's `GET me`: every capability, and the roles an owner may assign and invite.
+ *
+ * @return array<string, mixed>
+ */
+function ownerMe(): array
+{
+    return ['credential_id' => 'cred_ipad', 'owner' => true, 'member' => ['id' => 'mem_owner', 'display_name' => 'Owner'], 'role' => 'owner',
+        'capabilities' => OwnerCapabilities, 'assignable_roles' => ['owner', 'admin', 'member', 'viewer'], 'invitable_roles' => ['admin', 'member', 'viewer']];
+}
+
 /**
  * A temporary connection file and lock file, no stray HTTP requests, and the fake bridge with secure storage.
  */
@@ -64,11 +80,12 @@ function isolateDevice(): void
  */
 function pairDevice(): void
 {
-    app(ConnectionStore::class)->saveDevice(DirectorUrl, 'csd_test_token', 'cred_ipad', 'iPad');
+    app(ConnectionStore::class)->saveDevice(DirectorUrl, 'csd_test_token', 'cred_ipad', 'iPad', 'inst_fixture');
     Http::fake([
         DirectorUrl.'/api/v1/client/projects' => Http::response(['projects' => []]),
-        // A Director from before teams: no member, role or capabilities, so every action is offered.
-        DirectorUrl.'/api/v1/client/me' => Http::response(['credential_id' => 'cred_ipad', 'owner' => true]),
+        DirectorUrl.'/api/v1/client/me' => Http::response(ownerMe()),
+        // An owner's Settings reads the advertised URL; none is set.
+        DirectorUrl.'/api/v1/client/advertised-url' => Http::response(['url' => null]),
         // A Director without the member directory yet.
         DirectorUrl.'/api/v1/client/members/directory' => Http::response(['error' => 'Not found', 'code' => 'not_found'], 404),
     ]);

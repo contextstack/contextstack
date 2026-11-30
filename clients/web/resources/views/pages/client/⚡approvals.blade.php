@@ -40,7 +40,7 @@ new #[Layout('layouts::client')] #[Title('Approvals')] class extends ApprovalsPa
      */
     public function recent(): array
     {
-        $rest = array_values(array_filter($this->approvals, fn (array $approval): bool => ($approval['status'] ?? null) !== 'needs_owner'));
+        $rest = array_values(array_filter($this->approvals, fn (array $approval): bool => ! self::waits($approval)));
         usort($rest, fn (array $a, array $b): int => strcmp((string) ($b['created_at'] ?? ''), (string) ($a['created_at'] ?? '')));
 
         return array_slice($rest, 0, self::RECENT);

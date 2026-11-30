@@ -18,6 +18,7 @@ sys.path[:0] = [str(HERE.parent / '_lib'), str(OPS)]
 from hermetic_env import hermetic_env
 from scratch import scratch_dir
 from _director_client import Client, FALLBACK, OPENER, ProtocolRefused
+from _node_events import live_runs
 import _node_control as control
 
 
@@ -70,6 +71,22 @@ class ListenerTests(unittest.TestCase):
         self.say = self.stack.enter_context(patch.object(self.m, 'say'))
         self.client = Mock(protocol=self.m.PROTOCOL)
         self.listener = self.m.Listener(self.client, self.root, self.root, self.root)
+
+    def test_live_runs_compares_gate_and_executor_timestamps(self):
+        expected = {}
+        for run_id, job_id in (
+            ("20261129T084600-gate-current", "gate"),
+            ("20261129T084400-gate-old", "gate"),
+            ("20261129-084600.000000000-executor-task-t1", "executor"),
+        ):
+            run = self.root / "runs" / run_id
+            run.mkdir(parents=True)
+            (run / ".dispatch-job").write_text(job_id, encoding="utf-8")
+            if run_id != "20261129T084400-gate-old":
+                expected[run_id] = (run, job_id)
+        active = [{"job_id": job_id, "state": "running", "started_at": "2026-11-29T08:46:00Z"}
+                  for job_id in ("gate", "executor")]
+        self.assertEqual(live_runs(self.root, active), expected)
 
     def rows(self, rows):
         (self.root / 'dispatch.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
@@ -162,13 +179,23 @@ class ListenerTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.listener.kick('missing', popen=Mock(side_effect=OSError('missing')))
 
+    def test_queued_work_kicks_ordinary_dispatch_while_a_worker_is_running(self):
+        for queued in ({'state': 'queued'}, {'state': 'queued', 'interactive': True}):
+            proc = Mock(pid=123)
+            popen = Mock(return_value=proc)
+            active = [queued, {'state': 'running', 'reserved': True}]
+            self.listener.kicked = None
+            with patch.object(self.listener, 'active', return_value=active), patch.object(self.m.threading, 'Thread'):
+                self.listener.kick('job offered', popen=popen)
+            self.assertEqual(popen.call_args.args[0][-1], '--dispatch')
+
     def test_active_terminal_wins_and_dead_processes_disappear(self):
         self.assertEqual(self.listener.active(), [])
         self.rows([{'id': 'a', 'state': 'pending'}, {'id': 'a', 'state': 'done'},
                    {'id': 'a', 'state': 'pending'}, {'id': 'b', 'state': 'running', 'pid': 0},
                    {'id': 'c', 'director_job': 'dc', 'state': 'running', 'pid': 22, 'dispatch_seat': 'reserved'},
                    {'id': 'd', 'state': 'pending', 'conversation_id': 'con', 'turn_id': 'turn'}])
-        with patch.object(self.m, 'pid_live', side_effect=lambda pid: pid == 22):
+        with patch.object(self.m, 'worker_live', side_effect=lambda row: row.get('pid') == 22):
             active = self.listener.active()
         self.assertEqual([r['job_id'] for r in active], ['dc', 'd'])
         self.assertTrue(active[0]['reserved'])
@@ -179,12 +206,24 @@ class ListenerTests(unittest.TestCase):
         self.rows([{'id': 'a', 'state': 'running', 'pid': 0},
                    {'id': 'a', 'state': 'running', 'pid': 0},
                    {'id': 'live', 'state': 'running', 'pid': 22}])
-        with patch.object(self.m, 'pid_live', side_effect=lambda pid: pid == 22):
+        with patch.object(self.m, 'worker_live', side_effect=lambda row: row.get('pid') == 22):
             self.assertEqual(self.listener.recover_orphaned_jobs(), ['a'])
             self.assertEqual(self.listener.recover_orphaned_jobs(), [])
         row = json.loads((self.root / 'dispatch.jsonl').read_text().splitlines()[-1])
         self.assertEqual(row['stop'], self.m.ORPHANED_RUNNING_STOP)
         self.assertEqual(row['state'], 'error')
+
+    def test_cancel_after_orphan_recovery_stops_without_signalling(self):
+        self.rows([{'id': 'orphan', 'state': 'pending'},
+                   {'id': 'orphan', 'state': 'running', 'pid': 22, 'pid_identity': 100}])
+        with patch.object(self.m, 'worker_live', return_value=False):
+            self.assertEqual(self.listener.recover_orphaned_jobs(), ['orphan'])
+        shelf = self.root / 'dispatch.jsonl'
+        recovered = shelf.read_bytes()
+        with patch.object(control, 'stop_children') as stop_children:
+            self.assertEqual(control.cancel(self.root, 'orphan', 'cancel')[1], 'stopped')
+        stop_children.assert_not_called()
+        self.assertEqual(shelf.read_bytes(), recovered)
 
     def test_work_cursor_backoff_and_controls(self):
         answers = [self.m.DirectorUnreachable('offline'), {'cursor': 'a/b', 'changed': False},

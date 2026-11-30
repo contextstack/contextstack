@@ -30,8 +30,8 @@ function onLoopbackWithTailscale(): void
 function renameMembers(): array
 {
     return [
-        ['id' => 'mem_me', 'display_name' => 'Robin', 'role' => 'owner', 'status' => 'active'],
-        ['id' => 'mem_sam', 'display_name' => 'Sam', 'role' => 'member', 'status' => 'active'],
+        ['id' => 'mem_me', 'display_name' => 'Robin', 'role' => 'owner', 'status' => 'active', 'actions' => ['rename' => true]],
+        ['id' => 'mem_sam', 'display_name' => 'Sam', 'role' => 'member', 'status' => 'active', 'actions' => ['rename' => true, 'recovery_codes' => true]],
     ];
 }
 
@@ -210,10 +210,14 @@ it('renames another member with display_name alone and an Idempotency-Key', func
         && $request->data() === ['display_name' => 'Samira'] && $request->hasHeader('Idempotency-Key'));
 });
 
-it('lets a member without member management rename only themself', function () {
+it('lets a member without member management rename only themself, by their directory row\'s actions.rename', function () {
     meOnDirector(meAs('member', 'mem_me', 'Robin'));
     Http::fake([
-        director('members/mem_me') => Http::response(['member' => ['id' => 'mem_me', 'display_name' => 'Rob', 'role' => 'member', 'status' => 'active']]),
+        director('members/mem_me') => Http::response(['member' => ['id' => 'mem_me', 'display_name' => 'Rob', 'role' => 'member', 'status' => 'active', 'actions' => ['rename' => true]]]),
+        director('members/directory') => Http::response([
+            ['id' => 'mem_me', 'display_name' => 'Robin', 'role' => 'member', 'active' => true, 'actions' => ['rename' => true]],
+            ['id' => 'mem_sam', 'display_name' => 'Sam', 'role' => 'member', 'active' => true, 'actions' => ['rename' => false]],
+        ]),
     ]);
 
     $page = Livewire::test('pages::client.members')
@@ -246,3 +250,21 @@ it('refuses an empty or over-long name before asking, and shows the Director\'s 
 
     $page->set('renameName', 'Samira')->call('rename')->assertSee('cannot rename that member');
 });
+
+it('offers a member without member management no rename when their directory row\'s actions.rename is not true, and sends nothing', function (array $row) {
+    meOnDirector(meAs('member', 'mem_me', 'Robin'));
+    Http::fake([director('members/directory') => Http::response([['id' => 'mem_me', 'display_name' => 'Robin', 'role' => 'member', 'active' => true, ...$row]])]);
+
+    Livewire::test('pages::client.members')
+        ->assertSeeHtml('data-test="members-not-allowed"')
+        ->assertDontSeeHtml('data-test="own-name"')
+        ->call('startRename', 'mem_me')
+        ->assertSet('renameMember', '')
+        ->set('renameName', 'Rob')
+        ->call('rename');
+
+    Http::assertNotSent(fn (Request $request) => $request->method() === 'PATCH');
+})->with([
+    'no actions' => [[]],
+    'false' => [['actions' => ['rename' => false]]],
+]);

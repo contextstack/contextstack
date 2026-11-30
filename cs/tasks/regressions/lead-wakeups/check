@@ -218,7 +218,7 @@ def start_fixture_env(root: Path, fake: FakeDirector) -> tuple[Path, Path, Path,
         **hermetic_env(),
         "CS_STATE_ROOT": str(state), "CS_CONFIG_ROOT": str(cfg), "CS_CODE_ROOT": str(KIT),
         "LEAD_HOST_NO_SANDBOX": "1", "CS_EXECUTOR_ALLOW_UNSANDBOXED": "1",
-        "LEAD_WAKE_DIRECTOR_URL": fake.url, "LEAD_HOST_WAKE": "1",
+        "LEAD_HOST_WAKE": "1",
         "LEAD_WAKE_STALL_S": "3600", "LEAD_WAKE_BATCH_S": "0.15",
         "LEAD_HOST_SERVE_READY_S": "45", "LEAD_HOST_IDLE_EXIT_S": "3600",
     }
@@ -523,23 +523,11 @@ def test_socket_not_listening(mode="bound") -> None:
 def test_review_fixes_unit(root: Path, state: Path, cs_root: Path, env: dict) -> None:
     """Fixes from the 2026-11-15 lead-host review, pinned without a live serve."""
     import _lead_wake
-    cfg = root / "unit-config"
-    cfg.mkdir(parents=True)
     prev_env = dict(os.environ.items())
     os.environ.update(env)
-    saved = os.environ.pop("LEAD_WAKE_DIRECTOR_URL", None)
-    try:
-        # A real install passes the config directory itself: install.json sits directly in it.
-        (cfg / "install.json").write_text(json.dumps({"director": "http://127.0.0.1:1/"}), encoding="utf-8")
-        expect(_lead_wake.resolve_director_url(cfg) == "http://127.0.0.1:1",
-               "wake finds the Director in <config root>/install.json")
-        expect(_lead_wake.resolve_director_url(cfg, {"director": "http://127.0.0.1:2"}) == "http://127.0.0.1:2",
-               "the conversation's own Director address wins")
-        (cfg / "install.json").unlink()
-        expect(_lead_wake.resolve_director_url(cfg) is None, "no address means no wake (and it is logged)")
-    finally:
-        if saved is not None:
-            os.environ["LEAD_WAKE_DIRECTOR_URL"] = saved
+    expect(_lead_wake.resolve_director_url({"director": "http://127.0.0.1:1/"}) == "http://127.0.0.1:1",
+           "wake uses the origin bound to the conversation credential")
+    expect(_lead_wake.resolve_director_url({}) is None, "no bound origin means no wake")
 
     host = _lead_host.ConversationHost(CONV, state, cs_root / "config", cli_binary="/usr/bin/true", sandbox=False)
     ws = workspace_turn(root, "unit", name="unit-ws").resolve()  # the host refuses unresolved (macOS /var) paths

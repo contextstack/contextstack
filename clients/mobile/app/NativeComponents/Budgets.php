@@ -8,15 +8,12 @@ use App\Client\Exceptions\DirectorUnavailable;
 use App\Client\Json;
 use App\Native\DirectorScreen;
 use Illuminate\View\View;
-use Native\Mobile\Attributes\On;
-use Native\Mobile\Events\Biometric\Completed;
-use Native\Mobile\Facades\Biometrics;
 
 /**
  * Source budgets (CLIENT-API.md §12.5): the gateway's dollar budget per pay-as-you-go source, and the shared budget
  * (`*`) that covers every source without its own. A source with no budget is off. Setting or turning off a budget
- * changes what the factory may spend, so it first asks for this device's own unlock, as pairing does. A budget
- * write replaces the entry it names, so sending it again is safe and it carries no key.
+ * goes to the Director straight away: the app lock is the only device unlock. A budget write replaces the entry it
+ * names, so sending it again is safe and it carries no key.
  */
 class Budgets extends DirectorScreen
 {
@@ -85,7 +82,7 @@ class Budgets extends DirectorScreen
             return;
         }
 
-        Biometrics::prompt()->id('budget-set')->prompt();
+        $this->writeBudget(['usd' => (float) $this->usd, 'period' => self::Periods[$this->period] ?? 'day']);
     }
 
     public function turnOff(string $source): void
@@ -94,27 +91,16 @@ class Budgets extends DirectorScreen
             return;
         }
         $this->editing = $source;
-
-        Biometrics::prompt()->id('budget-off')->prompt();
+        $this->writeBudget(null);
     }
 
     /**
-     * The device unlock answered. Only a success for a budget change goes on to the Director.
+     * Set the edited source's budget, or turn it off with no body.
+     *
+     * @param  array{usd: float, period: string}|null  $body
      */
-    #[On(Completed::class)]
-    public function unlocked(bool $success, ?string $id = null): void
+    private function writeBudget(?array $body): void
     {
-        if ($id !== 'budget-set' && $id !== 'budget-off') {
-            return;
-        }
-        if (! $success) {
-            $this->problem = 'Not unlocked, so the budget did not change.';
-
-            return;
-        }
-
-        $body = $id === 'budget-set' ? ['usd' => (float) $this->usd, 'period' => self::Periods[$this->period] ?? 'day'] : null;
-
         try {
             $this->show($this->director()->replace('source-budgets/'.rawurlencode($this->editing), $body));
         } catch (DirectorUnavailable) {

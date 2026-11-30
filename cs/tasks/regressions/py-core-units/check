@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -21,6 +22,7 @@ MODULES = (
     "_job_reason.py",
     "_agent_stream.py",
     "_lane_policy.py",
+    "_land_prefetch.py",
     "_lanes.py",
     "_stuck.py",
     "_cli_budget.py",
@@ -32,20 +34,20 @@ MODULES = (
 INCLUDES = ",".join("ops/bin/%s" % name for name in MODULES)
 
 
-def coverage_available():
+def coverage_available(env):
     return subprocess.run(
         [sys.executable, "-m", "coverage", "--version"],
         capture_output=True,
-        env={**hermetic_env(), "COVERAGE_FILE": str(HERE / ".coverage")},
+        env=env,
     ).returncode == 0
 
 
-def module_percents():
+def module_percents(env):
     proc = subprocess.run(
         [sys.executable, "-m", "coverage", "report", "-m", f"--include={INCLUDES}"],
         capture_output=True,
         text=True,
-        env={**hermetic_env(), "COVERAGE_FILE": str(HERE / ".coverage")},
+        env=env,
         cwd=str(CS),
     )
     if proc.returncode != 0:
@@ -62,59 +64,49 @@ def module_percents():
     return out
 
 
+def run_module(module):
+    from credential_guard import install_guard
+
+    install_guard()
+    sys.path.insert(0, str(OPS))
+    import unittest
+
+    unittest.main(module=module, argv=[module, "-v"])
+
+
 def main():
-    env = {**hermetic_env(), "PYTHONDONTWRITEBYTECODE": "1",
-           "COVERAGE_FILE": str(HERE / ".coverage")}
-    for name in (
-        "CS_STATE_ROOT", "CS_CONFIG_ROOT", "CS_CODE_ROOT", "CS_TOOLCHAINS_FILE",
-        "CS_REPOS_FILE", "RUSTUP_HOME", "CARGO_HOME",
-    ):
+    env = {**hermetic_env(), "PYTHONDONTWRITEBYTECODE": "1"}
+    for name in ("CS_TOOLCHAINS_FILE", "CS_REPOS_FILE", "RUSTUP_HOME", "CARGO_HOME"):
         env.pop(name, None)
 
-    before = {}
-    if coverage_available():
-        subprocess.run(
-            [
-                sys.executable, "-m", "coverage", "run", "--source", str(OPS),
-                "-m", "unittest", "discover", "-s", str(HERE), "-p", "test_*.py", "-q",
-            ],
-            env=env,
-            cwd=str(HERE),
-            check=False,
-        )
-        before = module_percents()
-        subprocess.run([sys.executable, "-m", "coverage", "erase"], env=env, cwd=str(CS), check=False)
-
-    tests = subprocess.run(
-        [sys.executable, "-m", "unittest", "discover", "-s", str(HERE), "-p", "test_*.py", "-v"],
-        env=env,
-        cwd=str(HERE),
-    )
-    if tests.returncode != 0:
-        print("check: py-core-units failed (unittest exit %d)" % tests.returncode)
-        raise SystemExit(tests.returncode)
-
-    after = {}
-    if coverage_available():
-        subprocess.run(
-            [
-                sys.executable, "-m", "coverage", "run", "--source", str(OPS),
-                "-m", "unittest", "discover", "-s", str(HERE), "-p", "test_*.py", "-q",
-            ],
-            env=env,
-            cwd=str(HERE),
-            check=True,
-        )
-        after = module_percents()
-        if before:
-            print("coverage before:", " ".join("%s=%d%%" % (m, before.get(m, 0)) for m in MODULES))
-        print("coverage after:", " ".join("%s=%d%%" % (m, after.get(m, 0)) for m in MODULES))
+    with tempfile.TemporaryDirectory(prefix="py-core-units-") as temporary:
+        root = Path(temporary)
+        env.update(HOME=str(root), COVERAGE_FILE=str(root / ".coverage"))
+        collect_coverage = coverage_available(env)
+        failed = False
+        for test in sorted(HERE.glob("test_*.py")):
+            home = root / test.stem
+            home.mkdir()
+            command = [sys.executable]
+            if collect_coverage:
+                command += ["-m", "coverage", "run", "--append", "--source", str(OPS)]
+            command += [str(HERE / "check"), test.stem]
+            result = subprocess.run(command, env={**env, "HOME": str(home)}, cwd=HERE)
+            failed |= result.returncode != 0
+        if failed:
+            raise SystemExit("check: py-core-units failed")
+        percents = module_percents(env) if collect_coverage else {}
 
     summary = "check: py-core-units PASS"
-    if after:
-        summary += " (" + ", ".join("%s %d%%" % (m.replace(".py", ""), after[m]) for m in MODULES if m in after) + ")"
+    if percents:
+        summary += " (" + ", ".join(
+            "%s %d%%" % (m.replace(".py", ""), percents[m]) for m in MODULES if m in percents
+        ) + ")"
     print(summary)
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 2:
+        run_module(sys.argv[1])
+    else:
+        main()

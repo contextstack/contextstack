@@ -17,19 +17,24 @@ JOB_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
 def spool_job_terminal(outbox, shelf, row):
+    """Persist the first terminal outcome and return the row to publish to the dispatch shelf."""
     job = str(row.get("director_job") or "")
     if not JOB_ID.fullmatch(job):
-        return False
+        return row
     name = "job_%s.json" % job
-    if (outbox / name).is_file() or (outbox / "acked" / name).is_file():
-        return False
+    for folder in ("", "acked"):
+        try:
+            saved = json.loads((outbox / folder / name).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        return json.loads(saved["row_line"])
     line = json.dumps(estate_row(shelf, row))
     entry = {"envelope_version": 1, "event_id": "job_terminal:" + job, "kind": "job_terminal", "job_id": job,
              "run_id": row.get("run_id"), "files": [], "envelope_sha256": hashlib.sha256(b"").hexdigest(),
              "row_sha256": hashlib.sha256(line.encode("utf-8")).hexdigest(), "row_line": line}
     outbox.mkdir(parents=True, exist_ok=True)
     write_atomic(outbox / name, json.dumps(entry, sort_keys=True) + "\n")
-    return True
+    return row
 
 
 def cancelled(state, job_id):

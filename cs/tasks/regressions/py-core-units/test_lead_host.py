@@ -443,8 +443,9 @@ class HostTests(unittest.TestCase):
         self.cred.unlink()
         with self.assertRaisesRegex(SystemExit, 'no Director URL'):
             m.ensure_lead_ready('conversation', self.config, self.state, 'sonnet')
-        self.write('meta.json', {'director': 'http://director.invalid'}, self.cred.parent)
-        with self.assertRaisesRegex(SystemExit, 'without the owner credential'):
+        self.write('meta.json', {'director': 'http://127.0.0.1:1'}, self.cred.parent)
+        self.write('install.json', {'serve_director_rs': True, 'director_rs_listen': ['127.0.0.1:1']}, self.config)
+        with self.assertRaisesRegex(SystemExit, 'pair this machine'):
             m.ensure_lead_ready('conversation', self.config, self.state, 'sonnet')
         self.write('director/local-credential', 'owner', self.state)
         with patch.object(cs_lead, 'OwnerClient') as owner:

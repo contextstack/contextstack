@@ -4,6 +4,7 @@ use App\Client\DirectorClient;
 use App\Client\Exceptions\DirectorRefused;
 use App\Client\Exceptions\DirectorUnavailable;
 use App\Client\LiveUpdates;
+use App\Client\RecordActions;
 use App\Client\RunAgain;
 use App\Livewire\DirectorPage;
 use Livewire\Attributes\Layout;
@@ -12,7 +13,8 @@ use Livewire\Attributes\Title;
 
 /*
  * One intent: its job as it runs, live output while it runs (CLIENT-API.md §5.1, §8.1), its runs with usage, and
- * a cancel request with its states (§6.2). Kept current from the stream by the reconnect order.
+ * a cancel request with its states (§6.2). Kept current from the stream by the reconnect order. "Run again" on an ended
+ * job shows only when the intent's `actions.run_again` is true (§4.2).
  */
 new #[Layout('layouts::client')] #[Title('Task')] class extends DirectorPage
 {
@@ -167,6 +169,9 @@ new #[Layout('layouts::client')] #[Title('Task')] class extends DirectorPage
         $job = $this->held('job', $jobId);
         $intent = $this->intent();
         abort_unless($job !== null && $intent !== null, 404);
+        if (! RecordActions::allows($intent, 'run_again')) {
+            return;
+        }
 
         try {
             $answer = $this->director()->write('intents', RunAgain::body($intent, $job), $this->againKey);
@@ -263,9 +268,9 @@ new #[Layout('layouts::client')] #[Title('Task')] class extends DirectorPage
                             <x-client.job-state :job="$job" />
                             <span class="font-mono text-xs text-zinc-500">{{ $job['job_id'] }}</span>
                             @if (in_array($job['state'], ['done', 'error'], true))
-                                @capable('start_work')
-                                <flux:button size="xs" variant="ghost" icon="arrow-path" class="ms-auto" wire:click="runAgain({{ Js::from($job['job_id']) }})">{{ __('Run again') }}</flux:button>
-                                @endcapable
+                                @allowed($intent, 'run_again')
+                                <flux:button size="xs" variant="ghost" icon="arrow-path" class="ms-auto" wire:click="runAgain({{ Js::from($job['job_id']) }})" data-test="run-again">{{ __('Run again') }}</flux:button>
+                                @endallowed
                             @endif
                         </div>
 
@@ -297,7 +302,7 @@ new #[Layout('layouts::client')] #[Title('Task')] class extends DirectorPage
                                 @endif
                             </div>
                         @elseif (! in_array($job['state'], ['done', 'error'], true))
-                            @allowed($job, 'cancel', 'control_work')
+                            @allowed($job, 'cancel')
                             <form wire:submit="requestCancel({{ Js::from($job['job_id']) }})" class="flex items-center gap-2">
                                 <flux:input size="sm" wire:model="cancelReasons.{{ $job['job_id'] }}" :placeholder="__('Reason (optional)')" :aria-label="__('Reason for cancelling (optional)')" class="max-w-xs" />
                                 <flux:button size="sm" type="submit" variant="danger" icon="stop">{{ __('Request cancel') }}</flux:button>

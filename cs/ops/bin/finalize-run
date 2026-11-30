@@ -496,6 +496,8 @@ def step_row(run_dir, term, check, steps, result, by_tool=None):
     if "provider_reported_usd" in term:
         row["provider_reported_usd"] = term["provider_reported_usd"]
     row.update(spec_intent(term))
+    if term.get("reason"):
+        row["reason"] = term["reason"]
     if lane := term.get("harness_lane"):
         row.update(lane=lane, branch=lane["branch"])
     row.update({"ts": now(), "verdict": check["verdict"], "estate": ident, "row_version": ROW_VERSION})
@@ -627,9 +629,14 @@ def step_envelope(run_dir, steps, result, sandbox=None):
     """S1: the run's envelope in the outbox, written once (temp+fsync+rename, then the dir).
     finalized.json is outside it (it names the envelope); a differing recompute is pending."""
     outbox = outbox_dir()
-    prior_path = next((p for p in (outbox / (run_dir.name + ".json"),
-                                  outbox / "acked" / (run_dir.name + ".json")) if p.is_file()), None)
-    prior = json.loads(prior_path.read_text(encoding="utf-8")) if prior_path else None
+    prior = None
+    for folder in ("", "acked"):
+        prior_path = outbox / folder / (run_dir.name + ".json")
+        try:
+            prior = json.loads(prior_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        break
     files = []
     for name in ENVELOPE_FILES:
         # A replay must retain the original file set for envelopes from older finalizers.
@@ -694,10 +701,27 @@ def grader_report(check):
     return {key: check[key] for key in GRADER_REPORT_KEYS if key in check}
 
 
+def mark_harness_no_changes(run_dir, term):
+    lane = term.get("harness_lane")
+    if term["stop"] != "done" or not lane or not lane.get("base"):
+        return
+    from _machine_finish import lane_unchanged, last_words
+
+    if lane_unchanged(Path(lane["path"]), lane, lane["base"]):
+        reply = next((event["text"] for event in reversed(events_of(run_dir))
+                      if event.get("event") == "turn" and event.get("text", "").strip()), "")
+        term.update(stop="no_changes", verdict="fail", reason=last_words(reply))
+        write_json(run_dir / "terminal.json", term)
+
+
 def finalize(run_dir, term):
     steps, result = {}, {}
     check = step_check(run_dir, term, steps)
     crash_after("check")
+    mark_harness_no_changes(run_dir, term)
+    if term["stop"] == "no_changes" and check["verdict"] != "fail":
+        check = dict(check, verdict="fail")
+        write_json(run_dir / "check.json", check)
     step_render(run_dir, steps)
     step_transcript(run_dir, term, check, steps)
     crash_after("transcript")

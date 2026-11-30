@@ -172,6 +172,7 @@ def _launch_gate(code_root, order, locks):
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
     run_dir = root / (stamp + "-gate-" + uuid4().hex)
     run_dir.mkdir(mode=0o700)
+    (run_dir / ".dispatch-job").write_text(job_id, encoding="utf-8")
     channel = run_dir / ".gate-receipt"
     env = dict(os.environ, CS_JOB_ID=job_id, CS_RUN_ID=run_dir.name, CS_EXECUTION_ID=uuid4().hex,
                CS_CLI_RECEIPT_PATH=str(channel), CS_TRIAL=str(order.get("trial") or 1))

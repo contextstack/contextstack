@@ -4,6 +4,7 @@ use App\Client\DirectorClient;
 use App\Client\Exceptions\DirectorRefused;
 use App\Client\Exceptions\DirectorUnavailable;
 use App\Client\Exceptions\NotConnected;
+use App\Client\RecordActions;
 use App\Livewire\DirectorPage;
 use App\Livewire\Forms\BacklogItemForm;
 use Livewire\Attributes\Layout;
@@ -14,8 +15,9 @@ use Livewire\Attributes\Url;
 /*
  * A project's backlog (CLIENT-API.md "Project backlog and heartbeat"): what waits on you first, then the items in
  * priority order, filtered by status. Dragging an item reorders the list: the moved items get new priorities in one
- * atomic reorder, each against the revision shown, so a stale list is refused (409) and fetched again. Changes
- * arrive on the event stream as kind `backlog_item`.
+ * atomic reorder, each against the revision shown, so a stale list is refused (409) and fetched again. A new priority
+ * is a field edit, so only items whose `actions.edit` is true can be dragged, and a reorder that would move any other
+ * item is not sent. Changes arrive on the event stream as kind `backlog_item`.
  */
 new #[Layout('layouts::client')] #[Title('Backlog')] class extends DirectorPage
 {
@@ -140,6 +142,11 @@ new #[Layout('layouts::client')] #[Title('Backlog')] class extends DirectorPage
         foreach ($items as $index => $item) {
             $priority = ($index + 1) * 10;
             if ((int) ($item['priority'] ?? 0) !== $priority) {
+                if (! RecordActions::allows($item, 'edit')) {
+                    $this->problem = __('You can\'t change the order of every item this move affects.');
+
+                    return;
+                }
                 $changes[] = ['item_id' => $item['item_id'], 'revision' => $item['revision'], 'priority' => $priority];
             }
         }
@@ -276,8 +283,13 @@ new #[Layout('layouts::client')] #[Title('Backlog')] class extends DirectorPage
 
     <ul class="divide-y divide-black/5 dark:divide-white/5" wire:sort="reorder" data-test="backlog-items">
         @forelse ($this->items() as $item)
-            <li class="flex items-start gap-3 py-3" wire:key="item-{{ $item['item_id'] }}" wire:sort:item="{{ $item['item_id'] }}" data-test="backlog-item">
-                <flux:icon.bars-2 class="mt-0.5 size-4 shrink-0 cursor-grab text-zinc-400" :aria-label="__('Drag to reorder')" />
+            @php($movable = \App\Client\RecordActions::allows($item, 'edit'))
+            <li class="flex items-start gap-3 py-3" wire:key="item-{{ $item['item_id'] }}" @if ($movable) wire:sort:item="{{ $item['item_id'] }}" @endif data-test="backlog-item">
+                @if ($movable)
+                    <flux:icon.bars-2 class="mt-0.5 size-4 shrink-0 cursor-grab text-zinc-400" :aria-label="__('Drag to reorder')" data-test="drag-item" />
+                @else
+                    <span class="size-4 shrink-0"></span>
+                @endif
                 <a href="{{ route('backlog.show', ['project' => $projectId, 'item' => $item['item_id']]) }}" wire:navigate wire:sort:ignore class="group block min-w-0 flex-1 space-y-1">
                     <div class="flex items-baseline gap-2">
                         <span class="min-w-0 flex-1 text-sm font-medium group-hover:underline" data-test="backlog-item-title">{{ $item['title'] }}</span>

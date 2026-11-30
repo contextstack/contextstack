@@ -32,20 +32,18 @@ fn schedule(db: &ScopedConnection, project: &str) -> rusqlite::Result<Value> {
     })
 }
 
-fn configure(state: &State, call: &Call, client: &Client, project: &str) -> Result<Value, No> {
-    let input = work::body(call)?;
-    let mut db = state.store.db();
-    let tx = write_tx(&mut db).map_err(|e| No::internal(&e))?;
-    crate::backlog::check_project(&tx, client, project)?;
-    let is_lead = client.kind == crate::access::Kind::Lead;
-    if is_lead {
-        let scheduled = schedule(&tx, project).map_err(|e| No::internal(&e))?;
+pub(crate) fn check_target(
+    db: &ScopedConnection,
+    client: &Client,
+    project: &str,
+    conversation: Option<&str>,
+) -> Result<(), No> {
+    crate::backlog::check_project(db, client, project)?;
+    if client.kind == crate::access::Kind::Lead {
+        let scheduled = schedule(db, project).map_err(|e| No::internal(&e))?;
         let own = client.conversation_id.as_deref();
         if own.is_none()
-            || input
-                .get("conversation_id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| Some(id) != own)
+            || conversation.is_some_and(|id| Some(id) != own)
             || scheduled["conversation_id"]
                 .as_str()
                 .is_some_and(|id| Some(id) != own)
@@ -58,6 +56,20 @@ fn configure(state: &State, call: &Call, client: &Client, project: &str) -> Resu
             ));
         }
     }
+    Ok(())
+}
+
+fn configure(state: &State, call: &Call, client: &Client, project: &str) -> Result<Value, No> {
+    let input = work::body(call)?;
+    let mut db = state.store.db();
+    let tx = write_tx(&mut db).map_err(|e| No::internal(&e))?;
+    check_target(
+        &tx,
+        client,
+        project,
+        input.get("conversation_id").and_then(Value::as_str),
+    )?;
+    let is_lead = client.kind == crate::access::Kind::Lead;
     match input.get("interval_seconds") {
         Some(Value::Null) if input.len() == 1 => {
             tx.execute(
@@ -123,7 +135,7 @@ pub(crate) fn handle(state: &State, call: &Call, client: &Client, project: &str)
                 .and_then(|()| schedule(&db, project).map_err(|e| No::internal(&e)))
         }
         "PUT" => configure(state, call, client, project),
-        _ => Err(No(404, "not_found", "no such route".into(), Value::Null)),
+        _ => Err(No::unknown_route()),
     };
     result.map_or_else(No::reply, |answer| json(200, &answer))
 }

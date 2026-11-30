@@ -45,19 +45,41 @@ pub fn record(db: &ScopedConnection, kind: Record, row: &mut Value) -> rusqlite:
     let id = |field| row[field].as_str().unwrap_or_default();
     let actions = match kind {
         Record::Intent => {
-            json!({"control": allowed("PUT", &["intents", id("intent_id"), "owner-messages", "_", "mark"])})
+            json!({
+                "control": allowed("PUT", &["intents", id("intent_id"), "owner-messages", "_", "mark"]),
+                "run_again": crate::policy::projected_run_again(db, row),
+            })
         }
-        Record::Job => json!({"cancel": row["cancel"].is_null()
-            && !matches!(row["state"].as_str(), Some("done" | "error"))
-            && allowed("POST", &["jobs", id("job_id"), "cancel"])}),
+        Record::Job => {
+            let job = id("job_id");
+            let cancel = row["cancel"].is_null()
+                && !matches!(row["state"].as_str(), Some("done" | "error"))
+                && allowed("POST", &["jobs", job, "cancel"]);
+            let land = allowed("POST", &["jobs", job, "land"])
+                && matches!(
+                    crate::lead_land::job_land(db, job)?,
+                    crate::lead_land::JobLand::Ready { .. }
+                );
+            row["land_request"] = crate::lead_land::job_request(db, job)?;
+            json!({"cancel":cancel,"land":land})
+        }
         Record::Run => json!({"decide": row["decision"].is_null()
             && allowed("POST", &["runs", id("run_id"), "decision"])}),
         Record::Conversation => {
             let conversation = id("conversation_id").to_owned();
+            let post = row["archived_at"].is_null()
+                && allowed("POST", &["conversations", &conversation, "turns"]);
             let actions = json!({
                 "control": allowed("PATCH", &["conversations", &conversation]),
                 "archive": allowed("POST", &["conversations", &conversation, "archive"]),
                 "adopt": projected_action(db, "PATCH", &["conversations", &conversation], true),
+                "post": post,
+                "brief": allowed("POST", &["conversations", &conversation, "peer-messages"])
+                    && crate::peer_messages::has_recipient(db, &conversation),
+                "retry": post,
+                "regenerate_summary": allowed("POST", &["conversations", &conversation, "summaries", "_", "redo"]),
+                "delete": allowed("DELETE", &["conversations", &conversation]),
+                "set_budget": allowed("PUT", &["conversations", &conversation, "budget"]),
             });
             if !row["attention"].is_null() {
                 attention(db, &conversation, &mut row["attention"])?;
@@ -66,11 +88,41 @@ pub fn record(db: &ScopedConnection, kind: Record, row: &mut Value) -> rusqlite:
             actions
         }
         Record::Schedule => {
+            let reassign = allowed("PATCH", &["schedules", id("node"), id("schedule_id")]);
             row["paused_reason"] = paused(crate::sponsorship::schedule_can_fire(
                 db,
                 id("schedule_key"),
             )?);
-            return Ok(());
+            json!({"reassign": reassign})
+        }
+        Record::Project => json!({
+            "set_budget": allowed("PUT", &["projects", id("project_id"), "budget"]),
+            "heartbeat": allowed("PUT", &["projects", id("project_id"), "heartbeat"]),
+        }),
+        Record::DecisionLog => json!({
+            "edit": row["status"] == "active"
+                && allowed("POST", &["projects", id("project_id"), "decision_log", id("entry_id"), "revise"]),
+        }),
+        Record::BacklogItem => {
+            let edit = allowed(
+                "POST",
+                &[
+                    "projects",
+                    id("project_id"),
+                    "backlog",
+                    id("item_id"),
+                    "update",
+                ],
+            );
+            json!({
+                "edit": edit,
+                "start": edit && crate::policy::projected_backlog_status(row, "now"),
+                "done": edit && crate::policy::projected_backlog_status(row, "done"),
+                "reopen": edit && crate::policy::projected_backlog_status(row, "next"),
+                "drop": edit && crate::policy::projected_backlog_status(row, "dropped"),
+                "answer": crate::backlog::owner_blocked(row)
+                    && backlog_answer(db, &row["project_id"], &row["item_id"]),
+            })
         }
         _ => return Ok(()),
     };
@@ -84,15 +136,17 @@ fn attention(db: &ScopedConnection, conversation: &str, item: &mut Value) -> rus
         let open = item["options"][0]["id"] != "acknowledge";
         approval_actions(db, item, open);
     } else if item["source_kind"] == "backlog_item" {
-        item["actions"] = backlog_actions(db, &item["project_id"], &item["backlog_item_id"]);
+        item["actions"] = json!({
+            "answer": backlog_answer(db, &item["project_id"], &item["backlog_item_id"]),
+        });
     } else {
         item["actions"] = json!({"control":projected_action(db, "DELETE", &["conversations", conversation, "attention"], false)});
     }
     Ok(())
 }
 
-pub fn backlog_actions(db: &ScopedConnection, project: &Value, item: &Value) -> Value {
-    let answer = project
+fn backlog_answer(db: &ScopedConnection, project: &Value, item: &Value) -> bool {
+    project
         .as_str()
         .zip(item.as_str())
         .is_some_and(|(project, item)| {
@@ -102,8 +156,7 @@ pub fn backlog_actions(db: &ScopedConnection, project: &Value, item: &Value) -> 
                 &["projects", project, "backlog", item, "answer"],
                 false,
             )
-        });
-    json!({"answer":answer})
+        })
 }
 
 fn paused(eligible: bool) -> Value {

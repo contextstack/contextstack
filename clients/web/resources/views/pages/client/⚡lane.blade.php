@@ -3,8 +3,11 @@
 use App\Client\DirectorClient;
 use App\Client\Exceptions\DirectorRefused;
 use App\Client\Exceptions\DirectorUnavailable;
+use App\Client\Exceptions\NotConnected;
+use App\Client\LandRequest;
 use App\Client\ListRecords;
 use App\Client\LiveUpdates;
+use App\Client\RecordActions;
 use App\Client\RunEvidence;
 use App\Livewire\ApprovalsPage;
 use Livewire\Attributes\Layout;
@@ -57,6 +60,13 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
     public string $evidenceRunId = '';
 
     /**
+     * When this page first saw its land request expire while landing (Unix seconds): only for the safety cap
+     * (LandRequest::LateOutcomeSafetyCap). The Director's records decide when the wait ends.
+     */
+    #[Locked]
+    public ?int $lateOutcomeSince = null;
+
+    /**
      * Every job on this lane, oldest first, when there is more than one: a retry is another job on the same intent.
      *
      * @var list<array{job_id: string, state: string}>
@@ -81,6 +91,7 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
         }
         $this->hold('job', $this->jobId, (array) ($job['job'] ?? $job));
         $this->loadApprovals(['job' => $this->jobId]);
+        $this->followLandRequest(true);
 
         $intentId = (string) (($job['job'] ?? $job)['intent_id'] ?? '');
         if ($intentId !== '') {
@@ -123,6 +134,8 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
         if ($job === null) {
             return;
         }
+
+        $this->followLandRequest();
 
         $cancelId = $job['cancel']['cancel_id'] ?? null;
         $heldCancel = is_string($cancelId) ? $this->held('cancel', $cancelId) : null;
@@ -221,6 +234,122 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
         $this->records = LiveUpdates::applyChange($this->records, ['kind' => 'cancel', 'id' => (string) $answer->body['cancel_id'],
             'revision' => (int) ($answer->body['revision'] ?? 0), 'record' => $answer->body]) ?? $this->records;
         $this->refetch();
+    }
+
+    /**
+     * Ask to land this job (CLIENT-API.md "Request landing from a job"): no body, and asking again answers the same
+     * request. The answer is the request's approval record; its status area follows it from here.
+     */
+    public function requestLand(): void
+    {
+        if (($this->job()['actions']['land'] ?? null) !== true) {
+            return;
+        }
+
+        try {
+            $answer = $this->director()->write('jobs/'.rawurlencode($this->jobId).'/land', [], DirectorClient::newKey());
+        } catch (DirectorUnavailable|NotConnected $failure) {
+            $this->problem = __('The answer was lost: :why. Asking again is safe.', ['why' => $failure->getMessage()]);
+
+            return;
+        } catch (DirectorRefused $refused) {
+            $problem = $refused->explain();
+            $this->refused($refused);
+            $this->refetch();
+            $this->problem = $problem;
+
+            return;
+        }
+
+        $this->problem = '';
+        if (is_string($answer->body['id'] ?? null)) {
+            $this->approvals[$answer->body['id']] = [...$answer->body, 'kind' => 'land', 'job_id' => $this->jobId];
+            $this->loadApproval($answer->body['id']);
+        }
+    }
+
+    /**
+     * The land request for this job, newest first: the job's `land_request` names it, or the one just requested.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function landRequest(): ?array
+    {
+        $id = $this->job()['land_request']['id'] ?? null;
+        if (is_string($id) && LandRequest::is($this->approvals[$id] ?? null)) {
+            return $this->approvals[$id];
+        }
+        foreach (array_reverse($this->approvals) as $approval) {
+            if (LandRequest::is($approval) && ($approval['job_id'] ?? null) === $this->jobId) {
+                return $approval;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Read the job's land request when the job names one this page does not hold at that stage and revision. A page
+     * load reads it this way and never POSTs to find one.
+     */
+    private function followLandRequest(bool $always = false): void
+    {
+        $named = $this->job()['land_request'] ?? null;
+        if (! is_array($named) || ! is_string($named['id'] ?? null)) {
+            return;
+        }
+        $held = $this->approvals[$named['id']] ?? null;
+        if (! $always && is_array($held) && LandRequest::stage($held) === ($named['stage'] ?? null) && ($held['revision'] ?? null) === ($named['revision'] ?? null)
+            && ($held['progress'] ?? null) == ($named['progress'] ?? null)) {
+            return;
+        }
+        // Held as a job-linked land so loadApproval reads it from land-requests/{id}.
+        $this->approvals[$named['id']] = [...(is_array($held) ? $held : []), 'id' => $named['id'], 'kind' => 'land', 'job_id' => $this->jobId];
+        $this->loadApproval($named['id']);
+        if (! isset($this->approvals[$named['id']]['status']) && ! isset($this->approvals[$named['id']]['stage'])) {
+            // Not readable (yet): hold nothing rather than an empty request.
+            unset($this->approvals[$named['id']]);
+        }
+    }
+
+    /**
+     * The status area's poll while the request is still moving (wire:poll, as the conversation page polls turns). After
+     * an expiry while landing it reads the job too: no job change marks the end of the Director's late-outcome window,
+     * so `actions.land` turning true again is only seen by reading it.
+     */
+    public function refreshLandRequest(): void
+    {
+        $request = $this->landRequest();
+        if ($request === null || ! $this->landRequestMoving($request)) {
+            return;
+        }
+        if (LandRequest::expiredWhileLanding($request)) {
+            $job = $this->attempt(fn () => $this->director()->get('jobs/'.rawurlencode($this->jobId)));
+            if (is_array($job)) {
+                $this->hold('job', $this->jobId, (array) ($job['job'] ?? $job));
+            }
+        }
+        $this->loadApproval((string) $request['id']);
+    }
+
+    /**
+     * Whether the land request can still change: until its stage is final; after an expiry while landing, until the
+     * Director gives an outcome (the request leaves `expired`) or ends the wait (the job's `actions.land` is true),
+     * with a safety cap in case neither comes.
+     *
+     * @param  array<string, mixed>  $request
+     */
+    public function landRequestMoving(array $request): bool
+    {
+        if (! LandRequest::terminal($request)) {
+            return true;
+        }
+        if (! LandRequest::expiredWhileLanding($request) || RecordActions::allows($this->job() ?? [], 'land')) {
+            return false;
+        }
+        $this->lateOutcomeSince ??= now()->getTimestamp();
+
+        return now()->getTimestamp() - $this->lateOutcomeSince < LandRequest::LateOutcomeSafetyCap;
     }
 
     public function approve(): void
@@ -350,18 +479,7 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
         return ($this->landRecord()['state'] ?? null) === 'landed';
     }
 
-    public function landCommand(): ?string
-    {
-        $repo = (string) ($this->meta()['repo'] ?? '');
-        $lane = (string) ($this->meta()['lane'] ?? '');
-        if (! preg_match('/\A[a-z0-9._-]+\z/', $repo) || ! preg_match('/\A[a-z0-9._-]+\z/', $lane)) {
-            return null;
-        }
-
-        return 'cs land '.escapeshellarg($repo).' '.escapeshellarg($lane);
-    }
-
-  /**
+    /**
      * @return array<string, mixed>|null
      */
     public function primaryRun(): ?array
@@ -428,15 +546,29 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
 
     @if ($job && $intent)
         @php($landRecord = $this->landRecord())
-        @php($land = $this->landCommand())
-        @php($showLand = $land && ! $this->landed() && (is_array($landRecord) || (in_array($job['state'], ['done'], true) && (($receipt['decision'] ?? null) === 'approve' || ($run['verdict'] ?? null) === 'pass'))))
+        @php($landRequest = $this->landRequest())
+        @php($landRequestId = $landRequest['id'] ?? null)
 
         <div class="grid gap-x-10 gap-y-6 lg:grid-cols-[minmax(0,1fr)_19rem]">
             <div class="min-w-0 space-y-6">
                 {{-- What waits on you comes first: a request beyond the sandbox, the decision, then landing. --}}
                 @foreach ($this->approvalsWaiting() as $approval)
+                    @continue(($approval['id'] ?? null) === $landRequestId)
                     <x-client.action-approval :approval="$approval" :show-job="false" />
                 @endforeach
+
+                {{-- A land requested from this job: where it is, and the pin to confirm while it waits on the owner. --}}
+                @if ($landRequest !== null)
+                    @php($landMoving = $this->landRequestMoving($landRequest))
+                    <div @if ($landMoving) wire:poll.5s="refreshLandRequest" @endif data-test="lane-land-request">
+                        <x-client.section :heading="__('Land on main')">
+                            @if ($landMoving && \App\Client\LandRequest::expiredWhileLanding($landRequest))
+                                <p class="text-sm text-amber-700 dark:text-amber-400" data-test="land-late-outcome">{{ __('Expired while landing. Waiting to hear whether it finished…') }}</p>
+                            @endif
+                            <x-client.action-approval :approval="$landRequest" :show-job="false" />
+                        </x-client.section>
+                    </div>
+                @endif
 
                 @if ($run && ($receipt !== [] || ! $this->landed()))
                     @if ($receipt !== [])
@@ -447,7 +579,7 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
                     @else
                         <x-client.needs-action :heading="__('Approve or reject')" data-test="lane-decision">
                             <flux:textarea wire:model="decisionNote" :aria-label="__('Note on the decision (optional)')" :placeholder="__('Note (optional)')" rows="1" resize="vertical" />
-                            @allowed($run, 'decide', 'decide_run')
+                            @allowed($run, 'decide')
                             <div class="flex gap-2">
                                 <flux:button size="sm" variant="primary" icon="check" wire:click="approve">{{ __('Approve') }}</flux:button>
                                 <flux:button size="sm" variant="danger" icon="x-mark" wire:click="reject">{{ __('Reject') }}</flux:button>
@@ -457,23 +589,13 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
                     @endif
                 @endif
 
-                {{-- Landing runs on the Director's own machine as its owner (the land capability); others see the lane's state only. --}}
-                @if ($showLand && app(\App\Client\Identity::class)->can('land'))
-                    <x-client.needs-action :heading="__('Land on main')" data-test="lane-land">
-                        @if (is_array($landRecord))
-                            <flux:callout :variant="($landRecord['state'] ?? null) === 'refused' ? 'warning' : 'danger'" icon="exclamation-triangle" data-test="land-problem" data-state="{{ $landRecord['state'] ?? '' }}">
-                                <flux:callout.heading>{{ ($landRecord['state'] ?? null) === 'refused' ? __('Landing was refused') : __('Landing failed') }}</flux:callout.heading>
-                                <flux:callout.text>{{ $landRecord['reason'] ?? __('No reason was recorded.') }}</flux:callout.text>
-                            </flux:callout>
-                        @endif
-                        <p class="text-sm text-zinc-600 dark:text-zinc-400">{{ __('Landing runs on the machine with cs land. When it finishes, the result shows here.') }}</p>
-                        <div class="flex flex-wrap items-center gap-2" x-data="{ command: @js($land), copied: false, async copy() { if (await csCopy(this.command)) { this.copied = true; setTimeout(() => this.copied = false, 2000); } } }">
-                            <code class="rounded-md bg-black/5 px-2.5 py-1.5 font-mono text-sm dark:bg-white/[.07]" data-test="land-command">{{ $land }}</code>
-                            <flux:button size="sm" variant="ghost" icon="clipboard" type="button" x-on:click="copy()" x-bind:data-test="copied ? 'land-copied' : 'land-copy'">
-                                <span x-text="copied ? @js(__('Copied')) : @js(__('Copy'))"></span>
-                            </flux:button>
-                        </div>
-                    </x-client.needs-action>
+                {{-- A `cs land` from the command line that failed or was refused: read-only, no action. A job with a land
+                     request shows that request's status instead. --}}
+                @if (in_array($landRecord['state'] ?? null, ['failed', 'refused'], true) && $landRequest === null && ($job['land_request'] ?? null) === null)
+                    <flux:callout :variant="$landRecord['state'] === 'refused' ? 'warning' : 'danger'" icon="exclamation-triangle" data-test="land-problem" data-state="{{ $landRecord['state'] }}">
+                        <flux:callout.heading>{{ $landRecord['state'] === 'refused' ? __('Landing was refused') : __('Landing failed') }}</flux:callout.heading>
+                        <flux:callout.text>{{ filled($landRecord['reason'] ?? null) && is_string($landRecord['reason']) ? $landRecord['reason'] : __('No reason was recorded.') }}</flux:callout.text>
+                    </flux:callout>
                 @endif
 
                 @if ($this->landed())
@@ -490,7 +612,7 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
                     </x-client.section>
                 @endif
 
-                @php($otherApprovals = array_values(array_filter($this->approvals, fn (array $approval): bool => ($approval['status'] ?? null) !== 'needs_owner')))
+                @php($otherApprovals = array_values(array_filter($this->approvals, fn (array $approval): bool => ! \App\Livewire\ApprovalsPage::waits($approval) && ($approval['id'] ?? null) !== $landRequestId)))
                 @if ($otherApprovals !== [])
                     <x-client.section :heading="__('Requests beyond the sandbox')" data-test="lane-approvals">
                         <div class="space-y-3">
@@ -572,12 +694,17 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
                     @endif
                 </x-client.facts>
 
+                {{-- The Director alone says whether landing can be asked for now (`actions.land`); without it, no button. --}}
+                @if (($job['actions']['land'] ?? null) === true)
+                    <flux:button size="sm" variant="primary" icon="arrow-up-on-square" wire:click="requestLand" data-test="request-land">{{ __('Land') }}</flux:button>
+                @endif
+
                 @php($cancelId = $job['cancel']['cancel_id'] ?? null)
                 @if (is_string($cancelId))
                     @php($cancel = $this->held('cancel', $cancelId) ?? $job['cancel'])
                     <p class="text-sm" data-test="cancel" data-state="{{ $cancel['state'] }}">{{ __('Cancel') }}: {{ $cancel['state'] }}</p>
                 @elseif (! in_array($job['state'], ['done', 'error'], true))
-                    @allowed($job, 'cancel', 'control_work')
+                    @allowed($job, 'cancel')
                     <form wire:submit="requestCancel" class="space-y-2">
                         <flux:input size="sm" wire:model="cancelReason" :aria-label="__('Reason for cancelling (optional)')" :placeholder="__('Reason (optional)')" />
                         <flux:button size="sm" type="submit" variant="danger" icon="stop">{{ __('Cancel') }}</flux:button>

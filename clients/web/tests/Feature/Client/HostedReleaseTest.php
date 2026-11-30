@@ -108,7 +108,7 @@ it('labels absent schema values as No local Director', function () {
         ->assertSeeInOrder(['Director schema', 'No local Director', '→', 'No local Director']);
 });
 
-it('lets the record\'s actions.decide decide the controls, and falls back to owner-only', function (string $role, ?bool $decide, bool $shown) {
+it('lets the record\'s actions.decide alone decide the controls; without actions, none', function (string $role, ?bool $decide, bool $shown) {
     meOnDirector(meAs($role));
     $approval = installApproval($decide === null ? [] : ['actions' => ['decide' => $decide, 'answer' => $decide, 'clear' => false]]);
     fakeReleaseThread(releaseConversation(), [$approval]);
@@ -116,7 +116,7 @@ it('lets the record\'s actions.decide decide the controls, and falls back to own
     $page = Livewire::test('pages::client.conversation', ['conversation' => 'con_rel']);
     $shown ? $page->assertSeeHtml('data-test="approve-release"') : $page->assertDontSeeHtml('data-test="approve-release"')->assertSee('Only an owner approves a release switch.');
 })->with([
-    'owner, no actions' => ['owner', null, true],
+    'owner, no actions' => ['owner', null, false],
     'admin, no actions' => ['admin', null, false],
     'owner, decide false' => ['owner', false, false],
     'admin, decide true' => ['admin', true, true],
@@ -202,15 +202,23 @@ it('clears a stuck request after a confirmation that says to check the live rele
         && $request->body() === '{}' && $request->hasHeader('Idempotency-Key'));
 });
 
-it('offers no clear without the capability, and explains a 409 clear', function () {
-    meOnDirector(meAs('admin'));
-    fakeReleaseThread(releaseConversation(), [installApproval(['status' => 'approved', 'outcome' => ['status' => 'unknown']])], more: [
-        director('action-approvals/act_inst/clear') => Http::response(['error' => 'Conflict', 'code' => 'conflict', 'detail' => 'a release request is already open or has changed'], 409),
-    ]);
-    Livewire::test('pages::client.conversation', ['conversation' => 'con_rel'])->assertDontSeeHtml('data-test="clear-release"');
-
+it('offers no clear when the record carries no actions.clear, even to an owner', function (array $over) {
     meOnDirector(meAs('owner'));
-    app(Identity::class)->forget();
+    fakeReleaseThread(releaseConversation(), [installApproval(['status' => 'approved', 'outcome' => ['status' => 'unknown'], ...$over])]);
+
+    Livewire::test('pages::client.conversation', ['conversation' => 'con_rel'])->assertDontSeeHtml('data-test="clear-release"');
+})->with([
+    'no actions' => [[]],
+    'clear false' => [['actions' => ['decide' => false, 'answer' => false, 'clear' => false]]],
+]);
+
+it('offers clear when actions.clear says so, and explains a 409 clear', function () {
+    meOnDirector(meAs('admin'));
+    fakeReleaseThread(releaseConversation(), [installApproval(['status' => 'approved', 'outcome' => ['status' => 'unknown'],
+        'actions' => ['decide' => false, 'answer' => false, 'clear' => true]])], more: [
+            director('action-approvals/act_inst/clear') => Http::response(['error' => 'Conflict', 'code' => 'conflict', 'detail' => 'a release request is already open or has changed'], 409),
+        ]);
+
     Livewire::test('pages::client.conversation', ['conversation' => 'con_rel'])
         ->assertSeeHtml('data-test="clear-release"')
         ->call('clearApproval', 'act_inst')

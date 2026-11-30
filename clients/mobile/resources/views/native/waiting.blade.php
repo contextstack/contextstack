@@ -22,7 +22,7 @@
             @if ($problem !== '')
                 <native:text ref="problem" class="text-sm text-theme-destructive">{{ $problem }}</native:text>
             @endif
-            @include('native.partials.signed-out')
+            @include('native.partials.signed-out', ['screen' => $this])
 
             @if ($backlogProblem !== '')
                 <native:text class="text-sm text-theme-on-surface-variant">{{ $backlogProblem }}</native:text>
@@ -94,7 +94,7 @@
                     <native:text class="text-xs text-theme-on-surface-variant">Job {{ (string) ($selectedApproval['job_id'] ?? '—') }} · run {{ (string) ($selectedApproval['run_id'] ?? '—') }}</native:text>
                     @include('native.partials.browser-action', ['approval' => $selectedApproval, 'screen' => $this])
                     @if (($selectedApproval['status'] ?? null) === 'needs_owner' && $this->mayDecideApproval($selectedApproval))
-                        <native:text class="text-xs text-theme-on-surface-variant">Approving allows one submission of exactly this. Approving or denying asks for Face ID, Touch ID or your passcode first.</native:text>
+                        <native:text class="text-xs text-theme-on-surface-variant">Approving allows one submission of exactly this.</native:text>
                     @endif
                 @else
                     <native:text class="text-sm text-theme-on-surface-variant">{{ ActionApprovals::status($selectedApproval) }} · {{ $this->assignment($selectedApproval) }}</native:text>
@@ -129,12 +129,15 @@
 
                     <native:text class="text-sm font-bold text-theme-on-surface">Reviewer</native:text>
                     <native:text class="text-base text-theme-on-surface">{{ ActionApprovals::verdict($selectedApproval) }}</native:text>
-                    @if (! empty($selectedApproval['review_reason']))
+                    @if (! empty($selectedApproval['review_reason']) && ! (\App\Native\LandRequests::is($selectedApproval) && \App\Native\LandRequests::stage($selectedApproval) === 'waiting_on_owner'))
                         <native:text class="text-base text-theme-on-surface">{{ $selectedApproval['review_reason'] }}</native:text>
                     @endif
 
                     <native:text class="text-sm text-theme-on-surface-variant">{{ ActionApprovals::outcome($selectedApproval) }}</native:text>
-                    @if (ActionApprovals::isLand($selectedApproval))
+                    @if (\App\Native\LandRequests::is($selectedApproval))
+                        <native:text class="text-xs text-theme-on-surface-variant">Job {{ (string) $selectedApproval['job_id'] }} · run {{ (string) ($selectedApproval['target_run_id'] ?? $selectedApproval['run_id'] ?? '—') }}</native:text>
+                        <native:button label="Open the job" variant="ghost" icon="chevron.right" @tap="openLink('job', '{{ $selectedApproval['job_id'] }}')" />
+                    @elseif (ActionApprovals::isLand($selectedApproval))
                         <native:text class="text-xs text-theme-on-surface-variant">Conversation {{ (string) ($selectedApproval['conversation_id'] ?? '—') }} · run {{ (string) ($selectedApproval['target_run_id'] ?? '—') }}</native:text>
                     @else
                         <native:text class="text-xs text-theme-on-surface-variant">Job {{ (string) ($selectedApproval['job_id'] ?? '—') }} · run {{ (string) ($selectedApproval['run_id'] ?? '—') }}</native:text>
@@ -142,6 +145,9 @@
                 @endif
 
                 @if (($selectedApproval['status'] ?? null) === 'needs_owner')
+                    @if (\App\Native\LandRequests::is($selectedApproval) && $this->mayDecideApproval($selectedApproval))
+                        <native:text class="text-xs text-theme-on-surface-variant">Approving confirms exactly this pin.</native:text>
+                    @endif
                     @if (! $this->mayDecideApproval($selectedApproval))
                         <native:text class="text-sm text-theme-on-surface-variant">You can read this request; deciding it is not yours on this Director.</native:text>
                     @elseif (ActionApprovals::decidable($selectedApproval))

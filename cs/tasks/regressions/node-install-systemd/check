@@ -255,7 +255,7 @@ def parse_unit(text):
 
 
 def activate_args(home, tok, php, client_web=False):
-    args = ["activate", RID, "--node", "n", "--director", "http://127.0.0.1:8780",
+    args = ["activate", RID, "--node", "n", "--director", "http://127.0.0.1:1",
             "--serve-director-rs", "--link-dir", str(home / ".local/bin"), "--director-token-from", str(tok)]
     if client_web:
         args += ["--serve-client-web", "127.0.0.1:8781", "--php", str(php)]
@@ -437,7 +437,7 @@ with patch.dict(namespace, load_script=wrap_load(namespace["load_script"])):
         return subprocess.run([sys.executable, "-I", "-c", fixture, str(KIT / "scripts/cs"), TOKEN_RUNNER, TOKEN, *args],
                               capture_output=True, text=True, env=spawn_env(home, shim_path, **options), timeout=20)
 
-    args = ("init", "--yes", "--no-first-job", "--no-open", "--name", "init-node",
+    args = ("init", "--yes", "--no-first-job", "--name", "init-node",
             "--director-listen", "127.0.0.1:1")
     r = cs(*args, BWRAP_SHIM_NO_USERNS="1")
     expect(r.returncode == 1 and "unprivileged user namespaces" in r.stderr and "Operation not permitted" in r.stderr
@@ -551,6 +551,35 @@ def main():
                    "install enable --now %s" % label)
         linger_call = "loginctl show-user %s --property=Linger --value" % os.getuid()
         expect(llog.read_text().splitlines() == [linger_call], "installer only reads Linger")
+
+        slog.write_text("")
+        r, out = run_nr(home, path_shim, *flags, NODE_INSTALL_PLATFORM="linux",
+                        SYSTEMCTL_SHIM_LOG=str(slog))
+        expect(r.returncode == 0 and out.get("ok") is True, "same-release activation accepts a token")
+        expect("systemctl --user restart %s.service" % LABELS[2] in slog.read_text().splitlines(),
+               "same-release activation with a token restarts the listener")
+        expect(TOKEN not in r.stdout and TOKEN not in r.stderr, "activation output omits the token")
+
+        director_label = "com.contextstack.director-rs"
+        root = home / ".contextstack"
+        retained = root / "state/director/retained"
+        retained.write_bytes(b"rollback data")
+        args = [arg for arg in flags if arg != "--serve-director-rs"] + ["--no-serve-director-rs"]
+        r, out = run_nr(home, path_shim, *args, NODE_INSTALL_PLATFORM="linux", SYSTEMCTL_SHIM_LOG=str(slog))
+        expect(r.returncode == 1 and "previous Director service restored" in out.get("refused", "")
+               and (units / (director_label + ".service")).is_file()
+               and json.loads((root / "config/install.json").read_text())["serve_director_rs"] is True,
+               "failed remote smoke restores the original Director service on the same release: %s" % out)
+        r, out = run_nr(home, path_shim, *args, "--no-smoke", NODE_INSTALL_PLATFORM="linux", SYSTEMCTL_SHIM_LOG=str(slog))
+        expect(r.returncode == 0 and out.get("ok") is True, "disable Director on the same release: %s" % out)
+        expect("systemctl --user disable --now %s.service" % director_label in slog.read_text().splitlines()
+               and not (units / (director_label + ".service")).exists(), "disable and remove the Director unit")
+        r, out = run_nr(home, path_shim, "activate", RID, "--no-load", NODE_INSTALL_PLATFORM="macos")
+        expect(r.returncode == 0 and out.get("ok") is True and not (agents / (director_label + ".plist")).exists(),
+               "the recorded setting removes the Director plist on a subsequent activation")
+        expect(retained.read_bytes() == b"rollback data"
+               and json.loads((root / "config/install.json").read_text())["serve_director_rs"] is False,
+               "Director data is preserved and the disabled setting is recorded")
 
         def cs(*args, **more):
             options = {"CS_PLATFORM": "linux", "NODE_INSTALL_PLATFORM": "linux",

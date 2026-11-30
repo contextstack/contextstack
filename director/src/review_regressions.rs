@@ -62,49 +62,13 @@ fn lead(owner: &Client) -> Client {
 }
 
 #[tokio::test]
-async fn browser_api_requires_an_unrevoked_local_credential() -> Res {
-    let (_tmp, state, client, cookie) = crate::events::tests::fixture()?;
-    let mut headers = hyper::HeaderMap::new();
-    headers.insert("cookie", format!("cs_ui={cookie}").parse()?);
-    let call = Call {
-        method: "GET".into(),
-        path: "/ui/api/jobs".into(),
-        query: String::new(),
-        headers,
-        body: bytes::Bytes::new(),
-    };
-    let peer = crate::server::Peer {
-        ip: std::net::Ipv4Addr::LOCALHOST.into(),
-        local: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
-        tls: false,
-    };
-    assert_eq!(crate::ui::handle(&state, &call, peer).status(), 200);
-    state.store.db().execute(
-        "UPDATE credentials SET revoked_at = 'now' WHERE +org_id = :org_id AND id = ?1",
-        rusqlite::params![client.id],
-    )?;
-    let reply = crate::ui::handle(&state, &call, peer);
-    assert_eq!(reply.status(), 401);
-    assert_eq!(
-        payload(reply).await?,
-        json!({
-            "error": "Unauthorized",
-            "code": "ui_login_required",
-            "detail": "ui_login_required",
-        })
-    );
-    Ok(())
-}
-
-#[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn member_identity_is_live_on_bearer_and_browser_requests() -> Res {
-    use crate::{access, ui_auth, util};
+async fn member_identity_is_live_on_bearer_requests() -> Res {
+    use crate::{access, util};
     use rusqlite::params;
 
-    let (_tmp, state, _, _) = crate::events::tests::fixture()?;
+    let (_tmp, state, _) = crate::events::tests::fixture()?;
     let store = &state.store;
-    let code = ui_auth::issue(store)?;
     {
         let db = store.db();
         db.fixture_batch(
@@ -134,37 +98,7 @@ async fn member_identity_is_live_on_bearer_and_browser_requests() -> Res {
                 params![org, member, id, util::sha256_hex(token.as_bytes())],
             )?;
         }
-        db.execute(
-            "UPDATE ui_codes SET member_id = 'alex' WHERE +org_id = :org_id",
-            params![],
-        )?;
     }
-    let (cookie, _) = ui_auth::exchange(store, &code)?.ok_or("browser pairing failed")?;
-    let browser_request = || -> Result<Reply, hyper::http::header::InvalidHeaderValue> {
-        let mut headers = hyper::HeaderMap::new();
-        headers.insert("cookie", format!("cs_ui={cookie}").parse()?);
-        Ok(crate::ui::handle(
-            &state,
-            &Call {
-                method: "GET".into(),
-                path: "/ui/api/jobs".into(),
-                query: String::new(),
-                headers,
-                body: bytes::Bytes::new(),
-            },
-            crate::server::Peer {
-                ip: std::net::Ipv4Addr::LOCALHOST.into(),
-                local: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
-                tls: false,
-            },
-        ))
-    };
-    let (browser, _) = ui_auth::authenticate(store, &cookie)?.ok_or("browser auth failed")?;
-    assert!(matches!(browser.kind, Kind::Browser { .. }));
-    assert_eq!(browser.member_id(), "alex");
-    assert_eq!(browser.member.scope.role, Some(access::Role::Admin));
-    assert_eq!(browser.id, "alex-local");
-
     let bearer = |token: &str| -> Result<Reply, hyper::http::header::InvalidHeaderValue> {
         let mut headers = hyper::HeaderMap::new();
         headers.insert("authorization", format!("Bearer {token}").parse()?);
@@ -177,6 +111,7 @@ async fn member_identity_is_live_on_bearer_and_browser_requests() -> Res {
                 headers,
                 body: bytes::Bytes::new(),
             },
+            std::net::Ipv4Addr::LOCALHOST.into(),
         ))
     };
     assert_eq!(bearer("foreign-token")?.status(), 401);
@@ -210,10 +145,8 @@ async fn member_identity_is_live_on_bearer_and_browser_requests() -> Res {
             "manage_own_devices"
         ])
     );
-    let (reloaded, _) = ui_auth::authenticate(store, &cookie)?.ok_or("browser auth failed")?;
+    let reloaded = access::client(store, "device-token")?.ok_or("device auth failed")?;
     assert_eq!(reloaded.member.scope.role, Some(access::Role::Viewer));
-    assert_eq!(reloaded.kind, browser.kind);
-    assert_eq!(browser_request()?.status(), 200);
 
     let (pairing, _) =
         access::issue_pairing(store, "second", &reloaded.id, Some(&reloaded.member))?;
@@ -236,8 +169,6 @@ async fn member_identity_is_live_on_bearer_and_browser_requests() -> Res {
     )?;
     assert_eq!(bearer("device-token")?.status(), 401);
     assert_eq!(bearer(&paired_token)?.status(), 401);
-    assert!(ui_auth::authenticate(store, &cookie)?.is_none());
-    assert_eq!(browser_request()?.status(), 401);
     Ok(())
 }
 
@@ -246,7 +177,7 @@ fn delegated_lead_reloads_sponsor_but_node_keeps_machine_authority() -> Res {
     use crate::access;
     use rusqlite::params;
 
-    let (_tmp, state, _, _) = crate::events::tests::fixture()?;
+    let (_tmp, state, _) = crate::events::tests::fixture()?;
     let store = &state.store;
     seed(&state)?;
     let node_token = access::register_node(store, "registered")?;
@@ -283,7 +214,7 @@ fn delegated_lead_reloads_sponsor_but_node_keeps_machine_authority() -> Res {
 
 #[tokio::test]
 async fn thread_returns_more_than_500_turns() -> Res {
-    let (_tmp, state, client, _) = crate::events::tests::fixture()?;
+    let (_tmp, state, client) = crate::events::tests::fixture()?;
     seed(&state)?;
     state.store.db().fixture_batch(
         "
@@ -307,7 +238,7 @@ async fn thread_returns_more_than_500_turns() -> Res {
 
 #[tokio::test]
 async fn lead_work_scope_precedes_list_limits() -> Res {
-    let (_tmp, state, client, _) = crate::events::tests::fixture()?;
+    let (_tmp, state, client) = crate::events::tests::fixture()?;
     seed(&state)?;
     state.store.db().fixture_batch("
         CREATE TEMP TABLE nums AS WITH RECURSIVE seq(n) AS
@@ -339,7 +270,7 @@ async fn lead_work_scope_precedes_list_limits() -> Res {
 
 #[tokio::test]
 async fn lead_cannot_submit_to_another_project() -> Res {
-    let (_tmp, state, client, _) = crate::events::tests::fixture()?;
+    let (_tmp, state, client) = crate::events::tests::fixture()?;
     seed(&state)?;
     let reply = call(
         &state,
@@ -373,7 +304,7 @@ fn attention_status(state: &State) -> rusqlite::Result<String> {
 
 #[test]
 fn device_turn_clears_work_trace_attention() -> Res {
-    let (_tmp, state, mut client, _) = crate::events::tests::fixture()?;
+    let (_tmp, state, mut client) = crate::events::tests::fixture()?;
     seed(&state)?;
     open_attention(&state)?;
     client.kind = Kind::Device;
@@ -394,7 +325,7 @@ fn device_turn_clears_work_trace_attention() -> Res {
 
 #[test]
 fn deleting_conversation_clears_work_trace_attention() -> Res {
-    let (_tmp, state, client, _) = crate::events::tests::fixture()?;
+    let (_tmp, state, client) = crate::events::tests::fixture()?;
     seed(&state)?;
     open_attention(&state)?;
     assert_eq!(
@@ -414,7 +345,7 @@ fn deleting_conversation_clears_work_trace_attention() -> Res {
 
 #[test]
 fn deleting_conversation_touches_attached_intent() -> Res {
-    let (_tmp, state, client, _) = crate::events::tests::fixture()?;
+    let (_tmp, state, client) = crate::events::tests::fixture()?;
     seed(&state)?;
     assert_eq!(
         call(
@@ -438,7 +369,7 @@ fn deleting_conversation_touches_attached_intent() -> Res {
 
 #[tokio::test]
 async fn approval_list_prioritizes_owner_queue_and_limits_after_lead_scope() -> Res {
-    let (_tmp, state, client, _) = crate::events::tests::fixture()?;
+    let (_tmp, state, client) = crate::events::tests::fixture()?;
     seed(&state)?;
     state.store.db().fixture_batch(
         "
@@ -483,7 +414,7 @@ async fn approval_list_prioritizes_owner_queue_and_limits_after_lead_scope() -> 
 
 #[tokio::test]
 async fn wake_reply_precedes_pending_turns_in_thread_order() -> Res {
-    let (_tmp, state, client, _) = crate::events::tests::fixture()?;
+    let (_tmp, state, client) = crate::events::tests::fixture()?;
     seed(&state)?;
     state.store.db().fixture_batch(
         "
@@ -519,7 +450,7 @@ async fn wake_reply_precedes_pending_turns_in_thread_order() -> Res {
 
 #[test]
 fn claiming_approval_touches_revision() -> Res {
-    let (_tmp, state, _, _) = crate::events::tests::fixture()?;
+    let (_tmp, state, _) = crate::events::tests::fixture()?;
     seed(&state)?;
     let db = state.store.db();
     db.execute(

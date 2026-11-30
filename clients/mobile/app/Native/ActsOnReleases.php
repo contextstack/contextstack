@@ -5,28 +5,17 @@ namespace App\Native;
 use App\Client\Exceptions\DirectorRefused;
 use App\Client\Exceptions\DirectorUnavailable;
 use App\Client\Json;
-use Native\Mobile\Attributes\On;
-use Native\Mobile\Events\Biometric\Completed;
-use Native\Mobile\Facades\Biometrics;
 
 /**
  * The owner's release actions on a hosted install or rollback approval (docs/design/hosted-release-client.md):
- * deciding it and clearing a stuck request each ask for this device's own unlock first, as member and budget changes
- * do. Clearing asks for a confirmation before that, since a node worker already inside the installer may still
- * finish. After approval the screen follows the request and reads `GET conversations/{id}/smoke` for the node's last
+ * deciding it and clearing a stuck request go straight to the Director (the app lock is the only device unlock).
+ * Clearing asks for a confirmation first, since a node worker already inside the installer may still finish. After approval the screen follows the request and reads `GET conversations/{id}/smoke` for the node's last
  * smoke result.
  *
  * @mixin DirectorScreen
  */
 trait ActsOnReleases
 {
-    /**
-     * The release action waiting on the device unlock.
-     *
-     * @var array{action: string, id: string, value: string}|array{}
-     */
-    public array $pendingUnlock = [];
-
     /** The approval whose Clear was tapped, waiting for the person to confirm it. */
     public ?string $confirmingClear = null;
 
@@ -45,8 +34,7 @@ trait ActsOnReleases
     abstract protected function sendDecision(string $id, string $decision): void;
 
     /**
-     * Whether to offer Clear: an owner (the approval's `actions.clear`, or the owner flag on an older Director) and a
-     * request the Director would still clear.
+     * Whether to offer Clear: the approval's `actions.clear`, on a request the Director would still clear.
      *
      * @param  array<string, mixed>  $approval
      */
@@ -55,9 +43,8 @@ trait ActsOnReleases
         if (! ReleaseApprovals::isRelease($approval) || ! ReleaseApprovals::clearable($approval)) {
             return false;
         }
-        $identity = $this->identity();
 
-        return self::action($approval, 'clear') ?? ($identity !== null && ($identity->owner || $identity->legacy()));
+        return self::action($approval, 'clear');
     }
 
     public function openConversation(string $id): void
@@ -81,7 +68,8 @@ trait ActsOnReleases
         $id = $this->confirmingClear;
         $this->confirmingClear = null;
         if ($id !== null) {
-            $this->askUnlock('release-clear', $id, '');
+            $this->problem = '';
+            $this->clearRelease($id);
         }
     }
 
@@ -91,34 +79,6 @@ trait ActsOnReleases
     public function acknowledgeRollback(string $id): void
     {
         $this->answerApproval($id, 'acknowledge');
-    }
-
-    protected function askUnlock(string $action, string $id, string $value): void
-    {
-        $this->problem = '';
-        $this->pendingUnlock = ['action' => $action, 'id' => $id, 'value' => $value];
-        Biometrics::prompt()->id($action)->prompt();
-    }
-
-    #[On(Completed::class)]
-    public function unlocked(bool $success, ?string $id = null): void
-    {
-        if ($this->pendingUnlock === [] || $id !== $this->pendingUnlock['action']) {
-            return;
-        }
-        $pending = $this->pendingUnlock;
-        $this->pendingUnlock = [];
-        if (! $success) {
-            $this->problem = 'Not unlocked, so nothing was sent.';
-
-            return;
-        }
-
-        match ($pending['action']) {
-            'release-decide' => $this->sendDecision($pending['id'], $pending['value']),
-            'release-clear' => $this->clearRelease($pending['id']),
-            default => null,
-        };
     }
 
     private function clearRelease(string $id): void

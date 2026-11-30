@@ -12,6 +12,19 @@ from harness.wire import run_fixture, sha
 C = "client"
 
 
+@case(C, "routing", "unknown-route-vs-missing-record")
+def _(ctx):
+    c = owner(ctx)
+    for path in ("no-such-route", "conversations/no-such/unknown",
+                 "projects/no-such/backlog/no-such/unknown"):
+        answer = c.call("GET", path)
+        refused(ctx, answer, 404, "unknown_route", path)
+        ctx.expect(answer.json.get("detail") == "no such route", "unknown route detail", answer)
+    answer = c.call("GET", "jobs/no-such-job")
+    refused(ctx, answer, 404, "not_found", "missing job")
+    ctx.expect(answer.json.get("detail") == "no such job", "missing job detail", answer)
+
+
 @case(C, "catalog", "models-listed")
 def models_list(ctx):
     """Usable executor templates from the gateway, labelled, with a default."""
@@ -245,13 +258,15 @@ def accept(ctx, node, job_id):
     ctx.expect(a.status == 200, "node accept", a)
 
 
-def finish(ctx, node, job_id, run_id=None, files=None, row_fields=None):
+def finish(ctx, node, job_id, run_id=None, files=None, row_fields=None, usage_source=None):
     """The node reports a run and the job's end, as spool-send would. Returns the run fixture."""
     run_id = run_id or "%s-run" % ctx.serial_tag()
     run = run_fixture(run_id, overrides=files)
     if row_fields:
         run["row_line"] = json.dumps({**json.loads(run["row_line"]), **row_fields})
         run["envelope"]["row_sha256"] = sha(run["row_line"])
+    if usage_source is not None:
+        run["envelope"]["usage"]["source"].update(usage_source)
     for data in run["files"].values():
         ctx.expect(node.call("PUT", "objects/" + sha(data), raw=data).status == 200, "PUT objects")
     a = node.call("POST", "envelopes", body={"envelope": run["envelope"], "row_line": run["row_line"]})
@@ -623,6 +638,20 @@ def _(ctx):
                "model_switch_may_help": False, "retryable": False, "detail": "The frozen task check returned 1"},
                "task check failure cannot benefit from a model switch", check_job)
 
+    got_idle = submitted(ctx, c, n)
+    idle_id = got_idle["jobs"][0]["job_id"]
+    accept(ctx, n, idle_id)
+    said = "agent's last message: Blocked: the repository is read-only"
+    row_idle = json.dumps({"state": "error", "director_job": idle_id, "stop": "no_changes", "reason": said})
+    env_idle = {"envelope_version": 1, "event_id": "job_terminal:" + idle_id, "job_id": idle_id,
+                "files": [], "envelope_sha256": sha(b""), "row_sha256": sha(row_idle)}
+    ctx.expect(n.call("POST", "envelopes", body={"envelope": env_idle, "row_line": row_idle}).json["status"] == "acked",
+               "idle writer acked")
+    idle_job = c.call("GET", "jobs/" + idle_id).json
+    ctx.expect(idle_job["failure"] == {"code": "no_changes", "message": "the agent made no changes",
+               "model_switch_may_help": True, "retryable": True, "detail": said},
+               "a writer that changed nothing is a retryable failure quoting the agent", idle_job)
+
     # a done job keeps error null
     got3 = submitted(ctx, c, n)
     j3 = got3["jobs"][0]["job_id"]
@@ -851,10 +880,10 @@ def _(ctx):
                and device_me["credential_id"] == actor.credential_id, "a paired device acts for the owner", device_me)
     ctx.expect(device_me["member"] == local_me["member"] and local_me["member"]["id"]
                and local_me["member"]["display_name"] == "Owner", "the device resolves the bootstrap member", device_me)
-    ctx.expect(set(local_me["capabilities"]) == set(device_me["capabilities"]) | {"land"}
-               and "land" not in device_me["capabilities"]
-               and {"read_work", "manage_source_budgets", "manage_director_budgets"} <= set(device_me["capabilities"]),
-               "only the host-local owner advertises land", local_me)
+    ctx.expect(set(local_me["capabilities"]) == set(device_me["capabilities"])
+               and {"read_work", "manage_source_budgets", "manage_director_budgets", "land"}
+               <= set(device_me["capabilities"]),
+               "local and paired owners advertise the same capabilities", device_me)
     issued = actor.call("POST", "pairings", body={"name": "second-device"})
     ctx.expect(issued.status == 200, "device issues a pairing code")
     pending = actor.call("GET", "credentials").json["pairings"]
@@ -864,6 +893,9 @@ def _(ctx):
                "pending pairing is attributed without exposing its code", audit)
     paired = wire.request(ctx.target.url, "POST", "/api/v1/pair", body={"code": issued.json["code"]})
     ctx.expect(paired.status == 200, "the code works for a second device")
+    status = wire.request(ctx.target.url, "GET", "/api/v1/nodes/me/status")
+    ctx.expect(paired.json.get("installation") == status.header("contextstack-installation"),
+               "the pairing names the installation that issued the credential")
     d = Client(ctx.target, paired.json["token"], paired.json["credential_id"])
     self_revoke = actor.call("DELETE", "credentials/" + actor.credential_id)
     refused(ctx, self_revoke, 409, "self_revoke", "device cannot revoke itself")
@@ -946,7 +978,7 @@ def _(ctx):
                and identity["conversation_id"] == conv["conversation_id"],
                "lead resolves the sponsor and retains its conversation binding", identity)
     ctx.expect(set(identity["capabilities"]) == {
-        "read_work", "start_work", "control_work", "decide_run", "edit_backlog", "edit_decision_log"},
+        "read_work", "start_work", "control_work", "decide_run", "edit_backlog", "edit_decision_log", "land"},
         "lead advertises scoped work operations", identity)
     credentials = o.call("GET", "credentials").json["credentials"]
     record = next(x for x in credentials if x["id"] == l.credential_id)
@@ -1449,6 +1481,41 @@ def intents_lane_flag(ctx):
                "lanes=1 returns exactly lane:true intents", (laned, listed))
 
 
+@case(C, "work", "task-list-filters")
+def task_list_filters(ctx):
+    """Intent filters run before the limit, and the run list accepts a subset of IDs."""
+    n, c = ctx.node2(), owner(ctx)
+    first = submitted(ctx, c, n)
+    second = submitted(ctx, c, n)
+    third = submitted(ctx, c, n)
+    jid = third["jobs"][0]["job_id"]
+    accept(ctx, n, jid)
+    latest_run = finish(ctx, n, jid, run_id=ctx.serial_tag() + "-latest")["envelope"]["run_id"]
+    query = "intents?node=" + n.name + "&active=1&order=latest_job&limit=1"
+    listed = c.call("GET", query).json
+    ctx.expect([i["intent_id"] for i in listed["intents"]] == [second["intent"]["intent_id"]],
+               "active filter before limit skips the newest ended intent", listed)
+
+    jid = first["jobs"][0]["job_id"]
+    accept(ctx, n, jid)
+    run = finish(ctx, n, jid, run_id=ctx.serial_tag() + "-first")["envelope"]["run_id"]
+    iid = first["intent"]["intent_id"]
+    added = c.call("POST", "intents/%s/jobs" % iid, body=c.intent(n.name), key=new_key())
+    ctx.expect(added.status == 201, "an older intent can gain a newer job", added)
+    listed = c.call("GET", query).json
+    ctx.expect([i["intent_id"] for i in listed["intents"]] == [iid]
+               and {j["state"] for j in listed["jobs"]} == {"offered", "done"},
+               "newest job orders intents and active listings retain ended attempts", listed)
+
+    listed = c.call("GET", "runs?node=" + n.name + "&ids=" + run + ",missing").json
+    ctx.expect([r["run_id"] for r in listed["runs"]] == [run] and "usage" in listed["runs"][0],
+               "only the requested run is returned with its usage", (listed, latest_run))
+    listed = c.call("GET", "runs?node=missing&ids=" + run).json
+    ctx.expect(listed == {"runs": []}, "run ID filter combines with node", listed)
+    listed = c.call("GET", "runs?ids=").json
+    ctx.expect(listed == {"runs": []}, "empty IDs return no runs", listed)
+
+
 @case(C, "conversation", "conversation-archive-delete")
 def conversation_archive_delete(ctx):
     from cases.conversations import created, post, reply
@@ -1526,6 +1593,8 @@ def builtin_lane(ctx):
             continue
         intent, job = a.json["intent"], a.json["jobs"][0]
         prefix = "jobs/%s/files/" % job["job_id"]
+        ctx.expect(intent["meta"]["writes"] == ("false" if agent == "reviewer" else "true"),
+                   "built-in intent records whether its agent writes", intent)
         get = lambda path: c.call("GET", prefix + path).body.decode()
         spec = get("spec.yaml")
         model, turns, seconds = ("cursor-codex", 150, 1800) if agent == "reviewer" else ("cursor-sol", 300, 3600)

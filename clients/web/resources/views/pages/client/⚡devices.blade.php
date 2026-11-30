@@ -9,6 +9,7 @@ use App\Client\Exceptions\DirectorUnavailable;
 use App\Client\Exceptions\NotConnected;
 use App\Client\Identity;
 use App\Client\MemberNames;
+use App\Client\RecordActions;
 use App\Client\TailscaleAddress;
 use Flux\Flux;
 use Livewire\Attributes\Layout;
@@ -20,8 +21,9 @@ use Livewire\Component;
  * Devices paired with this Director (CLIENT-API.md §2): issue a one-time pairing code for a phone, iPad or another
  * computer, list the paired devices, and revoke one. Every member pairs and revokes their own devices; the Director
  * also lists an owner's or admin's view of other members' devices (manage_member_devices), each with its member and
- * role. A lead's credential gets 403 owner_only, and the page says so. This device never revokes itself here (the
- * Director refuses with 409 self_revoke): Settings forgets it. The QR shows the Director's own `contextstack://pair`
+ * role. A lead's credential gets 403 owner_only, and the page says so. Revoke shows, and is sent, only for a credential
+ * whose `actions.revoke` is true; the Director makes it false for revoked credentials, the protected host credential
+ * and this device's own (Settings forgets this device). The QR shows the Director's own `contextstack://pair`
  * link: from the owner's advertised URL when set, else from the address this desktop sends (AdvertisedUrl).
  */
 new #[Layout('layouts::client')] #[Title('Devices')] class extends Component
@@ -102,7 +104,8 @@ new #[Layout('layouts::client')] #[Title('Devices')] class extends Component
     {
         $this->problem = '';
 
-        if ($id === $this->self || ! in_array($id, array_column($this->devices, 'id'), true)) {
+        $device = collect($this->devices)->firstWhere('id', $id);
+        if (! RecordActions::allows($device, 'revoke')) {
             return;
         }
 
@@ -254,16 +257,20 @@ new #[Layout('layouts::client')] #[Title('Devices')] class extends Component
                                 @endif
                             </div>
                         </div>
-                        @if ($device['id'] === $self)
-                            <flux:badge size="sm" data-test="this-device">{{ __('This device') }}</flux:badge>
-                        @elseif (! empty($device['revoked_at']))
-                            <flux:badge size="sm">{{ __('Revoked') }}</flux:badge>
-                        @else
-                            <flux:button size="sm" variant="danger" wire:click="revoke('{{ $device['id'] }}')"
-                                wire:confirm="{{ __('Revoke :name? It will no longer reach the Director until it is paired again.', ['name' => $device['name'] ?? $device['id']]) }}">
-                                {{ __('Revoke') }}
-                            </flux:button>
-                        @endif
+                        <div class="flex shrink-0 items-center gap-2">
+                            @if ($device['id'] === $self)
+                                <flux:badge size="sm" data-test="this-device">{{ __('This device') }}</flux:badge>
+                            @endif
+                            @if (! empty($device['revoked_at']))
+                                <flux:badge size="sm">{{ __('Revoked') }}</flux:badge>
+                            @endif
+                            @allowed($device, 'revoke')
+                                <flux:button size="sm" variant="danger" wire:click="revoke('{{ $device['id'] }}')" data-test="revoke"
+                                    wire:confirm="{{ __('Revoke :name? It will no longer reach the Director until it is paired again.', ['name' => $device['name'] ?? $device['id']]) }}">
+                                    {{ __('Revoke') }}
+                                </flux:button>
+                            @endallowed
+                        </div>
                     </div>
                 @empty
                     <flux:text>{{ __('No devices are paired yet.') }}</flux:text>

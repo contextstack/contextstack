@@ -13,13 +13,13 @@ from urllib.parse import parse_qs, urlsplit
 
 from cases.budgets import project
 from cases.client import accept, finish, lead, owner, submitted
-from cases.conversations import create_body, created, post, thread, turn
+from cases.conversations import TINY, converse_until_summary, create_body, created, post, reply, thread, turn
 from cases.decision_log import CONTENT
 from cases.protocol2 import create_schedule
 from harness.client import Client, new_key
 from harness.run import case
 from harness.targets import RustTarget
-from harness.wire import request
+from harness.wire import H_INSTALLATION, H_PROTOCOL, request
 
 
 def device(ctx, role):
@@ -40,7 +40,7 @@ def effective_role_settings(ctx):
     expected = set()
     role_additions = {
         "viewer": "read_work manage_own_devices read_member_directory rename_self",
-        "member": "start_work control_work decide_run edit_backlog edit_decision_log sponsor_lead",
+        "member": "start_work control_work decide_run edit_backlog edit_decision_log sponsor_lead land",
         "admin": "approve_action read_source_budgets manage_director_budgets edit_projects manage_schedules manage_members manage_member_devices",
         "owner": "manage_source_budgets manage_org_settings",
     }
@@ -54,9 +54,94 @@ def effective_role_settings(ctx):
         ctx.expect(denied.status == (200 if role == "owner" else 403), "settings are owner-only", denied)
         if role != "owner":
             ctx.expect(local.call("GET", "lead-node").body == before, "refusal preserves settings")
-    ctx.expect(set(local.call("GET", "me").json["capabilities"]) == expected | {"land"},
+    ctx.expect(set(local.call("GET", "me").json["capabilities"]) == expected,
                "full local owner capabilities")
     ctx.expect(local.call("PUT", "lead-node", body={"node": node.name}).status == 200, "owner can edit")
+
+
+@case("client", "policy", "node-token-rotation", ("rust",))
+def node_token_rotation(ctx):
+    node = ctx.node2()
+    local = owner(ctx)
+    paired_owner = device(ctx, "owner")
+    path = "nodes/" + node.name
+    rotate = path + "/rotate-token"
+    for role in ("admin", "member"):
+        ctx.expect(device(ctx, role).call("POST", rotate).status == 403,
+                   f"{role} cannot rotate a node token")
+    initial, _ = node.work(wait=0)
+    ctx.expect(initial.status == 200, "original token authenticates")
+    before = local.call("GET", path).json
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        held = pool.submit(node.work, after=initial.json["cursor"], wait=5)
+        deadline = time.monotonic() + 3
+        while not local.call("GET", path).json["listening"]:
+            ctx.expect(time.monotonic() < deadline, "original token opens a work poll")
+            time.sleep(0.05)
+        issued = paired_owner.call("POST", rotate)
+        ctx.expect(held.result()[0].status == 200, "issuing a pending token preserves the drain poll")
+    ctx.expect(issued.status == 200 and issued.header("cache-control") == "no-store",
+               "owner receives an uncached token")
+    payload = issued.json
+    ctx.expect(set(payload) == {"node", "token", "installation"}
+               and payload["node"] == node.name and payload["installation"] == node.installation,
+               "response matches registration")
+    after = local.call("GET", path).json
+    ctx.expect(after["revision"] > before["revision"] and "token" not in after,
+               "rotation advances the node revision and the token is only available in the response")
+    replacement = payload["token"]
+    seen = node.call("GET", "status")
+    probed = node.call("GET", "status", token=replacement)
+    ctx.expect(probed.status == 200 and probed.json["last_seen_at"] == seen.json["last_seen_at"],
+               "the read-only probe accepts a pending token without noting a contact")
+    ctx.expect(node.call("GET", "jobs", token=replacement,
+                         headers=node.headers(**{H_INSTALLATION: "wrong-installation"})).status == 421,
+               "a pending token with the wrong installation is refused")
+    ctx.expect(node.call("GET", "jobs", token=replacement,
+                         headers=node.headers(**{H_PROTOCOL: "999"})).status == 426,
+               "a pending token with an unsupported protocol is refused")
+    ctx.expect(node.call("GET", "jobs").status == 200, "original token still works if activation refuses")
+    ctx.expect(node.call("GET", "jobs", token=payload["token"]).status == 200,
+               "rotated token authenticates")
+    ctx.expect(node.call("GET", "jobs").status == 401, "first use of the replacement retires the original")
+    cli = ctx.target.admin("node", "rotate", node.name)
+    ctx.expect(set(cli) == {"node", "token", "installation"}
+               and cli["node"] == node.name and cli["installation"] == node.installation,
+               "CLI response matches registration")
+    retry = ctx.target.admin("node", "rotate", node.name)
+    ctx.expect(node.call("GET", "jobs", token=cli["token"]).status == 401,
+               "retry replaces only the pending token")
+    ctx.expect(node.call("GET", "jobs", token=payload["token"]).status == 200
+               and node.call("GET", "jobs", token=retry["token"]).status == 200
+               and node.call("GET", "jobs", token=payload["token"]).status == 401,
+               "CLI rotation retires the API-issued token on first use")
+    ctx.target.admin("node", "revoke", node.name)
+    ctx.expect(paired_owner.call("POST", rotate).status == 404, "revoked node cannot rotate")
+    ctx.expect(paired_owner.call("POST", "nodes/missing/rotate-token").status == 404,
+               "missing node cannot rotate")
+
+
+@case("client", "policy", "node-token-immediate-rotation", ("rust",))
+def node_token_immediate_rotation(ctx):
+    node = ctx.node2()
+    rotate = "nodes/" + node.name + "/rotate-token"
+    paired_owner = device(ctx, "owner")
+    pending = paired_owner.call("POST", rotate, body={"immediate": False}).json["token"]
+    ctx.expect(device(ctx, "admin").call("POST", rotate, body={"immediate": True}).status == 403,
+               "immediate mode is owner-only")
+    ctx.expect(paired_owner.call("POST", rotate, body={"immediate": "true"}).status == 400,
+               "immediate must be a boolean")
+    ctx.expect(node.call("GET", "jobs").status == 200, "active token survives routine rotation")
+    issued = paired_owner.call("POST", rotate, body={"immediate": True})
+    ctx.expect(issued.status == 200 and issued.header("cache-control") == "no-store",
+               "owner receives an uncached replacement")
+    ctx.expect(node.call("GET", "jobs").status == 401, "old active token is refused before first use")
+    ctx.expect(node.call("GET", "jobs", token=pending).status == 401, "pending token is superseded")
+    active = issued.json["token"]
+    ctx.expect(node.call("GET", "jobs", token=active).status == 200, "replacement authenticates")
+    cli = ctx.target.admin("node", "rotate", node.name, "--immediate")
+    ctx.expect(node.call("GET", "jobs", token=active).status == 401, "CLI also retires the active token immediately")
+    ctx.expect(node.call("GET", "jobs", token=cli["token"]).status == 200, "CLI replacement authenticates")
 
 
 @case("client", "policy", "work-ownership-and-reconnect", ("rust",))
@@ -72,7 +157,7 @@ def work_ownership_and_reconnect(ctx):
     for actor in (other, viewer):
         actual = actor.call("GET", path + "/thread").json
         ctx.expect(actual == {**before, "conversation": {**before["conversation"],
-                   "actions": {"control": False, "adopt": False, "archive": False}}}, "org-wide thread reads")
+                   "actions": dict.fromkeys(before["conversation"]["actions"], False)}}, "org-wide thread reads")
         ctx.expect(actor.call("POST", path + "/turns", body=body, key=key).status == 403,
                    "other members cannot drive the thread")
         ctx.expect(actor.call("POST", path + "/archive", key=new_key()).status == 403,
@@ -95,7 +180,7 @@ def work_ownership_and_reconnect(ctx):
     ctx.expect(lead_ids() == before_mint, "mint refusals leave credentials unchanged")
     token = Client(ctx.target, minted.json["token"], minted.json["credential_id"])
     ctx.expect(set(token.call("GET", "me").json["capabilities"]) ==
-               set("read_work start_work control_work decide_run edit_backlog edit_decision_log".split()),
+               set("read_work start_work control_work decide_run edit_backlog edit_decision_log land".split()),
                "full member-sponsored lead capabilities")
     ctx.expect(other.call("DELETE", "credentials/" + token.credential_id).status == 404, "foreign lead revoke")
     ctx.expect(member.call("DELETE", "credentials/" + token.credential_id).status == 200, "minter revokes own lead")
@@ -186,7 +271,7 @@ def project_budget_and_approval_authority(ctx):
     admin, other, member, viewer = (device(ctx, role) for role in ("admin", "admin", "member", "viewer"))
     ctx.expect("land" in local.call("GET", "me").json["capabilities"], "host owner can land")
     paired_owner = device(ctx, "owner")
-    ctx.expect("land" not in paired_owner.call("GET", "me").json["capabilities"], "paired owner cannot land")
+    ctx.expect("land" in paired_owner.call("GET", "me").json["capabilities"], "paired owner can request a land")
     before = local.call("GET", "source-budgets").body
     ctx.expect(admin.call("GET", "source-budgets").body == before, "admin can read source budgets")
     ctx.expect(member.call("GET", "source-budgets").status == 403, "member cannot read source budgets")
@@ -661,9 +746,9 @@ def owner_corrections_and_pairing_reset(ctx):
     ctx.expect(failures() is None, "owner pairing resets failure count")
 
 
-@case("client", "policy", "paired-device-cannot-land-via-mcp", ("rust",))
-def paired_device_cannot_land_via_mcp(ctx):
-    """A paired owner has run-decision authority without access to the host land tool."""
+@case("client", "policy", "paired-device-land-via-mcp-reaches-director", ("rust",))
+def paired_device_land_via_mcp_reaches_director(ctx):
+    """A paired CLI's land_task goes to the Director, which decides; cs mcp has no client-side capability gate."""
     actor = device(ctx, "owner")
     credential = ctx.target.tmp / "policy-paired-credential"
     credential.write_text(actor.token)
@@ -677,8 +762,10 @@ def paired_device_cannot_land_via_mcp(ctx):
     )
     ctx.expect(result.returncode == 0, "MCP answers", result.stderr)
     answer = json.loads(result.stdout)["result"]
-    ctx.expect(answer["isError"] and "host owner credential" in answer["content"][0]["text"],
-               "paired owner stops at the capability check", answer)
+    text = answer["content"][0]["text"]
+    ctx.expect("host owner credential" not in text, "no client-side capability gate", answer)
+    ctx.expect(answer["isError"] and "no finished lane job found" in text,
+               "the request reached the Director, which found no lane job for this fixture", answer)
 
 
 @case("client", "policy", "member-invite", ("rust",))
@@ -1508,8 +1595,10 @@ def teams_enrollment_origin_and_directory(ctx):
                    "role choices match the credential")
     directory = viewer.call("GET", "members/directory")
     member_id = member.call("GET", "me").json["member"]["id"]
-    ctx.expect(directory.status == 200 and {"id": member_id, "display_name": "member",
-               "role": "member", "active": True} in directory.json, "viewer reads directory", directory)
+    entry = next((row for row in directory.json if row["id"] == member_id), {})
+    ctx.expect(directory.status == 200 and entry.get("display_name") == "member"
+               and entry.get("role") == "member" and entry.get("active") is True,
+               "viewer reads directory", directory)
     ctx.expect(hosted.call("GET", "members/directory").status == 403, "lead cannot read the directory")
     viewer_id = viewer.call("GET", "me").json["member"]["id"]
     admin_id = admin.call("GET", "me").json["member"]["id"]
@@ -1562,8 +1651,9 @@ def teams_enrollment_origin_and_directory(ctx):
                    "malformed loopback override refused")
     invites = local.call("GET", "invites").json["invites"]
     row = next(row for row in invites if row["display_name"] == "Invite Test")
-    ctx.expect(set(row) == {"id", "member_id", "display_name", "role", "status", "expires_at", "issued_by"}
-               and row["status"] == "pending", "invite inventory has the documented shape")
+    ctx.expect(set(row) == {"id", "member_id", "display_name", "role", "status", "expires_at", "issued_by", "actions"}
+               and row["status"] == "pending" and row["actions"] == {"revoke": True},
+               "invite inventory has the documented shape")
 
 
 @case("client", "policy", "teams-record-actions")
@@ -1646,3 +1736,264 @@ def teams_record_actions(ctx):
         check(actor, conv["actions"], "archive", "POST", cpath + "/archive", {}, 200)
         actor_id = actor.call("GET", "me").json["member"]["id"]
         check(actor, conv["actions"], "adopt", "PATCH", cpath, {"sponsor_member_id": actor_id}, 200)
+
+def action_roles(ctx):
+    local, node = owner(ctx), ctx.node2()
+    admin, member, other, viewer = (device(ctx, role) for role in ("admin", "member", "member", "viewer"))
+    for actor in (local, admin, member, other, viewer, None):
+        pid = project(ctx, local, "Record permissions")["project_id"]
+        conversation = created(ctx, member, node, TINY, project_id=pid)
+        hosted = lead(ctx, member, conversation)
+        yield local, node, member, actor or hosted, hosted, conversation, pid
+
+
+def matches_action(ctx, actor, flags, action, method, path, success, **body):
+    result = actor.call(method, path, body=body, key=new_key(),
+                        headers={"X-ContextStack-Invite-Origin": actor.target.url})
+    ctx.expect(result.status in (success, 403), f"{method} {path} succeeds or is denied", result.status)
+    ctx.expect(flags[action] is (result.status == success), f"{action} agrees with {method} {path}", result.status)
+    return result
+
+
+@case("director", "policy", "record-actions-backlog", ("rust",))
+def record_actions_backlog(ctx):
+    from cases.backlog import add
+
+    for _, _, member, actor, _, _, pid in action_roles(ctx):
+        path = f"projects/{pid}/backlog"
+        member_id = member.call("GET", "me").json["member"]["id"]
+        item = add(ctx, member, path, "Assigned blocker", status="blocked",
+                   blocked_on=[{"kind": "owner", "ref": member_id}],
+                   needs_you={"options": [{"id": "yes", "label": "Yes"}]})
+        item_id = item["item_id"]
+        record = lambda: next(row for row in actor.call("GET", path).json["items"] if row["item_id"] == item_id)
+        row = record()
+        update = f"{path}/{item_id}/update"
+        matches_action(ctx, actor, row["actions"], "edit", "POST", update, 200,
+                       revision=row["revision"], title="Edited")
+        row = record()
+        matches_action(ctx, actor, row["actions"], "answer", "POST", f"{path}/{item_id}/answer", 200,
+                       revision=row["revision"], choice="yes")
+        for action, status in (("start", "now"), ("done", "done"), ("reopen", "next"), ("drop", "dropped")):
+            item = add(ctx, member, path, f"Blocked item for {action}", status="blocked",
+                       blocked_on=[{"kind": "owner", "ref": member_id}])
+            item_id = item["item_id"]
+            row = record()
+            ctx.expect(set(row["actions"]) == {"edit", "answer", "start", "done", "reopen", "drop"},
+                       "backlog projects individual transitions", row["actions"])
+            matches_action(ctx, actor, row["actions"], action, "POST", f"{path}/{item_id}/update", 200,
+                           revision=row["revision"], status=status)
+
+
+@case("director", "policy", "record-actions-conversation", ("rust",))
+def record_actions_conversation(ctx):
+    for local, node, member, actor, hosted, conversation, _ in action_roles(ctx):
+        cid = conversation["conversation_id"]
+        path = f"conversations/{cid}"
+        target = created(ctx, member, node)["conversation_id"]
+        pair = {"from_conversation": cid, "to_conversation": target}
+        ctx.expect(local.call("PUT", "peer-message-allowlist", body={"pairs": [pair]}, key=new_key()).status == 200,
+                   "configure a brief recipient")
+        flags = actor.call("GET", path).json["conversation"]["actions"]
+        matches_action(ctx, actor, flags, "set_budget", "PUT", path + "/budget", 200, usd=5)
+        matches_action(ctx, actor, flags, "set_budget", "DELETE", path + "/budget", 200)
+        matches_action(ctx, actor, flags, "brief", "POST", path + "/peer-messages", 201, to=target, text="Brief")
+        _, _ = converse_until_summary(ctx, member, node, conversation)
+        summary = thread(member, conversation)["summaries"][-1]
+        reply(ctx, node, summary["job_id"], "Summary")
+        matches_action(ctx, actor, flags, "regenerate_summary", "POST",
+                       f"{path}/summaries/{summary['summary_id']}/redo", 202)
+        for action in ("post", "retry"):
+            matches_action(ctx, actor, flags, action, "POST", path + "/turns", 201, message="Post or resend")
+
+        idle = created(ctx, member, node)
+        delete_actor = lead(ctx, member, idle) if actor is hosted else actor
+        path = "conversations/" + idle["conversation_id"]
+        flags = delete_actor.call("GET", path).json["conversation"]["actions"]
+        matches_action(ctx, delete_actor, flags, "delete", "DELETE", path, 200)
+
+
+@case("director", "policy", "record-actions-intent", ("rust",))
+def record_actions_intent(ctx):
+    for _, node, member, actor, hosted, conversation, pid in action_roles(ctx):
+        first = post(ctx, member, conversation, "Create originating turn")
+        origin = {"kind": "conversation_turn", "conversation_id": conversation["conversation_id"],
+                  "turn_id": first["turn_id"]}
+        made = submitted(ctx, hosted, node, origin=origin, project_id=pid)
+        iid = made["intent"]["intent_id"]
+        jid = made["jobs"][0]["job_id"]
+        flags = actor.call("GET", f"intents/{iid}").json["intent"]["actions"]
+        matches_action(ctx, actor, flags, "run_again", "POST", "intents", 201,
+                       **actor.intent(node.name, files=None, from_job=jid, project_id=pid))
+
+
+@case("director", "policy", "record-actions-decision-log", ("rust",))
+def record_actions_decision_log(ctx):
+    for _, _, member, actor, _, _, pid in action_roles(ctx):
+        path = f"projects/{pid}/decision_log"
+        entry = member.call("POST", path, body=CONTENT, key=new_key()).json["entry"]
+        entry_id = entry["entry_id"]
+        row, = actor.call("GET", path).json["entries"]
+        matches_action(ctx, actor, row["actions"], "edit", "POST", f"{path}/{entry_id}/revise", 200,
+                       revision=row["revision"], why="Updated reason")
+
+
+@case("director", "policy", "record-actions-project", ("rust",))
+def record_actions_project(ctx):
+    for _, _, _, actor, hosted, _, pid in action_roles(ctx):
+        path = f"projects/{pid}"
+        read = actor.call("GET", path)
+        flags = {"set_budget": False} if actor is hosted else read.json["project"]["actions"]
+        matches_action(ctx, actor, flags, "set_budget", "PUT", path + "/budget", 200, usd=5)
+        matches_action(ctx, actor, flags, "set_budget", "DELETE", path + "/budget", 200)
+        if actor is hosted:
+            ctx.expect(read.status == 403, "lead has no project projection")
+            result = actor.call("PUT", path + "/heartbeat", body={"interval_seconds": None}, key=new_key())
+            ctx.expect(result.status == 200, "lead can manage its own heartbeat", result)
+        else:
+            matches_action(ctx, actor, flags, "heartbeat", "PUT", path + "/heartbeat", 200, interval_seconds=None)
+
+
+@case("director", "policy", "record-actions-schedule", ("rust",))
+def record_actions_schedule(ctx):
+    for local, node, member, actor, hosted, _, _ in action_roles(ctx):
+        schedule = create_schedule(ctx, node, local)
+        path = "schedules/" + schedule["schedule_key"]
+        member_id = member.call("GET", "me").json["member"]["id"]
+        replacement_id = device(ctx, "member").call("GET", "me").json["member"]["id"]
+        key = schedule["schedule_key"]
+        read = lambda: actor.call("GET", path).json["schedule"]["actions"]
+        flags = {"reassign": False} if actor is hosted else read()
+        matches_action(ctx, actor, flags, "reassign", "PATCH", path, 200, responsible_member_id=member_id)
+        # Compare both owner- and member-responsible schedules for the admin hierarchy.
+        with sqlite3.connect(ctx.target.data / "director.sqlite") as db:
+            db.execute("UPDATE schedules SET responsible_member_id=? WHERE schedule_key=?", (member_id, key))
+        flags = {"reassign": False} if actor is hosted else read()
+        matches_action(ctx, actor, flags, "reassign", "PATCH", path, 200, responsible_member_id=replacement_id)
+
+
+@case("director", "policy", "record-actions-member-roles", ("rust",))
+def record_actions_member_roles(ctx):
+    local, admin = owner(ctx), device(ctx, "admin")
+    for actor in (local, admin):
+        for role in ("owner", "admin", "member", "viewer"):
+            invite = local.call("POST", "invites", body={"display_name": role, "role": "member"},
+                                headers={"X-ContextStack-Invite-Origin": local.target.url})
+            ctx.expect(invite.status == 201, "pending member created", invite.status)
+            target = invite.json["member_id"]
+            row = next(row for row in actor.call("GET", "members").json["members"] if row["id"] == target)
+            directory = next(row for row in actor.call("GET", "members/directory").json if row["id"] == target)
+            result = actor.call("PATCH", f"members/{target}", body={"role": role}, key=new_key())
+            ctx.expect(result.status in (200, 403, 409), "role set or rejected", result.status)
+            ctx.expect((role in row["assignable_roles"]) is (result.status == 200),
+                       f"pending member role {role} agrees with PATCH", result.status)
+            ctx.expect(row["assignable_roles"] == directory["assignable_roles"]
+                       and row["actions"]["set_role"] is bool(row["assignable_roles"]),
+                       "member projections agree", row)
+
+
+@case("director", "policy", "record-actions-members", ("rust",))
+def record_actions_members(ctx):
+    local = owner(ctx)
+    admin, member, other, viewer = (device(ctx, role) for role in ("admin", "member", "member", "viewer"))
+    hosted = lead(ctx, member, created(ctx, member, ctx.node2()))
+    ctx.expect(hosted.call("GET", "members/directory").status == 403, "lead has no member projection")
+    for actor in (local, admin, member, viewer, hosted):
+        own = actor.call("GET", "me").json["member"]["id"]
+        foreign = other.call("GET", "me").json["member"]["id"]
+        rows = actor.call("GET", "members/directory")
+        directory = {row["id"]: row["actions"] for row in rows.json} if rows.status == 200 else {}
+        for target in (own, foreign):
+            flags = directory.get(target, dict.fromkeys(("rename", "recovery_codes", "set_role", "disable"), False))
+            path = f"members/{target}"
+            renamed = matches_action(ctx, actor, flags, "rename", "PATCH", path, 200, display_name="Updated")
+            if renamed.status == 200:
+                ctx.expect(renamed.json["member"]["actions"] == flags, "rename response projects member actions")
+            matches_action(ctx, actor, flags, "recovery_codes", "POST", "pairings", 200,
+                           name="recovery", member_id=target)
+        for status, action, method, path, payload, success in (
+            ("active", "set_role", "PATCH", "members/{id}", {"role": "viewer"}, 200),
+            ("active", "disable", "PATCH", "members/{id}", {"status": "disabled"}, 200),
+            ("disabled", "reactivate", "PATCH", "members/{id}", {"status": "active"}, 200),
+            ("pending", "reissue", "POST", "invites", {}, 201),
+        ):
+            invite = local.call("POST", "invites", body={"display_name": action, "role": "member"},
+                                headers={"X-ContextStack-Invite-Origin": local.target.url})
+            ctx.expect(invite.status == 201, "fixture invite issued", invite.status)
+            target = invite.json["member_id"]
+            with sqlite3.connect(ctx.target.data / "director.sqlite") as db:
+                db.execute("UPDATE members SET status = ? WHERE id = ?", (status, target))
+            rows = actor.call("GET", "members/directory")
+            flags = next(row["actions"] for row in rows.json if row["id"] == target) if rows.status == 200 else {action: False}
+            if actor in (local, admin):
+                listed = actor.call("GET", "members").json["members"]
+                ctx.expect(next(row["actions"] for row in listed if row["id"] == target) == flags,
+                           "member list and directory agree")
+            matches_action(ctx, actor, flags, action, method, path.format(id=target), success,
+                           **(payload if action != "reissue" else {"member_id": target}))
+
+
+@case("director", "policy", "record-actions-invites", ("rust",))
+def record_actions_invites(ctx):
+    local = owner(ctx)
+    admin, member, viewer = (device(ctx, role) for role in ("admin", "member", "viewer"))
+    # An admin-sponsored lead still lacks membership management.
+    hosted = lead(ctx, admin, created(ctx, admin, ctx.node2()))
+    for actor, can_list in ((local, True), (admin, True), (member, False), (viewer, False), (hosted, False)):
+        for role, expired in (("member", False), ("member", True), ("admin", False)):
+            issued = local.call("POST", "invites", body={"display_name": "Invite", "role": role},
+                                headers={"X-ContextStack-Invite-Origin": local.target.url})
+            ctx.expect(issued.status == 201, "fixture invite issued", issued.status)
+            invite_id = issued.json["id"]
+            if expired:
+                with sqlite3.connect(ctx.target.data / "director.sqlite") as db:
+                    db.execute("UPDATE invites SET expires_at='2000' WHERE id=?", (invite_id,))
+            inventory = actor.call("GET", "invites")
+            ctx.expect(inventory.status == (200 if can_list else 403), "invite inventory access", inventory)
+            rows = {row["id"]: row for row in inventory.json["invites"]} if can_list else {}
+            can_revoke = can_list and (actor is local or role == "member")
+            ctx.expect((invite_id in rows) is can_revoke, "invite inventory respects role hierarchy")
+            if invite_id in rows:
+                ctx.expect(rows[invite_id]["status"] == ("expired" if expired else "pending"), "invite status")
+            flags = rows[invite_id]["actions"] if invite_id in rows else {"revoke": False}
+            path = f"invites/{invite_id}"
+            result = actor.call("DELETE", path, key=new_key())
+            ctx.expect(result.status == (200 if can_revoke else 403), "invite revoke access", result)
+            ctx.expect(set(flags) == {"revoke"} and flags["revoke"] is (result.status == 200),
+                       "invite action agrees with route", result)
+            if can_revoke:
+                row = next(row for row in actor.call("GET", "invites").json["invites"] if row["id"] == invite_id)
+                ctx.expect(row["status"] == "revoked" and row["actions"] == {"revoke": False},
+                           "revoked invite loses its action")
+                ctx.expect(actor.call("DELETE", path, key=new_key()).status == 409, "fresh revoke is refused")
+
+
+@case("director", "policy", "record-actions-devices", ("rust",))
+def record_actions_devices(ctx):
+    local = owner(ctx)
+    admin, member, viewer = (device(ctx, role) for role in ("admin", "member", "viewer"))
+    hosted = lead(ctx, member, created(ctx, member, ctx.node2()))
+    def spare(issuer):
+        pairing = issuer.call("POST", "pairings", body={"name": "spare"},
+                              headers={"X-ContextStack-Invite-Origin": issuer.target.url})
+        ctx.expect(pairing.status == 200, "fixture pairing issued", pairing.status)
+        accepted = request(ctx.target.url, "POST", "/api/v1/pair", body={"code": pairing.json["code"]})
+        ctx.expect(accepted.status == 200, "fixture pairing accepted", accepted.status)
+        return accepted.json["credential_id"]
+
+    local_id = local.call("GET", "me").json["credential_id"]
+    for actor in (local, admin, member, viewer, hosted):
+        own = spare(member if actor is hosted else actor)
+        foreign = spare(viewer)
+        actor_id = actor.call("GET", "me").json["credential_id"]
+        inventory = actor.call("GET", "credentials")
+        rows = {row["id"]: row["actions"] for row in inventory.json["credentials"]} if inventory.status == 200 else {}
+        for target in dict.fromkeys((own, foreign, actor_id, local_id)):
+            result = actor.call("DELETE", f"credentials/{target}")
+            ctx.expect(result.status in (200, 403, 404, 409), "revoke is accepted or refused", result)
+            ctx.expect(rows.get(target, {"revoke": False})["revoke"] is (result.status == 200),
+                       "credential revoke action agrees with route", result)
+        if inventory.status == 200:
+            rows = actor.call("GET", "credentials").json["credentials"]
+            ctx.expect(next(row for row in rows if row["id"] == own)["actions"]["revoke"] is False,
+                       "revoked device loses its action")

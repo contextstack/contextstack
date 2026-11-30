@@ -31,9 +31,9 @@ stdio JSON-RPC, the check must show:
    reason as `error` on `task_status`, `list_tasks` and `wait_tasks`, and
    `task_output` returns it instead of "no run yet".
 6. `cancel_task` records a cancel on a second lane; `usage` and `machines`
-   answer; `land_task` relays `cs land --json` (refused for an unknown repo)
-   or says it is not in this release; an unknown job is an
-   `isError` result, not a crash.
+   answer; `land_task` requests landing through the Director and returns its
+   id, stage and revision without waiting for the gate. An unknown job is an
+   `isError` result.
 7. The local credential never appears in the server's output.
 8. Sub-agent types come from the Director code root; local `CS_AGENTS_DIR` profiles cannot affect `list_agents` or start_task. `list_agents`
    reads the Director profiles, ignoring local-only profiles;
@@ -45,6 +45,12 @@ stdio JSON-RPC, the check must show:
    (naming the Director's known ones), a valid local-only profile, explicit
    seconds over 3600, repo+lane for a `lane: false` profile and none for a
    `lane: true` one are refused with nothing uploaded or submitted.
+
+A fake Director advances land requests through terminal stages. `wait_tasks`
+wakes on landed and red events and polls for expiry when the stream is
+unavailable. Status and output include progress and terminal details, including
+gate timeouts. The `cs-land` regression exercises TERM and gate timeout cleanup
+in the node's land command.
 
 Needs target/release/cs-director (or $DIRECTOR_BIN), else SKIP. About 15 s.
 Run: `tasks/regressions/cs-mcp/check`.

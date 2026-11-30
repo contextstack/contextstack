@@ -123,9 +123,23 @@ impl Hub {
                 continue;
             }
             match records::one(&db, kind, id) {
-                Ok(Some(record)) => events.push(json!({"kind": kind.name(), "id": id,
-                                                       "revision": record["revision"], "record": record})),
-                Ok(None) if kind == Record::Conversation => events.push(json!({"kind": "conversation", "id": id, "revision": seq, "deleted": true})),
+                Ok(Some(record)) => {
+                    let mut event = json!({"kind": kind.name(), "id": id,
+                                           "revision": record["revision"], "record": record});
+                    if kind == Record::ActionApproval
+                        && let Ok(Some(approval)) = crate::action_approvals::record(&db, id)
+                        && approval["kind"] == "land"
+                    {
+                        event["land_request"] = json!({
+                            "id":id, "job_id":approval["job_id"], "revision":approval["revision"],
+                            "stage":crate::lead_land::stage(&approval), "progress":approval["progress"],
+                        });
+                    }
+                    events.push(event);
+                }
+                Ok(None) if kind == Record::Conversation => events.push(
+                    json!({"kind": "conversation", "id": id, "revision": seq, "deleted": true}),
+                ),
                 Ok(None) => {}
                 Err(e) => crate::logf!("events: {} {id}: {e}", kind.name()),
             }
@@ -218,7 +232,16 @@ fn visible(store: &Store, client: &Client, event: &Value, change: bool) -> bool 
 
 fn change_frame(store: &Store, client: &Client, event: &Value) -> Bytes {
     let kind = event["kind"].as_str().and_then(Record::named);
-    if let Some(kind @ (Record::Intent | Record::Job | Record::Run | Record::Conversation)) = kind
+    if let Some(
+        kind @ (Record::Intent
+        | Record::Job
+        | Record::Run
+        | Record::Conversation
+        | Record::BacklogItem
+        | Record::DecisionLog
+        | Record::Project
+        | Record::Schedule),
+    ) = kind
         && event["deleted"] != true
         && let Some(id) = event["id"].as_str()
     {
@@ -235,7 +258,40 @@ fn change_frame(store: &Store, client: &Client, event: &Value) -> Bytes {
         }
         return frame("change", event.get("revision"), &filtered);
     }
+    if event.get("land_request").is_some() {
+        let mut change = event.clone();
+        if let Some(fields) = change.as_object_mut() {
+            fields.remove("land_request");
+        }
+        return frame("change", change.get("revision"), &change);
+    }
     frame("change", event.get("revision"), event)
+}
+
+fn change_frames(store: &Store, client: &Client, event: &Value) -> Vec<Bytes> {
+    let visible_change = visible(store, client, event, true);
+    let mut frames = Vec::new();
+    if visible_change {
+        frames.push(change_frame(store, client, event));
+    }
+    if let Some(land) = event.get("land_request") {
+        let allowed = if event["record"]["conversation_id"].is_string() {
+            visible_change
+        } else {
+            let db = store.db();
+            crate::policy::allows(
+                client,
+                crate::policy::Capability::Land,
+                crate::policy::Target::Org(&db.scope().org_id),
+            ) && event["id"].as_str().is_some_and(|id| {
+                crate::lead_land::standalone_visible(&db, client, id).unwrap_or(false)
+            })
+        };
+        if allowed {
+            frames.push(frame("land_request.updated", None, land));
+        }
+    }
+    frames
 }
 
 /// `GET events`: open a stream. It begins with `hello` naming the newest published revision; every later
@@ -244,17 +300,7 @@ fn change_frame(store: &Store, client: &Client, event: &Value) -> Bytes {
 /// With `conversation`, only that conversation's events pass: records whose `conversation_id` is it,
 /// `change` events for intents and jobs whose `lead_conversation_id` is it, and its runs' live events.
 pub fn stream(state: &Arc<State>, client: &Client, conversation: Option<&str>) -> Reply {
-    stream_inner(state, client, conversation, None, HEARTBEAT)
-}
-
-/// A conversation stream whose authority expires with its browser session.
-pub fn browser_stream(
-    state: &Arc<State>,
-    client: &Client,
-    conversation: &str,
-    session: &str,
-) -> Reply {
-    stream_inner(state, client, Some(conversation), Some(session), HEARTBEAT)
+    stream_inner(state, client, conversation, HEARTBEAT)
 }
 
 fn event_stream_response(body: mpsc::Receiver<Bytes>) -> Reply {
@@ -292,13 +338,11 @@ fn stream_inner(
     state: &Arc<State>,
     client: &Client,
     conversation: Option<&str>,
-    session: Option<&str>,
     heartbeat: Duration,
 ) -> Reply {
     if let Err(no) = crate::policy::stream_target(state, client, conversation) {
         return no;
     }
-    let session = session.map(String::from);
     let mut changes = state.hub.tx.subscribe();
     let from = state.hub.published();
     let (out, body) = mpsc::channel::<Bytes>(64);
@@ -320,20 +364,9 @@ fn stream_inner(
     let hello_conversation = conversation.map(String::from);
     tokio::spawn(async move {
         let revoke = || deliver(&out, [frame("revoked", None, &json!({}))], heartbeat);
-        let authorized = || match &session {
-            Some(token) => crate::ui_auth::authenticate(&state.store, token).is_ok_and(|session| {
-                session.is_some_and(|(browser, _)| {
-                    browser.kind == client.kind
-                        && browser.member.scope.role == client.member.scope.role
-                        && browser.member_id() == client.member_id()
-                })
-            }),
-            None => live(&state.store, &client),
-        };
+        let authorized = || live(&state.store, &client);
         if !authorized() {
-            if session.is_none() {
-                revoke().await;
-            }
+            revoke().await;
             return;
         }
         let mut hello = json!({"revision": from, "replay": false, "credential_id": me});
@@ -358,8 +391,8 @@ fn stream_inner(
                 m = changes.recv() => match m {
                     Ok(Msg::Changes(events)) => events
                         .iter()
-                        .filter(|e| ours(e, true) && visible(&state.store, &client, e, true))
-                        .map(|e| change_frame(&state.store, &client, e))
+                        .filter(|e| ours(e, true))
+                        .flat_map(|e| change_frames(&state.store, &client, e))
                         .collect(),
                     Ok(Msg::Revoked(id)) if id == me => {
                         revoke().await;
@@ -410,13 +443,12 @@ fn stream_inner(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::server::{Call, Peer};
     use crate::settings::{Args, Settings};
     use http_body_util::BodyExt;
 
     type Res = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-    pub(crate) type Fixture = (tempfile::TempDir, Arc<State>, Client, String);
+    pub(crate) type Fixture = (tempfile::TempDir, Arc<State>, Client);
 
     pub(crate) fn fixture() -> Result<Fixture, Box<dyn std::error::Error + Send + Sync>> {
         let tmp = tempfile::tempdir()?;
@@ -424,8 +456,6 @@ pub(crate) mod tests {
         crate::access::ensure_local_credential(&store)?;
         let bearer = std::fs::read_to_string(crate::access::local_credential_path(&store))?;
         let client = crate::access::client(&store, bearer.trim())?.ok_or("missing local actor")?;
-        let (token, _) = crate::ui_auth::exchange(&store, &crate::ui_auth::issue(&store)?)?
-            .ok_or("pairing failed")?;
         let args = Args::parse(&[
             "--data-dir".into(),
             store.dir.to_string_lossy().into_owned(),
@@ -436,7 +466,7 @@ pub(crate) mod tests {
             settings: Settings::from_args(&args)?,
             hub,
         });
-        Ok((tmp, state, client, token))
+        Ok((tmp, state, client))
     }
 
     #[test]
@@ -452,7 +482,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn conversation_stream_skips_chief_of_staff_change() -> Res {
-        let (_tmp, state, client, _) = fixture()?;
+        let (_tmp, state, client) = fixture()?;
         let mut reply = stream(&state, &client, Some("c1"));
         opened(&mut reply).await?;
         let _ = state.hub.tx.send(Msg::Changes(
@@ -473,7 +503,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn rotating_lead_credential_closes_open_stream() -> Res {
-        let (_tmp, state, _client, _) = fixture()?;
+        let (_tmp, state, _client) = fixture()?;
         crate::access::register_node(&state.store, "home")?;
         let node = {
             let db = state.store.db();
@@ -506,39 +536,6 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    #[test]
-    fn ui_refuses_unscoped_and_other_event_scopes() -> Res {
-        let (_tmp, state, _client, token) = fixture()?;
-        let mut headers = hyper::HeaderMap::new();
-        headers.insert("cookie", format!("cs_ui={token}").parse()?);
-        for query in [
-            "",
-            "conversation=",
-            "node=n1",
-            "conversation=c1&node=n1",
-            "conversation=c1&conversation=c2",
-        ] {
-            let call = Call {
-                method: "GET".into(),
-                path: "/ui/api/events".into(),
-                query: query.into(),
-                headers: headers.clone(),
-                body: Bytes::new(),
-            };
-            let peer = Peer {
-                ip: std::net::Ipv4Addr::LOCALHOST.into(),
-                tls: false,
-                local: ([127, 0, 0, 1], 8780).into(),
-            };
-            assert_eq!(
-                crate::ui::handle(&state, &call, peer).status(),
-                400,
-                "{query}"
-            );
-        }
-        Ok(())
-    }
-
     async fn opened(body: &mut crate::server::Reply) -> Res {
         for _ in 0..2 {
             assert!(body.body_mut().frame().await.transpose()?.is_some());
@@ -548,7 +545,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn bearer_stream_reports_revocation_when_the_next_batch_arrives() -> Res {
-        let (_tmp, state, owner, _) = fixture()?;
+        let (_tmp, state, owner) = fixture()?;
         let (code, _) = crate::access::issue_pairing(&state.store, "device", &owner.id, None)?;
         let (id, _, token) =
             crate::access::exchange_pairing(&state.store, &code)?.ok_or("pairing refused")?;
@@ -574,73 +571,6 @@ pub(crate) mod tests {
             .await??
             .to_bytes();
         assert_eq!(bytes, frame("revoked", None, &json!({})));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn ui_stream_closes_on_logout_before_forwarding_an_event() -> Res {
-        let (_tmp, state, _, token) = fixture()?;
-        let (client, _) =
-            crate::ui_auth::authenticate(&state.store, &token)?.ok_or("missing browser")?;
-        let mut reply = browser_stream(&state, &client, "c1", &token);
-        opened(&mut reply).await?;
-        crate::ui_auth::logout(&state.store, &token)?;
-        state.hub.run_events(vec![
-            json!({"conversation_id": "c1", "message": "private reply"}),
-        ]);
-        let bytes = tokio::time::timeout(Duration::from_secs(1), reply.into_body().collect())
-            .await??
-            .to_bytes();
-        assert_eq!(bytes, frame("revoked", None, &json!({})));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn idle_ui_stream_closes_when_session_expires() -> Res {
-        let (_tmp, state, _, token) = fixture()?;
-        let (client, _) =
-            crate::ui_auth::authenticate(&state.store, &token)?.ok_or("missing browser")?;
-        // A short heartbeat exercises the same idle check without a 15-second test delay.
-        assert!(HEARTBEAT <= Duration::from_secs(15));
-        let mut reply = stream_inner(
-            &state,
-            &client,
-            Some("c1"),
-            Some(&token),
-            Duration::from_millis(20),
-        );
-        opened(&mut reply).await?;
-        state.store.db().execute(
-            "UPDATE ui_sessions SET expires_at = 0 WHERE +org_id = :org_id",
-            rusqlite::params![],
-        )?;
-        let bytes = tokio::time::timeout(Duration::from_secs(1), reply.into_body().collect())
-            .await??
-            .to_bytes();
-        assert!(!String::from_utf8_lossy(&bytes).contains("private reply"));
-        assert!(String::from_utf8_lossy(&bytes).contains("event: revoked"));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn ui_stream_only_forwards_its_conversation() -> Res {
-        let (_tmp, state, _, token) = fixture()?;
-        let (client, _) =
-            crate::ui_auth::authenticate(&state.store, &token)?.ok_or("missing browser")?;
-        let mut reply = browser_stream(&state, &client, "c1", &token);
-        opened(&mut reply).await?;
-        state.hub.run_events(vec![
-            json!({"conversation_id": "c2", "message": "other reply"}),
-            json!({"conversation_id": "c1", "message": "our reply"}),
-        ]);
-        let frame = tokio::time::timeout(Duration::from_secs(1), reply.body_mut().frame())
-            .await?
-            .ok_or("stream closed")??
-            .into_data()
-            .map_err(|_| "not data")?;
-        let text = String::from_utf8_lossy(&frame);
-        assert!(text.contains("our reply"));
-        assert!(!text.contains("other reply"));
         Ok(())
     }
 }

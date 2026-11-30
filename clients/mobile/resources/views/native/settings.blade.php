@@ -12,7 +12,7 @@
             <native:list-item headline="This device" supporting="{{ $name !== '' ? $name : 'Paired device' }}" leadingIcon="phone" />
             <native:list-item headline="Credential" supporting="{{ $credentialId }}" leadingIcon="key" />
             <native:list-item headline="Devices" supporting="Your devices: pair or revoke them" leadingIcon="laptopcomputer.and.iphone" trailingIcon="chevron.right" @navigate='/devices' />
-            @if ($this->can('manage_members') && $this->identity()?->legacy() === false)
+            @if ($this->can('manage_members'))
                 <native:list-item headline="Members" supporting="Invite people, change roles, manage their devices" leadingIcon="person.2" trailingIcon="chevron.right" @navigate='/members' />
             @endif
             <native:list-item headline="Machines" supporting="Which machines are up, their open jobs and quotas" leadingIcon="desktopcomputer" trailingIcon="chevron.right" @navigate='/machines' />
@@ -55,7 +55,7 @@
             @if ($problem !== '')
                 <native:text ref="problem" class="text-sm text-theme-destructive">{{ $problem }}</native:text>
             @endif
-            @include('native.partials.signed-out')
+            @include('native.partials.signed-out', ['screen' => $this])
             @if ($lockEnabled)
                 @foreach ($lockChoices as $seconds => $label)
                     <native:list-item native:key="lock-after-{{ $seconds }}" headline="{{ $label }}"

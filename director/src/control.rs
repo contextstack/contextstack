@@ -254,24 +254,35 @@ pub fn report(
     Ok(json!({"control": after}))
 }
 
-/// A job's `job_terminal` was acked: a cancel the node never picked up is settled here, as already finished.
-pub fn settle_on_terminal(tx: &ScopedConnection, job_id: &str) -> rusqlite::Result<()> {
+/// A terminal settles an undelivered cancel, or any pending cancel when the node recovered an orphan.
+pub fn settle_on_terminal(
+    tx: &ScopedConnection,
+    job_id: &str,
+    orphaned: bool,
+) -> rusqlite::Result<()> {
     let open: Option<String> = tx
         .query_row(
             "SELECT k.control_id FROM (SELECT * FROM cancels WHERE +org_id = :org_id) c JOIN (SELECT * FROM controls WHERE +org_id = :org_id) k ON k.control_id = c.control_id
-             WHERE c.job_id = ?1 AND k.state = 'requested'",
-            params![job_id],
+             WHERE c.job_id = ?1 AND (k.state = 'requested' OR (?2 AND k.state = 'received'))",
+            params![job_id, orphaned],
             |r| r.get(0),
         )
         .optional()?;
     let Some(control_id) = open else {
         return Ok(());
     };
+    let (outcome, detail) = if orphaned {
+        ("stopped", "the node recovered the job as an orphan")
+    } else {
+        (
+            "already_finished",
+            "the node reported the job over before it picked the cancel up",
+        )
+    };
     tx.execute(
-        "UPDATE controls SET state = 'applied', outcome = 'already_finished', settled_at = ?1,
-                             detail = 'the node reported the job over before it picked the cancel up'
+        "UPDATE controls SET state = 'applied', outcome = ?3, settled_at = ?1, detail = ?4
          WHERE +org_id = :org_id AND (control_id = ?2)",
-        params![now_utc(), control_id],
+        params![now_utc(), control_id, outcome, detail],
     )?;
     tx.execute(
         "UPDATE cancels SET state = 'applied' WHERE +org_id = :org_id AND (control_id = ?1)",

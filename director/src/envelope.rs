@@ -680,10 +680,15 @@ fn record_terminal(
     )
     .map_err(|e| format!("database: {e}"))?;
     touch(tx, Record::Job, &p.subject).map_err(|e| format!("database: {e}"))?;
-    // A cancel the node never picked up is settled: the job ended first. A duplicate job_terminal must not
-    // touch a re-listed cancel.
+    // A duplicate job_terminal must not touch a re-listed cancel.
     if !had_terminal {
-        crate::control::settle_on_terminal(tx, &p.subject).map_err(|e| format!("database: {e}"))?;
+        let orphaned = row.get("state").and_then(Value::as_str) == Some("error")
+            && row.get("error").is_some_and(|error| {
+                error.get("class").and_then(Value::as_str) == Some("node_restart")
+                    && error.get("code").and_then(Value::as_str) == Some("orphaned_running")
+            });
+        crate::control::settle_on_terminal(tx, &p.subject, orphaned)
+            .map_err(|e| format!("database: {e}"))?;
         crate::action_approvals::expire_for_job(tx, &p.subject)
             .map_err(|e| format!("database: {e}"))?;
     }

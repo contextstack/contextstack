@@ -4,6 +4,7 @@ use App\Client\DirectorClient;
 use App\Client\Identity;
 use App\Client\MemberNames;
 use App\Client\PausedReason;
+use App\Client\RecordActions;
 use App\Livewire\DirectorPage;
 use Flux\Flux;
 use Livewire\Attributes\Layout;
@@ -12,8 +13,8 @@ use Livewire\Attributes\Title;
 
 /*
  * Every machine's schedules (CLIENT-API.md §4.4) with the member responsible for each. New firings pause while that
- * member cannot run work (disabled, or a role that cannot); an owner or admin hands the schedule to an active member
- * with `PATCH schedules/{node}/{id}` (keyed). Firings already offered or running still finish.
+ * member cannot run work (disabled, or a role that cannot); a schedule whose `actions.reassign` is true can be handed to
+ * an active member with `PATCH schedules/{node}/{id}` (keyed). Firings already offered or running still finish.
  */
 new #[Layout('layouts::client')] #[Title('Schedules')] class extends DirectorPage
 {
@@ -43,7 +44,7 @@ new #[Layout('layouts::client')] #[Title('Schedules')] class extends DirectorPag
         }
 
         $this->members = [];
-        if ($this->mayAssign()) {
+        if ($this->anyReassignable()) {
             $list = $this->attempt(fn () => $this->director()->get('members')) ?? [];
             foreach ((array) ($list['members'] ?? []) as $member) {
                 if (is_array($member) && is_string($member['id'] ?? null)) {
@@ -60,13 +61,17 @@ new #[Layout('layouts::client')] #[Title('Schedules')] class extends DirectorPag
     }
 
     /**
-     * Owners and admins reassign schedules: they hold manage_schedules and list members to choose from.
+     * Whether any schedule shown may be handed to someone else: only then are the members to choose from listed.
      */
-    public function mayAssign(): bool
+    private function anyReassignable(): bool
     {
-        $identity = app(Identity::class);
+        foreach ($this->heldOf('schedule') as $schedule) {
+            if (RecordActions::allows($schedule, 'reassign')) {
+                return true;
+            }
+        }
 
-        return is_array($identity->me()['capabilities'] ?? null) && $identity->can('manage_schedules') && $identity->can('manage_members');
+        return false;
     }
 
     /**
@@ -107,7 +112,7 @@ new #[Layout('layouts::client')] #[Title('Schedules')] class extends DirectorPag
         $schedule = $this->held('schedule', $key);
         $memberId = $this->assign[$key] ?? '';
         $active = [...array_column(array_filter($this->members, fn (array $member): bool => $member['status'] === 'active'), 'id'), app(Identity::class)->memberId()];
-        if ($schedule === null || ! in_array($memberId, $active, true) || ! $this->mayAssign()) {
+        if ($schedule === null || ! RecordActions::allows($schedule, 'reassign') || ! in_array($memberId, $active, true)) {
             return;
         }
 
@@ -155,7 +160,7 @@ new #[Layout('layouts::client')] #[Title('Schedules')] class extends DirectorPag
                     <flux:badge size="sm" color="amber" data-test="schedule-paused">{{ $paused }}</flux:badge>
                 @endif
             </div>
-            @if ($this->mayAssign())
+            @allowed($schedule, 'reassign')
                 <form wire:submit="reassign({{ Js::from($key) }})" class="flex items-end gap-2" data-test="schedule-reassign">
                     <flux:select size="sm" wire:model="assign.{{ $key }}" :placeholder="__('Hand to…')" :aria-label="__('Responsible member')" class="w-44">
                         @foreach ($members as $member)
@@ -169,7 +174,7 @@ new #[Layout('layouts::client')] #[Title('Schedules')] class extends DirectorPag
                     </flux:select>
                     <flux:button size="sm" type="submit">{{ __('Reassign') }}</flux:button>
                 </form>
-            @endif
+            @endallowed
         </div>
     @empty
         <flux:text>{{ __('No schedules yet.') }}</flux:text>

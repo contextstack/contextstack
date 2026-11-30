@@ -39,6 +39,9 @@ def check():
     document = (ROOT / "tests/director-spec/CLIENT-API.md").read_text()
     inventory = document.split("## Policy route inventory", 1)[1]
     documented = set(re.findall(r'^\| `([A-Z]+)` \| `(/[^\n]+)` \| `(\w+)` \|$', inventory, re.M))
+    assert {("POST", "/jobs/{id}/land", "Land"), ("GET", "/land-requests/{id}", "Land")} <= policy
+    assert ("POST", "/nodes/{id}/rotate-token", "ManageOrgSettings") in policy
+    assert all((method, path) != ("POST", "/runs/{id}/land") for method, path, _ in policy)
     assert policy and documented, "Policy inventory must be populated"
     assert documented == policy, (
         f"Missing or changed in CLIENT-API.md: {sorted(policy - documented)}\n"

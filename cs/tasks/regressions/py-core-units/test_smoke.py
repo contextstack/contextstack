@@ -17,6 +17,27 @@ import cs_init  # noqa: E402
 
 
 class SmokeTest(unittest.TestCase):
+    def test_remote_node_with_stale_owner_credential_checks_remote_url(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "local-credential").touch()
+            url = "http://127.0.0.1:1"
+            init = Mock(data=root, url="http://local-listener")
+            init.nr.load_record.return_value = {"node": "fixture", "director": url, "serve_director_rs": False}
+            module = SimpleNamespace(AGENTS={}, Init=Mock(return_value=init))
+            cs = SimpleNamespace(KIT=CS, CONFIG=root, load_script=Mock(return_value=module),
+                                 configured_director=lambda: {"url": url}, node_release=lambda: init.nr)
+            with patch("cs_smoke.director_probe", return_value={"reachable": False}) as probe:
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    # A remote Director that is down is reported but never fails the release trial.
+                    self.assertEqual(cs_smoke.main(cs, SimpleNamespace(agents=None, json=True)), 0)
+                probe.assert_called_once_with(url)
+                reply = json.loads(out.getvalue())
+                self.assertTrue(reply["ok"])
+                self.assertIn("unreachable", reply["warning"])
+            module.Init.assert_not_called()
+
     def test_held_trial_reports_immediately(self):
         cases = (
             ("waiting", "executor_unavailable", "Pi does not report the template", "login", True,
@@ -61,9 +82,10 @@ class SmokeTest(unittest.TestCase):
             root = Path(tmp)
             (root / "local-credential").touch()
             init = Mock(data=root)
+            init.nr.load_record.return_value = {"serve_director_rs": True}
             module = SimpleNamespace(AGENTS={"gemini": "gemini-cli", "goose": "goose"}, Init=Mock(return_value=init))
             cs = SimpleNamespace(KIT=CS, CONFIG=root, load_script=Mock(return_value=module),
-                                 read_json=lambda path, default: templates)
+                                 read_json=lambda path, default: templates, node_release=lambda: init.nr)
             output = io.StringIO()
             with redirect_stdout(output):
                 self.assertEqual(cs_smoke.main(cs, SimpleNamespace(agents="gemini,goose", json=True)), 0)

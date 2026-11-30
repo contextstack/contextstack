@@ -29,7 +29,7 @@ function budgetShown(string $state, array $over = []): array
 function projectRecord(array $over = []): array
 {
     return [...['project_id' => 'prj_1', 'name' => 'site rebuild', 'created_by' => 'cred_local', 'created_at' => '2026-11-10T10:00:00Z',
-        'budget' => budgetShown('none'), 'revision' => 120], ...$over];
+        'budget' => budgetShown('none'), 'actions' => ['set_budget' => true], 'revision' => 120], ...$over];
 }
 
 function fakeProject(array $project, array $more = []): void
@@ -140,6 +140,29 @@ it('refuses a negative budget before asking, and shows the Director\'s refusal o
     Http::assertNotSent(fn (Request $request) => $request->method() === 'PUT');
 });
 
+it('offers the project budget only when the project\'s actions.set_budget is true, and sends nothing otherwise', function (?array $actions, bool $shown) {
+    $project = projectRecord(['budget' => budgetShown('active')]);
+    if ($actions === null) {
+        unset($project['actions']);
+    } else {
+        $project['actions'] = $actions;
+    }
+    fakeProject($project);
+
+    $page = Livewire::test('pages::client.project', ['project' => 'prj_1'])->assertSee('$3.75 of $5.00 left');
+    foreach (['set-project-budget', 'clear-budget'] as $control) {
+        $shown ? $page->assertSeeHtml('data-test="'.$control.'"') : $page->assertDontSeeHtml('data-test="'.$control.'"');
+    }
+    if (! $shown) {
+        $page->set('budget.usd', '2.00')->call('setBudget')->call('clearBudget');
+        Http::assertNotSent(fn (Request $request) => str_ends_with($request->url(), 'projects/prj_1/budget'));
+    }
+})->with([
+    'no actions' => [null, false],
+    'false' => [['set_budget' => false], false],
+    'true' => [['set_budget' => true], true],
+]);
+
 it('attaches an intent to a project by naming it when the intent is submitted', function () {
     Http::fake([
         director('nodes') => Http::response(['nodes' => [['name' => 'laptop', 'revoked_at' => null]]]),
@@ -212,7 +235,7 @@ it('shows source budgets labelled, off distinct from used up, and lets the owner
         ['source' => 'openai', 'state' => $openaiState, 'budget' => $openaiState === 'off' ? null : ['usd' => 5.0, 'period' => 'day'], 'shared' => false,
             'spent' => ['day_usd' => $openaiState === 'exhausted' ? 5.0 : 0, 'month_usd' => 0], 'shown' => $shown],
     ]]];
-    meOnDirector(['credential_id' => 'cred_local', 'owner' => true]);
+    meOnDirector([...meAs('owner'), 'credential_id' => 'cred_local']);
     Http::fake([
         director('source-budgets') => Http::response($report('exhausted', 'budget used up until 2026-11-11T05:00:00Z')),
         director('source-budgets/*') => Http::sequence()->push($report('active', 'active: $5.00 left'))->push($report('off', 'off, set a budget to use')),
@@ -232,7 +255,7 @@ it('shows source budgets labelled, off distinct from used up, and lets the owner
 });
 
 it('shows the Director\'s 403 owner_only clearly when a non-owner credential sets a source budget', function () {
-    meOnDirector(['credential_id' => 'cred_phone', 'owner' => false]);
+    meOnDirector([...meAs('admin'), 'credential_id' => 'cred_phone']);
     Http::fake([
         director('source-budgets') => Http::response(['gateway' => '127.0.0.1:9200', 'budgets' => ['total' => null, 'sources' => [
             ['source' => 'openai', 'state' => 'off', 'budget' => null, 'shared' => false, 'spent' => ['day_usd' => 0, 'month_usd' => 0], 'shown' => 'off, set a budget to use'],
@@ -250,7 +273,7 @@ it('shows the Director\'s 403 owner_only clearly when a non-owner credential set
 });
 
 it('shows a gateway the Director cannot reach as the Director says', function () {
-    meOnDirector(['credential_id' => 'cred_local', 'owner' => true]);
+    meOnDirector([...meAs('owner'), 'credential_id' => 'cred_local']);
     Http::fake([
         director('source-budgets') => Http::response(['error' => 'Bad Gateway', 'code' => 'gateway_unavailable', 'detail' => 'connection refused'], 502),
     ]);
@@ -260,7 +283,7 @@ it('shows a gateway the Director cannot reach as the Director says', function ()
 });
 
 it('reads only the Director on the new pages, never this app\'s database', function () {
-    meOnDirector(['owner' => true]);
+    meOnDirector(meAs('owner'));
     Http::fake([
         director('conversations/con_1/thread') => Http::response(['conversation' => conversationRecord(), 'turns' => [], 'summaries' => []]),
         director('conversations?*') => Http::response(['conversations' => []]),

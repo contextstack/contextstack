@@ -32,14 +32,16 @@ Send `Authorization: Bearer <token>`, including requests from the same machine. 
 
 | Credential | How it is obtained | May |
 | --- | --- | --- |
-| local (`csl_…`) | created at install, in `<data>/local-credential` (0600) | owner access |
+| local (`csl_…`) | created at install, in `<data>/local-credential` (0600) | owner access over loopback |
 | device (`csd_…`) | a member issues a one-time pairing code and the device sends it to `POST /api/v1/pair {"code"}` | the member's current role, with self-revocation refused |
 | lead (`cslead_…`) | an eligible sponsor mints with `POST credentials/lead`, bound to a conversation and optionally an intent | the scoped lane operations below |
 | node (`csn_…`) | `director-rs node register` | nothing here (401) |
 
 The Director owns the installation and its records. The local credential and existing paired devices act for
-the bootstrap owner, including when the Director runs on a separate host. Leads receive 403 `owner_only` on
-owner routes. A missing, unknown, revoked or disabled member credential gets 401 `unauthenticated`.
+the bootstrap owner. The Director accepts local credentials only from loopback peers (`127.0.0.0/8` or
+`::1`). A local credential from any other peer gets 401 `unauthenticated` with the detail
+“local owner credentials are accepted only on this machine”. Leads receive 403 `owner_only` on owner routes.
+A missing, unknown, revoked or disabled member credential gets 401 `unauthenticated`.
 
 `GET me` returns `credential_id`, `owner`, `member: {id, display_name}`, `role` and `capabilities` (an array
 of strings). The role comes from the member's current record and is one of `owner`, `admin`, `member` or
@@ -54,16 +56,16 @@ Capabilities indicate eligibility. The Director also checks the requested resour
 Every active human member can read the org's work. Members can start, control and decide their own work.
 Admins can manage Director budgets and decide their assigned action approvals, including hard-line requests.
 `land`, `install`, `rollback` and `browser_action` approvals are owner-only.
-Only owners can change Gateway source limits, and only the local owner credential has the `land` capability.
+Only owners can change Gateway source limits. Owners, admins, and members have the `land` capability. Lead credentials can use it within their job scope.
 
 Human capability grants accumulate from viewer through owner:
 
 | Minimum role | Capability strings |
 | --- | --- |
 | Viewer | `read_work`, `manage_own_devices`, `read_member_directory`, `rename_self` |
-| Member | `start_work`, `control_work`, `decide_run`, `edit_backlog`, `edit_decision_log`, `sponsor_lead` |
+| Member | `start_work`, `control_work`, `decide_run`, `edit_backlog`, `edit_decision_log`, `sponsor_lead`, `land` |
 | Admin | `approve_action`, `read_source_budgets`, `manage_director_budgets`, `manage_members`, `manage_member_devices`, `edit_projects`, `manage_schedules` |
-| Owner | `manage_source_budgets`, `manage_org_settings`, `land` (host-local only) |
+| Owner | `manage_source_budgets`, `manage_org_settings` |
 
 - `POST pairings {"name"}` (local or device) returns 200 `{code, name, expires_at, member_id, link}`. The code works once, for 10 minutes.
 - `GET credentials` (local or device) returns `{credentials, pairings}`. Credential rows contain
@@ -72,7 +74,10 @@ Human capability grants accumulate from viewer through owner:
   `name, issued_by, issued_at, expires_at, used_at, credential_id`, including codes awaiting exchange.
   Revocations record the actor in `revoked_by`. Actor fields store credential IDs, or `node:<id>` for automatic
   hosted-lead rotation. Historical actor fields may be null. The list exposes no codes, tokens or hashes.
-  Credential and pairing rows include `member_id`. All roles see their own devices and pairings.
+  Credential and pairing rows include `member_id`. Credential rows expose `actions: {revoke}`,
+  including eligible devices belonging to the caller. Revoked credentials, the protected host
+  credential and the caller's current device credential have `revoke: false`.
+  All roles see their own devices and pairings.
   Owners see the org inventory. Admins also see member and viewer credentials and pairings.
   Lead issuers can see and revoke leads they minted.
 - `DELETE credentials/{id}` (local or device) returns 200 `{id, revoked: true}`. Revocation takes effect on the
@@ -81,18 +86,35 @@ Human capability grants accumulate from viewer through owner:
   Clients offer **Forget this device** to remove the saved credential locally.
 - On the Director host, `cs device list`, `cs device pair NAME` and `cs device revoke ID` provide recovery
   using the installed Director's data directory.
+- `cs pair NAME` is the command-line client of `POST pairings`, on the Director host or away from it. It sends
+  `X-ContextStack-Invite-Origin` with the address the new device should use, and does not follow redirects.
+  `cs pair --accept CODE --director URL` exchanges a code at `POST /api/v1/pair` and saves that machine's
+  credential and its issuing origin together in `config/client-credential.json` (0600).
+  The CLI sends the host credential only to the configured loopback listener served by its own install.
+  For other origins it uses the paired credential for that origin. If none matches, it prompts the operator
+  to pair. Explicit credential files carry their issuing origin in the credential record or, for hosted leads,
+  in the associated conversation record. The CLI never forwards Client API credentials through redirects.
+- `cs director set-url` updates the node endpoint and restarts its running services. Paired CLI, hosted lead,
+  and web client connections retain their original Director bindings. `cs doctor` reports when the saved CLI
+  credential's origin differs from the configured Director.
+- The Director serves no browser UI, browser sessions or `/ui/` routes (ADR 0023). Every client uses a bearer
+  credential.
 
 ### Member management and enrollment
 
-- `GET members` returns `{members:[{id,display_name,role,status}]}`. Owners see all members.
+- `GET members` returns `{members:[{id,display_name,role,status,actions}]}`. Owners see all members.
   Admins manage members and viewers. Members and viewers lack membership management.
-- `GET members/directory` returns a bare array of `{id,display_name,role,active}` for the organization.
+- `GET members/directory` returns a bare array of `{id,display_name,role,active,actions}` for the organization.
   Every active human member can read it. Leads receive 403. `active` is false for pending and disabled members.
 - `PATCH members/{id}` accepts `role` and/or `status` with an Idempotency-Key and returns `{member}`.
   Pending members activate through enrollment. Protected owner changes return 409. Disablement
   revokes credentials and outstanding enrollment codes and ends affected streams. Reactivation
   permits fresh recovery pairing. Send `{display_name}` by itself to rename. A human can rename
   their own member record. Managers can rename other members within their existing hierarchy.
+  Member rows and PATCH responses expose `actions: {rename, reactivate, reissue, disable, set_role, recovery_codes}`.
+  `reactivate` applies to disabled members, `reissue` to pending members and `disable` to active members.
+  `set_role` indicates that at least one change of role is permitted. `recovery_codes` covers
+  recovery pairing for the member and requires an active target.
   Display names are trimmed and must contain 1–100 UTF-8 bytes without control characters.
   For a fresh Director, set the bootstrap owner's display name with `serve --owner-name NAME`
   or `DIRECTOR_OWNER_NAME`.
@@ -101,17 +123,19 @@ Human capability grants accumulate from viewer through owner:
   `{id,member_id,role,code,expires_at,link}`. The copyable app deep link conveys the Director origin
   and invite code. Issuance has no idempotent replay of the code. Reissue to get a fresh code.
   Keep the code out of HTTP URLs, history and telemetry.
-- `GET invites` returns `{invites:[{id,member_id,display_name,role,status,expires_at,issued_by}]}`.
+- `GET invites` returns `{invites:[{id,member_id,display_name,role,status,expires_at,issued_by,actions}]}`.
   The statuses are `pending`, `consumed`, `revoked` and `expired`. `issued_by` is the issuer's
-  credential ID. `DELETE invites/{id}` requires an `Idempotency-Key`, returns `{id,revoked:true}`
+  credential ID. `actions: {revoke}` indicates whether the caller can revoke the invite with a fresh
+  request. An expired code can still be revoked while its stored status is pending.
+  `DELETE invites/{id}` requires an `Idempotency-Key`, returns `{id,revoked:true}`
   and retains the pending member. Reissuing an accepted invite returns 409.
 - Anonymous `POST /api/v1/invites/accept {code,name}` returns 201 with
-  `{credential_id,name,token,member,role}`. Invalid, expired, revoked and used codes return the
+  `{credential_id,name,token,installation,member,role}`. Invalid, expired, revoked and used codes return the
   same 403 `invite_refused`. The device `name` must match `[A-Za-z0-9][A-Za-z0-9._-]{0,99}`.
   Throttling returns 429 `rate_limited` with `Retry-After` and is separate from pairing.
 - `POST pairings` accepts optional `member_id` for recovery. Both issuer and target eligibility
   are checked at exchange. Only owners can target another owner. Anonymous `POST /api/v1/pair`
-  accepts `{code}` and returns 200 `{credential_id,name,token,member,role}`. In both enrollment
+  accepts `{code}` and returns 200 `{credential_id,name,token,installation,member,role}`. In both enrollment
   responses, `member` is `{id,display_name}`. Store the returned device token securely and fetch `me`.
 
 Member status is `pending`, `active` or `disabled`. Owners can invite an admin, member or viewer.
@@ -200,8 +224,15 @@ Client records include the display name beside relevant member IDs: `sponsor_dis
 Conversation and schedule records expose `paused_reason`, which is `sponsor_ineligible` when the
 responsible sponsor cannot dispatch work and null otherwise.
 
-The `actions` object contains booleans for the caller and record. Intents expose `control`, jobs
-expose `cancel`, runs expose `decide` and conversations expose `control`, `archive` and `adopt`.
+The `actions` object contains booleans for the caller and record. Clients show controls only
+when their action is true. Intents expose `control` and `run_again`, jobs expose `cancel`, and
+runs expose `decide`. Conversations expose `control`, `archive`, `adopt`, `post`, `brief`,
+`retry`, `regenerate_summary`, `delete` and `set_budget`. Backlog items expose `edit`, `start`, `done`, `reopen`, `drop` and
+`answer`. Decision-log entries expose `edit`, projects expose `set_budget` and `heartbeat`, and schedules
+expose `reassign`. Members expose `rename`, `reactivate`, `reissue`, `disable`, `set_role`
+and `recovery_codes`. Each member row includes `assignable_roles`, the roles this caller may set
+for that member under the role update route rules. `actions.set_role` is true when the list is
+non-empty. Invites and credentials expose `revoke`.
 Conversation control refers to editing the conversation. Adoption indicates authority to adopt it
 as the caller. The action is hidden when the caller already sponsors the conversation. The chosen sponsor still has to pass the assignment rules. Approvals and their
 needs-you and attention items expose `decide`, `answer` and `clear`. Install and rollback actions
@@ -209,6 +240,7 @@ are available only to human owners. Owners can decide or answer an open approval
 attention that is waiting for acknowledgment, and clear an eligible release request. Backlog attention and backlog needs-you
 items expose `answer`. Explicit conversation attention and its work-trace entries expose `control` for
 clearing it. The server also checks the write payload and lifecycle constraints when performing an action.
+Historical backlog and decision-log revisions carry the saved record fields without caller actions.
 
 Every record is a flat JSON object with an integer `revision`. Revisions come from a single sequence for the
 whole installation:
@@ -243,7 +275,7 @@ The fields of each record:
 - **job:** `job_id, intent_id` (null for a job made by the administrative command), `node, state`
   (`waiting | offered | accepted | done | error`; `waiting`: created but held by a budget, not offered, §12.3), `spec, task, trials, grant, meta, bundle_sha256, files, created_at,
   accepted_at, finished_at, run_id, run_ids, terminal_row, error, failure` (`error` is the raw reason text; `failure` is the object below when `state` is `error`, else null), `cancel` (`{cancel_id, state, outcome}` or null),
-  `live_run_ids` (runs of this job that have sent live events), `conversation_id` (the conversation whose turn or
+  `live_run_ids` (runs registered by the node for this job), `conversation_id` (the conversation whose turn or
   summary it carries, else null), `lead_conversation_id` (from its intent, §4.1), `budget` (its reservation, §12.3; null for a job made before step 7),
   `land` (full land record for this job's terminal run, or null; §6.4), `land_state` (`landed` | `failed` |
   `refused`, or null), `revision`.
@@ -337,13 +369,18 @@ and descendants within scope. A lead overriding a local mark receives 403 `owner
 
 ### 4.2 Read work
 
+Intent records include `actions: {control, run_again}`. Run again creates a new intent with
+`POST intents` using the selected job as `from_job`. The action reflects whether the caller may
+reuse a job on the intent, including access to any conversation that the new intent inherits.
+
 | Call | Answer |
 | --- | --- |
-| `GET intents[?node=NAME][&conversation=ID][&project=ID][&lanes=1][&limit=N]` | `{intents, jobs}`: intents newest first (at most 500), and the jobs of those intents. With `conversation`, only intents whose `lead_conversation_id` is that id. With `project`, only intents in that project. With `lanes=1`, only task lanes: `meta.source` is `client-web-lane`, `client-mobile-lane` or `cs-mcp`, or `meta.lane` is set and not null. Every intent record (list, get, and change/stream events) carries a derived Boolean `lane` computed by that same rule. `limit` (1..500, applied after the filters) caps the intents; missing or out of range means 500. An unknown `project` is refused with 422 `invalid_request`. |
+| `GET intents[?node=NAME][&conversation=ID][&project=ID][&lanes=1][&active=1][&order=latest_job][&limit=N]` | `{intents, jobs}`: intents newest first (at most 500), and the jobs of those intents. With `conversation`, only intents whose `lead_conversation_id` is that id. With `project`, only intents in that project. With `lanes=1`, only task lanes: `meta.source` is `client-web-lane`, `client-mobile-lane` or `cs-mcp`, or `meta.lane` is set and not null. Every intent record (list, get, and change/stream events) carries a derived Boolean `lane` computed by that same rule. With `active=1`, only intents with at least one job outside `done` and `error` are returned, with their ended jobs included. With `order=latest_job`, intents with jobs are ordered by their newest job’s creation time, newest first. Both options honor the node filter. `limit` (1..500, applied after the filters) caps the intents; missing or out of range means 500. An unknown `project` is refused with 422 `invalid_request`. |
 | `GET intents/{id}` | `{intent, jobs, runs}`: the intent, its jobs, and their runs with usage |
 | `GET jobs[?node=NAME]`, `GET jobs/{id}` | `{jobs}`, or one job. Each job carries a derived `waiting`: null, or why it has not started (`node_not_pulled` or `held`), the same shape as a turn's (§11.2) |
-| `GET runs[?node=NAME]`, `GET runs/{id}` | `{runs}`, or one run, with its `usage` |
+| `GET runs[?node=NAME][&ids=ID,ID,…]`, `GET runs/{id}` | `{runs}`, or one run, with its `usage`. With `ids`, the list includes only the specified run IDs, combined with the node and credential filters before the list cap. Percent-encode IDs individually. An empty `ids` returns no runs. |
 | `GET nodes`, `GET nodes/{name}` | `{nodes, stale_after_seconds}`, or one node record (§4.3) |
+| `POST nodes/{name}/rotate-token` | Owner only. Optional body `{"immediate": true}`. Returns 200 `{node, token, installation}` once, with `Cache-Control: no-store`. |
 | `GET models` | Providers, harnesses and runnable model choices (§4.5) | all |
 | `GET repos` | `{repos}`: machine-reported `{node, name, path, branch}` rows; latest inventory per machine, excluding revoked machines | all |
 | `GET schedules[?node=NAME]` | `{schedules}`: every node's schedules in one list (§4.4) |
@@ -352,6 +389,19 @@ and descendants within scope. A lead overriding a local mark receives 403 `owner
 | `GET me` | `{credential_id, owner, member: {id, display_name}, role, capabilities, assignable_roles, invitable_roles, conversation_id?}` |
 
 ### 4.3 Node status
+
+Token rotation keeps the node's identity, jobs and history, advances its revision, and stages a
+replacement. The active token remains valid through a drain or refused activation. The replacement
+becomes active on its first authenticated node protocol request with the correct installation ID,
+at which point the old token stops working. The read-only status probe uses the active token.
+A pending replacement expires after 24 hours if unused, leaving the active token valid. A later
+rotation supersedes any pending replacement.
+
+For a suspected leak, send `{"immediate": true}` or run
+`cs-director node rotate NAME --immediate`. This activates the replacement and invalidates the
+previous token at once. Immediate rotation can strand the node if activation then refuses.
+
+A revoked or unknown node returns 404 `not_found`.
 
 A node record:
 
@@ -385,7 +435,7 @@ Each node holds and fires its own schedules and reports them (outline §5). A sc
  "enabled": true, "missed": "skip", "cron": "0 2 * * *", "timezone": "America/Chicago", "spec": "specs/eval.yaml",
  "task": "tasks/nightly", "next_at": "…", "definition": {}, "reported_at": "…", "removed_at": null,
  "last_firing": {"firing_id": "nightly-eval@2026-11-10T02:00", "state": "done", …}, "pending_change_ids": [],
- "revision": 61}
+ "actions": {"reassign": true}, "revision": 61}
 ```
 
 - `schedule_revision` is the node's own revision of the schedule; `revision` is the record's, as for every record.
@@ -396,6 +446,8 @@ Each node holds and fires its own schedules and reports them (outline §5). A sc
   catch_up, reported_at}`. `state` is `recorded | started | done | error | missed | uncertain`
   (NODE-PROTOCOL.md §9.5). Each firing has a stable `firing_id`.
 - `pending_change_ids` lists the changes not yet confirmed by the node (§6.3).
+- `actions.reassign` reflects the caller’s authority over the current responsible member. The selected replacement must
+  satisfy the assignment rules.
 
 ### 4.5 Models
 
@@ -482,8 +534,8 @@ An object upload needs no idempotency key, because its name is its content. A re
 
 ### 5.1 Live output: `GET runs/{id}/events[?after=SEQ]`
 
-While a run is in progress its node sends its output as numbered events (NODE-PROTOCOL.md §9.3). A run that has
-sent any is listed in its job's `live_run_ids` before the run itself is reported.
+The node registers a run when it reserves the run directory. Its ID appears in the job's `live_run_ids`,
+and the node sends output as numbered events as it becomes available (NODE-PROTOCOL.md §9.3).
 
 ```json
 {"run_id": "…", "job_id": "…", "node": "laptop", "confirmed": 3, "finished": false,
@@ -538,6 +590,8 @@ Landing still runs on the machine (`cs land`), but the node **reports** the outc
 - `state` is `landed`, `failed`, or `refused`. `commit` is required when `state` is `landed` and null otherwise.
   `reason` is required when `state` is `failed` or `refused` (for example a failing check line, `conflict`, or
   `dirty main`).
+- A failed land can include `failed` (up to 20 failing rule messages) and `output_tail`
+  (up to 8192 UTF-8 bytes of gate diagnostics, with URLs and secrets redacted).
 - `attempts` lists earlier records for this run, oldest first. Each entry has `state`, `reason`, `land_id`, and
   `time` (when that attempt was recorded). A first record has `"attempts": []`.
 - When the node reports host probe coverage, the land includes `host_probe_coverage` with `covered`
@@ -549,6 +603,63 @@ Landing still runs on the machine (`cs land`), but the node **reports** the outc
 - `GET runs/{id}` and `GET jobs/{id}` include `land: null | {…}` (jobs also expose `land_state`).
 - Each recorded change emits `event: run.land` with `run_id`, `job_id`, `intent_id`, and the record (§8.2).
   A `change` for the `land`, `run`, and `job` records is published too.
+
+#### Request landing from a job
+
+`POST jobs/{id}/land` requests a land for a finished, writable lane job, using its recorded lane and node.
+Owners can request any eligible job. Admins and members can request
+their own jobs. Lead credentials can request eligible jobs within their scope. Viewers are refused.
+
+`cs mcp` land requests are lead requests. For this endpoint it sends the optional JSON body
+`{"requested_by":"lead"}`. The marker counts only for an owner's credential (a member's request keeps owner confirmation). The Director applies the lead landing policy to that signal and to lead
+credentials. A safe lane with a sandbox check and an approving cross-vendor review can proceed
+automatically. Other lead requests wait for owner approval. Desktop and CLI owner requests omit the
+signal and use the owner confirmation flow.
+
+The response is a 200 approval with `kind: "land"`, `conversation_id: null`, and `job_id`.
+Repeating the POST for the same finished job and run returns its open or landed request.
+After a failure, refusal, denial, or expiry, an eligible job can start a fresh request, subject to
+the late outcome window in the stage table below.
+`GET land-requests/{id}` provides the request to owners and to the admin or member responsible for the job.
+
+Job detail and list rows contain `actions.land`, which indicates whether the caller can start
+a new land request now, and `land_request`, which contains the newest request's
+`{id, stage, revision, progress}` or `null`.
+
+The node pins `commit`, `base`, `diff_stat`, `protected`, `tracing`, and
+`land_check` (`host` or `sandbox`) before moving the request to `approved` or `needs_owner`.
+`diff_stat` is the one-line `git diff --shortstat` text.
+In host mode the check runs with the owner's full permissions. After reviewing the pin, an owner
+confirms it with `POST action-approvals/{id}/decide` and
+`{"decision":"approve","revision":42}`, using the pin's revision. The same revision is required
+with `{"choice":"go","revision":42}` on the answer route. A missing or stale approval revision,
+an unpinned request, or a superseded job is refused with 409. The node checks the live pin again
+before claim and receives 409 if the lane commit, base, path flags, or check mode changed.
+The landing itself verifies the commit, base, and mode before running the check.
+
+The request includes `stage` and `progress` alongside its status and outcome.
+`progress` is null until the node reports it. A snapshot contains `step` (`inspect`,
+`merge`, `gate`, or `commit`), `elapsed_s` (seconds since execution began, which can include a fraction), and
+`rules_failed` (the number of failing check rule lines observed in the current attempt).
+`rules_done` is optional. The current node omits it because the harness does not emit
+a consistent completion marker for successful rules. The latest snapshot remains
+available after the outcome.
+
+| Stage | Meaning |
+|---|---|
+| `pinning` | The request exists and the node has yet to pin the lane. |
+| `waiting_on_owner` | The node pinned the lane and an owner decision is required. |
+| `approved` | The owner confirmed the pin and the node can claim it. |
+| `landing` | The node claimed the request and the final result is pending. The claim expires after five minutes without new progress. |
+| `landed` | Landing succeeded. The successful attempt's `commit` is the landed SHA. |
+| `red` | The gate failed. The failed attempt carries its `reason` and can include `failed` and `output_tail` with the same limits as the land record. |
+| `refused` | The node could not complete the attempt, for example because the lane moved or the pin went stale. |
+| `denied` | The owner denied the request. |
+| `expired` | The request timed out. A claim lease expiry sets `outcome.while_landing: true` and allows the original node to report the final outcome using the same `claim_id` and `claim_revision`. The recorded outcome then determines the stage, for example `landed` or `red`. A different claim receives 409. For 30 minutes after a claim lease expiry, while the job's latest request is still in this stage, `actions.land` is false and `POST jobs/{id}/land` replays that request. The desktop and iPad clients use the same 30-minute window to check for a late outcome. Normal land eligibility resumes when the window ends or an outcome arrives. |
+
+Read `outcome.attempts` for recorded landing attempts. A refused attempt carries its own
+`reason`. A refusal before execution carries `outcome.reason` or `review_reason`.
+An interruption or expiry carries `outcome.reason`.
 
 ### 6.2 Request cancel: `POST jobs/{id}/cancel` (Idempotency-Key)
 
@@ -569,11 +680,14 @@ The cancel travels to the node as a control message (NODE-PROTOCOL.md §9.1), an
 | --- | --- | --- |
 | `requested` | null | recorded; the node has not picked it up. `pending` is true |
 | `received` | null | the node has it (`delivered` is true from here); `pending` is still true |
-| `applied` | `stopped` | the job was stopped, or will never start |
+| `applied` | `stopped` | the job was stopped, will never start, or ended in orphan recovery while cancellation was pending |
 | `applied` | `already_finished` | the job was over before the cancel reached it; also set by the Director when the node reports the job over before picking the cancel up |
 | `refused` | `refused` | the node could not stop it; `detail` says why |
 
-- **Cancel is requested until the node reports an outcome.** A client shows "stopping" for `requested` and
+- An orphan recovery terminal settles a pending cancel as `stopped` in either delivery order
+  with the node’s `stopped` acknowledgment.
+- A cancel stays pending until the node reports an outcome or the Director settles it from a terminal report.
+  A client shows "stopping" for `requested` and
   `received`, and the outcome once there is one. The job ends as usual when the node reports it over.
 - `detail` is the node's own words once it reports, else the Director's explanation of the wait. A node that speaks
   protocol 1 cannot receive control messages: its cancels stay `requested`, and `detail` says so.
@@ -687,6 +801,8 @@ data: {"kind": "job", "id": "01J…", "revision": 42, "record": {…the job as i
 - A comment line (`: ping`) arrives every 15 seconds while the stream is idle.
 - `event: run_event` carries a run's live output (§8.1). It has no `id:` line.
 - `event: run.land` carries a run's land record (§6.4). It has no `id:` line.
+- `event: land_request.updated` carries `{id, job_id, revision, stage, progress}` when an
+  accessible land request changes stage or progress. It has no `id:` line.
 - `authorization_changed` is an affected-member-only `change` event before stream closure.
 - `event: revoked` ends the stream when the credential is revoked.
 - `event: resync` ends the stream when it fell too far behind.
@@ -753,7 +869,8 @@ Browsers: `EventSource` cannot send an `Authorization` header, so a browser clie
 | 403 | `invite_refused` | invite code is invalid, expired, revoked or spent |
 | 429 | `rate_limited` | too many invite exchanges from the same peer; retry after the `Retry-After` delay |
 | 404 | `land_lane_not_found` | no eligible finished lane for the hosted conversation |
-| 404 | `not_found` | missing or hidden route or record, including foreign-org IDs and approvals or credentials outside the caller's visibility |
+| 404 | `unknown_route` | no such route |
+| 404 | `not_found` | missing or hidden record, including foreign-org IDs and approvals or credentials outside the caller's visibility |
 | 409 | `sponsor_ineligible` | adopt the conversation before requesting a host land, install or rollback |
 | 409 | `member_conflict` | protected owner, pending-member transition or enrollment lifecycle conflict |
 | 409 | `protected_credential` | a client attempts to revoke the host-local credential |
@@ -905,12 +1022,20 @@ Every conversation read includes `"lead": true` or `"lead": false`. New rows set
 
 ### 11.2 Records
 
+`post` and `retry` cover posting and resending turns. Model-switch retries also create a
+conversation with the chosen model. `brief` covers sending a peer message from this conversation
+when it has an active allowlisted recipient.
+`regenerate_summary` covers the summary redo route. `delete` covers permanent removal through
+`DELETE conversations/{id}`. The separate `archive` action is reversible.
+
 ```json
 {"conversation_id": "con_…", "title": "…", "node": "laptop", "lead": false, "spec": "spec.yaml", "spec_version": "…",
  "model": "claude-sonnet-4-5", "intent_id": null, "held": false, "state": "running",
  "active_turn_id": "trn_…", "waiting": null, "queued_turn_ids": ["trn_…"], "turns": 7, "summaries": 1,
  "compaction": {"context_window": 200000, "window_source": "table", "threshold_tokens": 119000, "keep_tokens": 59500},
- "attention": null, "created_by": "cred_…", "created_at": "…", "revision": 90}
+ "attention": null, "created_by": "cred_…", "created_at": "…",
+ "actions": {"control": true, "archive": true, "adopt": false, "post": true, "brief": true,
+             "retry": true, "regenerate_summary": true, "delete": true, "set_budget": true}, "revision": 90}
 ```
 
 - `state`: `idle` (nothing to do), `running` (a turn's job is out), `summarising` (the next turn waits for a
@@ -1135,13 +1260,16 @@ actual pay-as-you-go spending (outline §11):
  "budget": {"state": "active", "shown": "$3.75 of $5.00 left", "usd": 5.0, "period": "total", "spent_usd": 1.25,
             "reserved_usd": 0.0, "remaining_usd": 3.75, "resets_at": null, "waiting_job_ids": [],
             "set_by": "cred_…", "set_at": "…"},
- "revision": 120}
+ "actions": {"set_budget": true, "heartbeat": true}, "revision": 120}
 ```
 
 An intent (`POST intents`) and a conversation (`POST conversations`) may name a `project_id`, which must exist (422
 otherwise). A lead may submit an intent with a null or omitted project, or with its conversation's project.
 Any other project receives 403 `owner_only`. A conversation attached to an intent takes the intent's project.
 Naming another project for that conversation is 422. A request that leaves `project_id` out hashes as it did before (§7), so earlier keys still replay.
+
+`set_budget` covers setting or removing project and conversation budgets.
+Project `heartbeat` covers configuring or turning off the heartbeat. The API has no project field-edit route.
 
 ### 12.2 Budgets, and how they are shown
 
@@ -1153,8 +1281,8 @@ as the gateway's source budgets are (WIRE.md, budgets lines; the gateway runs on
 project's day and a source's day are the same day. Times on the wire stay UTC: a period's start, end and `resets_at`
 are those local midnights written in UTC (in UTC−5, `2026-11-10T05:00:00Z`). Where a clock change skips midnight, the
 day starts at the first moment it has. A charge counts in the period its job's reservation was first settled
-(`settled_at`), including a later correction (§12.3). A budget write replaces the budget, so it needs no `Idempotency-Key`; any client credential may make it, since a
-project budget can only narrow what the source budgets allow. Setting, changing or removing one offers any waiting
+(`settled_at`), including a later correction (§12.3). A budget write replaces the budget and needs no
+`Idempotency-Key`. Owners and admins can write project budgets. Setting, changing or removing one offers any waiting
 job that now fits (§12.3).
 
 The `budget` field of a project or conversation:
@@ -1353,9 +1481,12 @@ takes precedence over the stored job reason, terminal reason/error/note, and tur
 Unrecognized evidence falls back to `unknown`. Original terminal evidence and turn detail remain available.
 Budget and stuck subtypes become `budget` and `stuck`; native terminal errors, executor exit errors and provider
 faults become `model_error`; `check` and `preflight_check` become `check_failed`.
+`no_changes` means a writing agent finished without changing anything; it is retryable, and `detail` carries the
+last lines of the agent's final message.
 
 | Code | model_switch_may_help |
 |---|---|
+| `no_changes` | true |
 | `provider_unavailable` | true |
 | `auth_expired` | true |
 | `provider_limit` | true |
@@ -1632,10 +1763,20 @@ After inspection it also has the full `commit` and `base` object IDs and the
 boolean `protected` and `tracing` flags. Review, decision, claim and outcome
 fields appear as they become available. `job_id` and `run_id` are absent.
 
-The node inspects a `pending` request. Automatic approval requires a passing gate and a
-qualifying reviewer run for the pinned commit submitted by a human credential belonging to
-an active owner. A member, admin or lead submission cannot supply that review. A request
-that needs a manual decision is routed to the owner as `needs_owner`. Pending inspections
+The node inspects a `pending` request. Both land routes automatically approve a lead request
+when the pin has neither protected nor tracing paths, its `land_check` is `sandbox`, and a
+review job (`task_type: review`, reviewer agent) approved the exact pinned commit with
+an `approve` or `go` verdict and ran with a different model vendor from every writing run
+on the lane since the pinned base. The Director checks the lane's recorded writer history
+when it cannot establish the base boundary from the record. The vendor comes from the model
+each run reported. When the run reports no model, only an executor template recorded by
+the node for that run can establish the vendor. An unknown vendor requires owner approval.
+The node still runs the land
+gate and records `landed` only if the gate passes. A lead request that fails the eligibility
+check goes to `needs_owner`, with the unmet condition in `review_reason` and
+`outcome.reason`. Requests made by owners and members still require explicit owner
+confirmation of the pin. The node rechecks the live pin before claiming an automatically
+approved request. Pending inspections
 expire after five minutes. Owner decision requests and unclaimed approvals
 expire after 24 hours. An unavailable
 inspection ends the request and allows a fresh request. Only an owner can
@@ -1757,7 +1898,8 @@ List and create use the base path without a trailing slash. Every POST takes
 return 200. A stale revision or a change to a closed entry returns 409.
 Entry IDs start with `dle_`. Entries include `project_id`, `number`, `status`,
 `superseded_by`, `created_at`, `created_by`, `updated_at`, `updated_by`, and
-`revision` alongside the content fields. Changed entries appear on the event
+`revision` alongside the content fields. Entries include `actions: {edit}` for revisions,
+superseding and retiring. Changed entries appear on the event
 stream with kind `decision_log`. There is no hard delete.
 
 `cs mcp` exposes `decision_log(project_id, status?, search?)` and
@@ -1798,7 +1940,10 @@ to zero. `blocked_on` is an array of `{kind, ref}`; `kind` accepts `job`, `item`
 and `external`, and `ref` is a non-empty string. Links are arrays of IDs in `intent_ids`,
 `job_ids`, and `decision_log_entry_ids`. Arrays default to empty. `stop` defaults to false.
 Responses include `item_id`, `project_id`, `created_at`, `created_by`, `updated_at`,
-`updated_by`, and `revision`. Use `dropped` to retire an item and retain its history.
+`updated_by`, `revision`, and `actions: {edit, start, done, reopen, drop, answer}`, including on the plain list.
+`edit` covers field updates. Each transition action reflects permission to submit its status for the current item
+(`start` uses `now`, `done` uses `done`, `reopen` uses `next`, and `drop` uses `dropped`). `answer` covers answering
+an open owner blocker. Use `dropped` to retire an item and retain its history.
 
 Next selects among items with status `next`. Every blocker must clear. A job blocker clears when
 the same-project job finishes. An item blocker clears when the same-project item is done or dropped.
@@ -1891,13 +2036,16 @@ The anonymous enrollment routes use `/api/v1` and have their own checks.
 | `GET` | `/models` | `ReadWork` |
 | `GET` | `/nodes` | `ReadWork` |
 | `GET` | `/nodes/{id}` | `ReadWork` |
+| `POST` | `/nodes/{id}/rotate-token` | `ManageOrgSettings` |
 | `GET` | `/objects/{id}` | `ReadWork` |
 | `GET` | `/peer-message-allowlist` | `ManageOrgSettings` |
 | `GET` | `/projects` | `ReadWork` |
 | `GET` | `/projects/{id}` | `ReadWork` |
 | `GET` | `/projects/{id}/backlog.md` | `ReadWork` |
-| `GET` | `/projects/{id}/backlog/{rest...}` | `ReadWork` |
-| `GET` | `/projects/{id}/decision_log/{rest...}` | `ReadWork` |
+| `GET` | `/projects/{id}/backlog` | `ReadWork` |
+| `GET` | `/projects/{id}/backlog/{id}` | `ReadWork` |
+| `GET` | `/projects/{id}/decision_log` | `ReadWork` |
+| `GET` | `/projects/{id}/decision_log/{id}` | `ReadWork` |
 | `GET` | `/projects/{id}/heartbeat` | `ReadWork` |
 | `GET` | `/repos` | `ReadWork` |
 | `GET` | `/runs` | `ReadWork` |
@@ -1936,6 +2084,8 @@ The anonymous enrollment routes use `/api/v1` and have their own checks.
 | `POST` | `/intents/{id}/jobs` | `StartWork` |
 | `POST` | `/invites` | `ManageMembers` |
 | `POST` | `/jobs/{id}/cancel` | `ControlWork` |
+| `POST` | `/jobs/{id}/land` | `Land` |
+| `GET` | `/land-requests/{id}` | `Land` |
 | `POST` | `/pairings` | `ManageOwnDevices` |
 | `POST` | `/projects` | `EditProjects` |
 | `POST` | `/projects/{id}/backlog` | `EditBacklog` |

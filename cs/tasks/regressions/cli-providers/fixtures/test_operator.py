@@ -20,7 +20,7 @@ def run_case(case):
   for path in (ROOT/'ops/bin').glob('_*.py'):shutil.copy2(path,ops/path.name)
   from native_runtime import stage_native_runtime
   stage_native_runtime(ops)
-  for f in ['_executor.py', '_toolchains.py', '_lanes.py', '_lane_policy.py', '_job_memory.py', '_proc.py', '_vitals.py','executor-templates.json','cli-profiles.json','capture-stimulus','publish-evidence','_harvest_git.py', 'harvest', 'finalize-run']:
+  for f in ['_executor.py', '_toolchains.py', '_lanes.py', '_lane_policy.py', '_land_prefetch.py', '_job_memory.py', '_proc.py', '_vitals.py','executor-templates.json','cli-profiles.json','capture-stimulus','publish-evidence','_harvest_git.py', 'harvest', 'finalize-run']:
    shutil.copy2(ROOT/'ops/bin'/f,ops/f)
   (estate/'ESTATE').write_text('dev\n')  # finalize-run's node identity
   home=root/'personal';home.mkdir();(home/'secret').write_text('private-canary')

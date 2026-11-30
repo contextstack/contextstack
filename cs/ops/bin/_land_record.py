@@ -20,11 +20,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _director_client import Client, DirectorUnreachable, receiver_config  # noqa: E402
+from _job_reason import clip, diagnostic_tail, redact_diagnostic  # noqa: E402
 from _node_env import node_env  # noqa: E402
 
 FINISHED = ("done", "error")
 JOB_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 FAIL_LINE = re.compile(r"\bFAIL\b|^FAILED|^error:")
+FAIL_RULE = "check: FAIL — "
 _MCP = None
 
 
@@ -45,11 +47,10 @@ def _record(result, job_id, root):
     install = _read_json(config / "install.json")
     receiver = _receiver(config / "policy/spool.json")
     url = _director_url(install, receiver)
-    credential = root / "state/director/local-credential"
-    if not url or not credential.is_file():
+    if not url:
         return _miss("no Director configured to record this landing")
     repo, lane = str(result.get("repo") or ""), str(result.get("lane") or "")
-    run_id, err = _resolve_run(url, credential, repo, lane, job_id)
+    run_id, err = _resolve_run(url, root, repo, lane, job_id)
     if err:
         return _miss(err)
     if not isinstance(receiver, dict):
@@ -79,9 +80,9 @@ def _record(result, job_id, root):
     return {"recorded": True, "land_id": land_id}
 
 
-def _resolve_run(url, credential, repo, lane, job_id):
+def _resolve_run(url, root, repo, lane, job_id):
     """The run to report: --job's run, else the newest finished job for this repo and lane."""
-    director, refused = _owner(url, credential)
+    director, refused = _owner(url, root)
     if job_id:
         body, err = _get(director, refused, "jobs/" + urllib.parse.quote(job_id, safe=""))
         if err:
@@ -174,8 +175,7 @@ def _recorder_session(root):
     install = _read_json(config / "install.json")
     receiver = _receiver(config / "policy/spool.json")
     url = _director_url(install, receiver)
-    credential = root / "state/director/local-credential"
-    if not url or not credential.is_file():
+    if not url:
         raise ValueError("no Director configured to record landings")
     if not isinstance(receiver, dict):
         raise ValueError("no director receiver")
@@ -184,7 +184,7 @@ def _recorder_session(root):
              or os.environ.get(cfg["token_env"]) or "")
     if not token:
         raise ValueError("director token %s is not set" % cfg["token_env"])
-    director, refused = _owner(url, credential)
+    director, refused = _owner(url, root)
     body, err = _get(director, refused, "jobs")
     if err:
         raise ValueError(err)
@@ -237,7 +237,12 @@ def _body(result, landed_by, landed_at, landing_branch=None):
         result.get("repo"))
     body = {"state": state, "repo": str(result.get("repo") or ""), "lane": str(result.get("lane") or ""),
             "main": main, "commit": commit if isinstance(commit, str) else None,
-            "reason": reason, "landed_by": landed_by, "landed_at": landed_at}
+            "reason": clip(redact_diagnostic(reason), 4000) if reason else None,
+            "landed_by": landed_by, "landed_at": landed_at}
+    if state == "failed":
+        body["failed"] = [clip(redact_diagnostic(line), 400) for line in result.get("failed", [])
+                          if FAIL_LINE.search(line)][:20]
+        body["output_tail"] = diagnostic_tail(result.get("output_tail", ""))
     gate = result.get("gate", {})
     if gate.get("mode") == "sandbox" and "uncovered" in gate:
         coverage = {"covered": gate["host_only_covered"], "uncovered": gate["uncovered"]}
@@ -327,16 +332,15 @@ def _read_json(path):
     return data if isinstance(data, dict) else {}
 
 
-def _owner(url, credential):
+def _owner(url, root):
     global _MCP
     if _MCP is None:
-        import importlib.util
-        path = Path(__file__).resolve().parents[2] / "scripts" / "cs_mcp.py"
-        spec = importlib.util.spec_from_file_location("_land_record_mcp", path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        scripts = str(Path(__file__).resolve().parents[2] / "scripts")
+        if scripts not in sys.path:
+            sys.path.insert(0, scripts)
+        import cs_mcp as module
         _MCP = module
-    return _MCP.Director(url, credential), _MCP.Refused
+    return _MCP.Director.configured(root, url), _MCP.Refused
 
 
 def _get(director, refused, path):

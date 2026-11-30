@@ -5,12 +5,12 @@
 <native:scroll-view class="w-full h-full bg-theme-background">
     <native:column class="w-full px-4 md:px-24 lg:px-48 py-6">
         <native:column class="w-full gap-2">
-            <native:text class="text-sm text-theme-on-surface-variant">Each pay-as-you-go source needs a budget; a source without one is off. Subscriptions and local models have no dollars to budget. Changing a budget asks for Face ID, Touch ID or your passcode.</native:text>
+            <native:text class="text-sm text-theme-on-surface-variant">Each pay-as-you-go source needs a budget; a source without one is off. Subscriptions and local models have no dollars to budget.</native:text>
 
             @if ($problem !== '')
                 <native:text ref="problem" class="text-sm text-theme-destructive">{{ $problem }}</native:text>
             @endif
-            @include('native.partials.signed-out')
+            @include('native.partials.signed-out', ['screen' => $this])
             @if (! $this->can('manage_source_budgets'))
                 <native:text class="text-sm text-theme-on-surface-variant">Only an owner changes source budgets; your role can read them.</native:text>
             @endif

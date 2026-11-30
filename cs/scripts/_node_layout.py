@@ -557,20 +557,13 @@ def switch_current(rid):
     os.replace(tmp, CURRENT)
 
 
-def pid_live(pid):
-    if not pid:
-        return False
-    try:
-        os.kill(int(pid), 0)
-        return True
-    except PermissionError:
-        return True
-    except (OSError, ValueError, TypeError):
-        return False
-
-
 def active_jobs():
-    """The node's local active jobs (queued, or running under a live pid) from state/dispatch.jsonl."""
+    """The queued jobs and verified workers in state/dispatch.jsonl."""
+    ops = str(Path(__file__).resolve().parents[1] / "ops/bin")
+    if ops not in sys.path:
+        sys.path.insert(0, ops)
+    from _estate_io import worker_live
+
     shelf = ROOT / "state/dispatch.jsonl"
     if not shelf.is_file():
         return []
@@ -593,13 +586,9 @@ def active_jobs():
         if state == "pending":
             out.append({"id": jid, "job_id": str(row.get("director_job") or jid), "state": "queued"})
             continue
-        if state == "running":
-            try:
-                pid = int(row.get("pid") or 0)
-            except (TypeError, ValueError):
-                continue
-            if pid > 0 and pid_live(pid):
-                out.append({"id": jid, "job_id": str(row.get("director_job") or jid), "state": "running", "pid": pid})
+        if state == "running" and worker_live(row):
+            out.append({"id": jid, "job_id": str(row.get("director_job") or jid),
+                        "state": "running", "pid": int(row["pid"])})
     return out
 
 

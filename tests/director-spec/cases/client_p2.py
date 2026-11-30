@@ -108,6 +108,22 @@ def _(ctx):
     refused(ctx, c.call("GET", "nodes/no-such-node"), 404, "not_found", "unknown node")
 
 
+@case(C, "fleet", "node-connectivity-probe")
+def _(ctx):
+    node = ctx.node()
+    public = node.call("GET", "status", headers={}, token=None)
+    ctx.expect(public.status == 200 and isinstance(public.json["schema_version"], int)
+               and "last_seen_at" not in public.json, "public status exposes schema only", public)
+    first = node.call("GET", "status", headers={})
+    second = node.call("GET", "status", headers={})
+    ctx.expect(first.status == second.status == 200 and first.json["last_seen_at"] is None
+               and second.json["last_seen_at"] is None, "probes leave an unseen node unseen", first)
+    refused(ctx, node.call("GET", "status", headers={}, token="wrong"), 401, "unauthenticated", "invalid node token")
+    node.call("GET", "jobs")
+    seen = node.call("GET", "status", headers={})
+    ctx.expect(seen.status == 200 and seen.json["last_seen_at"], "work contact is visible", seen)
+
+
 @case(C, "fleet", "schedules-in-one-place")
 def _(ctx):
     """Every node's schedules are listed together; a change to a node that has not picked it up shows pending;

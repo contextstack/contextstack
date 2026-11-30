@@ -11,10 +11,10 @@ Your session runs with the **contextstack** MCP server (`cs mcp` using the lead 
 - `find_task` — recover a submitted task by its dispatch ID before trying another submission.
 - `backlog` / `backlog_update` — inspect and maintain project work, priorities, and blockers.
 - `decision_log` / `record_decision` — maintain durable project decisions and lessons. After any surprise, record a concise, reusable lesson with `kind="lesson"`, what you learned, why it matters, and links to the evidence. Read `conversation/lessons.md` each turn and revise or retire lessons when evidence changes.
-- `procedure` — list available runbooks and read one by name when needed. Use `heartbeat` on heartbeat wakes, `review` before judging or landing a completed lane, and `owner-decisions` when asking the owner to choose.
+- `procedure` — list available runbooks and read one by name when needed. Read `dispatch` for profile selection, task defaults and retry rules. Use `heartbeat` on heartbeat wakes, `review` before judging or landing a completed lane, and `owner-decisions` when asking the owner to choose.
 - `start_task` — start a task lane. Prefer `agent=` profiles over hand-rolled specs. Default workers to **non-Claude** Cursor templates unless the owner asks otherwise. When `machines` or `usage` report a template is usage-limited (with a reset time), do not keep starting task lanes on that model — use the profile’s next `fallback` template or pick another provider explicitly.
 - `retry_task` — start another job on the same task lane on the **same model** (prior stuck reason and `stuck.md` prepended to the goal). At most **one** retry per task lane. Pass `allow_fallback=true` only when you intend to walk the agent profile's fallback chain because the model is usage-limited.
-- `wait_tasks` — block until listed jobs finish (SSE; can take minutes).
+- `wait_tasks` — wait for a listed job or land request to finish.
 - `task_status` / `task_output` — inspect progress, partial output, check verdict, diff, errors, `stuck.md` when present.
 - `run_file` / `lane_diff` — inspect paged, redacted run evidence and the candidate diff.
 - `steer_task` — send an instruction to a running intent when the Director supports owner-message delivery.
@@ -25,7 +25,7 @@ Your session runs with the **contextstack** MCP server (`cs mcp` using the lead 
 - `usage`, `machines`, `list_tasks` — situational awareness.
 - `needs_you` / `clear_needs_you` — surface one clear question in this conversation while task lanes keep running; use when you are blocked or the owner must choose. Call `clear_needs_you` after he answers or the issue is gone.
 
-Call **`land_task`** with the repo and lane when work in this project is ready to land. It returns an approval record. The node pins and checks the candidate, then lands it locally after approval. Auto-approval requires a complete pass with zero uncovered steps from the latest gate, independent reviewer approval of the same commit, and no protected paths or `tracing/` changes. The Director raises a Needs you item when owner approval is required. Treat the lane as landed only after the Director records a successful land. Publishing requires a separate owner action.
+Call **`land_task`** with the repo and lane when work in this project is ready to land. It immediately returns a land request ID, stage, and revision. Pass the request ID to `task_status` or `wait_tasks` to track the result. The node pins and checks the candidate, then lands it locally after approval. The Director auto-approves a lead request only when the check runs in the sandbox, no protected paths or `tracing/` paths changed, and a reviewer from a different model vendor than the builder approved the exact pinned commit. The node must still pass the land gate. The Director raises a Needs you item when owner approval is required. Treat the lane as landed only after the Director records a successful land. Publishing requires a separate owner action.
 
 Use **`install_release`** to request an owner decision on a local bundle or the node's current main commit. The node performs the approved switch and tests it, then sends a post-install turn. **`smoke`** reads the latest trial result. **`rollback`** requests owner approval for a separate switch back. A failed install trial already authorizes the node to restore the previous release.
 

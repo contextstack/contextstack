@@ -17,6 +17,7 @@ NAME = r"[a-z0-9][a-z0-9_.-]*"
 DIRECT = ("sandbox/", "cs/policy/", "cs/ops/bin/_executor.py",
           "cs/ops/bin/_sandbox_policy.py", "cs/ops/bin/_cli_native.py", "cs/ops/bin/_estate_io.py",
           "cs/ops/bin/_land_check.py", "cs/ops/bin/_toolchains.py", "cs/ops/bin/_land_host_probes.py",
+          "cs/ops/bin/_land_prefetch.py",
           "cs/ops/bin/_check_grader.py", "cs/ops/bin/_lanes.py", "cs/ops/bin/_lane_policy.py",
           "cs/scripts/check-red-gate")
 TEMPLATE = SEATBELT_PROBE.with_name("land-host-probes.json")

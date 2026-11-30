@@ -96,32 +96,24 @@ final class BrowserApproval
     }
 
     /**
-     * Whether this device may approve or deny: the record's `actions.decide`, else the owner rule.
+     * Whether this device may approve or deny: the record's `actions.decide`.
      *
      * @param  array<string, mixed>  $approval
      */
     public static function decidable(array $approval): bool
     {
         return ($approval['status'] ?? null) === 'needs_owner' && ! self::pastExpiry($approval)
-            && RecordActions::allows($approval, 'decide', fn (): bool => self::ownerHere());
+            && RecordActions::allows($approval, 'decide');
     }
 
     /**
-     * Whether this device may answer it as a needs-you item (go or no_go): the record's `actions.answer` only. A
-     * record without it is decided with Approve and Deny instead.
+     * Whether this device may answer it as a needs-you item (go or no_go): the record's `actions.answer`.
      *
      * @param  array<string, mixed>  $approval
      */
     public static function answerable(array $approval): bool
     {
         return ($approval['status'] ?? null) === 'needs_owner' && ! self::pastExpiry($approval)
-            && RecordActions::allows($approval, 'answer', fn (): bool => false);
-    }
-
-    private static function ownerHere(): bool
-    {
-        $identity = app(Identity::class);
-
-        return $identity->legacy() || (bool) ($identity->me()['owner'] ?? false);
+            && RecordActions::allows($approval, 'answer');
     }
 }

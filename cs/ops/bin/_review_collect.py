@@ -40,8 +40,10 @@ def resolve_director(director_url=None, credential_file=None, root=None):
     except (OSError, ValueError):
         record = {}
     url = director_url or record.get("director") or "http://127.0.0.1:8780"
-    cred = Path(credential_file) if credential_file else base_root / "state/director/local-credential"
-    return Director(url, cred)
+    try:
+        return Director.configured(base_root, url, credential_file)
+    except (OSError, ValueError) as error:
+        raise Refused(str(error)) from None
 
 
 def fetch_run_file(director, run_id, rel_path):

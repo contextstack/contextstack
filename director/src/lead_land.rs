@@ -1,7 +1,9 @@
 //! Hosted land requests. The node inspects and executes a pinned local candidate.
 
 use crate::access::Client;
-use crate::action_approvals::{record, record_outcome, reply, touch_conversations};
+use crate::action_approvals::{
+    LAND_TIMED_OUT, land_cutoffs, record, record_outcome, reply, touch_conversations,
+};
 use crate::server::{Call, Reply, State, internal, json, refusal};
 use crate::store::{Record, ScopedConnection, touch, write_tx};
 use crate::util::{now_utc, ulid};
@@ -32,7 +34,7 @@ fn missing() -> Reply {
     refusal(
         404,
         "land_lane_not_found",
-        "no finished lane in this hosted conversation's project",
+        "no eligible finished lane for this land request",
         Value::Null,
     )
 }
@@ -98,160 +100,565 @@ pub fn request(state: &State, call: &Call, client: &Client, conversation: &str) 
             return Ok(missing());
         };
         // A repeated request is also how the lead checks its outcome.
-        let open: Option<String> = tx
-            .query_row(
-                "SELECT id FROM (SELECT * FROM action_approvals WHERE +org_id = :org_id) a
-             JOIN (SELECT approval_id FROM land_requests WHERE +org_id = :org_id) l ON l.approval_id=a.id
-             WHERE node_id=?1
-             AND json_extract(request,'$.repo')=?2 AND json_extract(request,'$.lane')=?3
-             AND ((json_extract(request,'$.target_run_id')=?4 AND status='approved'
-                AND json_extract(outcome,'$.status')='succeeded')
-                OR status IN ('pending','needs_owner') OR (status='approved'
-                AND (outcome IS NULL OR json_extract(outcome,'$.status') IN ('unknown','busy'))))
-             ORDER BY created_at DESC,id DESC LIMIT 1",
-                params![node, repo, lane, run],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(id) = open {
+        if let Some(id) = existing_lane_request(&tx, node, repo, lane, &run)? {
             let row = record(&tx, &id)?.unwrap_or_default();
             return Ok(if row["conversation_id"] == conversation {
-                json(200, &row)
+                json(200, &with_stage(row))
             } else {
                 conflict()
             });
         }
-        let id = format!(
-            "act_{}",
-            ulid()
-                .map_err(rusqlite::Error::InvalidParameterName)?
-                .to_lowercase()
-        );
-        tx.execute(
-            "INSERT INTO action_approvals (org_id,id,conversation_id,node_id,request,created_at,assigned_member_id)
-             VALUES (:org_id,?1,?2,?3,?4,?5,:member_id)",
-            params![
-                id,
-                conversation,
-                node,
-                json!({"kind":"land","repo":repo,"lane":lane,
-                "target_run_id":run,"reason":format!("Land {repo}/{lane} locally"),
-                "argv":["cs","land",repo,lane]})
-                .to_string(),
-                now_utc()
-            ],
+        let id = create(
+            &tx,
+            client,
+            (repo, lane, &run),
+            Some((conversation, node)),
+            None,
+            client.kind == crate::access::Kind::Lead,
         )?;
-        tx.execute(
-            "INSERT INTO land_requests (org_id,approval_id,requested_by_member_id)
-             VALUES (:org_id,?1,?2)",
-            params![id, client.member_id()],
-        )?;
-        touch(&tx, Record::ActionApproval, &id)?;
         tx.commit()?;
-        Ok(reply(&db, &id))
+        let row = record(&db, &id)?.unwrap_or_default();
+        Ok(json(200, &with_stage(row)))
     })();
     result.unwrap_or_else(|e| internal(&e))
 }
 
-// Gate jobs are model-free and tested at the executor's recorded starting HEAD.
-// Reviewer metadata is client-controlled, so only a human owner submission qualifies.
-const EVIDENCE: &str = "
-    SELECT r.row_line,f.sha256,r.verdict FROM (SELECT * FROM intents WHERE +org_id = :org_id) i
-    JOIN (SELECT * FROM conversations WHERE +org_id = :org_id) c ON c.node=i.node
-    JOIN (SELECT * FROM credentials WHERE +org_id = :org_id) k ON k.id=i.created_by
-    LEFT JOIN (SELECT * FROM members WHERE +org_id = :org_id) m ON m.id=k.member_id
-    JOIN (SELECT rowid AS insertion_order,* FROM jobs WHERE +org_id = :org_id) j ON j.intent_id=i.intent_id
-    LEFT JOIN (SELECT * FROM runs WHERE +org_id = :org_id) r
-        ON r.run_id=j.run_id AND r.node_id=j.node_id
-        AND ((?5='gate' AND r.verdict='pass' AND j.state='done')
-             OR (?5='reviewer' AND j.state IN ('done','error')))
-    LEFT JOIN (SELECT * FROM run_files WHERE +org_id = :org_id) f
-        ON f.run_id=r.run_id AND f.path='gate.json' AND f.bytes<=65536
-    WHERE c.conversation_id=?1 AND c.project_id IS i.project_id AND j.node_id=?2
-      AND json_extract(i.meta,'$.repo')=?3 AND json_extract(i.meta,'$.lane')=?4
-      AND json_extract(i.meta,'$.agent')=?5 AND (?5='gate' OR (k.kind IN ('local','device') AND m.role='owner' AND m.status='active'))
-    ORDER BY j.created_at DESC,j.insertion_order DESC";
+// Use the job/run association already supported by action approvals. The node is
+// derived from the job for standalone requests.
+const NODE_LANDS: &str = "
+    FROM (SELECT * FROM action_approvals WHERE +org_id = :org_id) a
+    JOIN (SELECT approval_id FROM land_requests WHERE +org_id = :org_id) l
+      ON l.approval_id=a.id
+    LEFT JOIN (SELECT job_id,node_id FROM jobs WHERE +org_id = :org_id) j ON j.job_id=a.job_id
+    WHERE COALESCE(a.node_id,j.node_id)=?1";
 
-fn verified_lane_run(execution: &Value, request: &Value) -> bool {
-    execution["base_sha"] == request["commit"]
-        && execution["lane"]["repo"] == request["repo"]
-        && execution["lane"]["lane"] == request["lane"]
-        && execution["lane"]["dirty_at_start"] == false
-}
-
-fn policy(
-    state: &State,
+fn existing_lane_request(
     db: &ScopedConnection,
     node: i64,
-    row: &Value,
-) -> rusqlite::Result<&'static str> {
+    repo: &str,
+    lane: &str,
+    run: &str,
+) -> rusqlite::Result<Option<String>> {
+    let [pending_cutoff, decision_cutoff] = land_cutoffs();
+    db.query_row(
+        &format!(
+            "SELECT id {NODE_LANDS}
+          AND json_extract(request,'$.repo')=?2 AND json_extract(request,'$.lane')=?3
+          AND (status IN ('pending','needs_owner') OR (status='approved'
+              AND (outcome IS NULL OR json_extract(outcome,'$.status') IN ('unknown','busy')
+                   OR (json_extract(request,'$.target_run_id')=?4
+                       AND json_extract(outcome,'$.status')='succeeded'))))
+          AND NOT COALESCE({LAND_TIMED_OUT},0)
+          ORDER BY created_at DESC,id DESC LIMIT 1"
+        ),
+        params![node, repo, lane, run, pending_cutoff, decision_cutoff],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+const JOB_LANES: &str = "
+    FROM (SELECT rowid,* FROM jobs WHERE +org_id = :org_id) j
+    JOIN (SELECT * FROM intents WHERE +org_id = :org_id) i ON i.intent_id=j.intent_id
+    JOIN (SELECT * FROM runs WHERE +org_id = :org_id) r ON r.run_id=j.run_id AND r.node_id=j.node_id
+    WHERE j.state='done'
+      AND COALESCE(json_extract(i.meta,'$.repo_read_only'),'false')='false'
+      AND COALESCE(json_extract(i.meta,'$.agent'),'') NOT IN ('gate','reviewer')
+      AND json_extract(r.row_line,'$.lane.repo')=json_extract(i.meta,'$.repo')
+      AND json_extract(r.row_line,'$.lane.lane')=json_extract(i.meta,'$.lane')";
+
+const LATE_OUTCOME_WINDOW_SECONDS: i64 = 1_800;
+
+const LATEST_JOB_REQUEST: &str =
+    "SELECT a.id FROM (SELECT rowid,* FROM action_approvals WHERE +org_id = :org_id) a
+     JOIN (SELECT approval_id FROM land_requests WHERE +org_id = :org_id) l ON l.approval_id=a.id
+     WHERE a.job_id=?1 ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1";
+
+fn create(
+    db: &ScopedConnection,
+    client: &Client,
+    (repo, lane, run): (&str, &str, &str),
+    conversation: Option<(&str, i64)>,
+    job: Option<&str>,
+    lead_requested: bool,
+) -> rusqlite::Result<String> {
+    let id = format!(
+        "act_{}",
+        ulid()
+            .map_err(rusqlite::Error::InvalidParameterName)?
+            .to_lowercase()
+    );
+    let mut request = json!({"kind":"land","repo":repo,"lane":lane,"target_run_id":run,
+                            "reason":format!("Land {repo}/{lane} locally"),"argv":["cs","land",repo,lane]});
+    if lead_requested {
+        request["lead_requested"] = json!(true);
+    }
+    if job.is_some() {
+        // The approvals table keys requests by job, run and JSON. A fresh
+        // approval can pin the same commit and base as a terminal request.
+        request["id"] = json!(id);
+    }
+    db.execute(
+        "INSERT INTO action_approvals
+             (org_id,id,conversation_id,node_id,job_id,run_id,request,created_at,assigned_member_id)
+         VALUES (:org_id,?1,?2,?3,?4,?5,?6,?7,:member_id)",
+        params![
+            id,
+            conversation.map(|(id, _)| id),
+            conversation.map(|(_, node)| node),
+            job,
+            job.map(|_| run),
+            request.to_string(),
+            now_utc()
+        ],
+    )?;
+    db.execute(
+        "INSERT INTO land_requests (org_id,approval_id,requested_by_member_id) VALUES (:org_id,?1,?2)",
+        params![id, client.member_id()],
+    )?;
+    touch(db, Record::ActionApproval, &id)?;
+    Ok(id)
+}
+
+pub(crate) fn standalone_visible(
+    db: &ScopedConnection,
+    client: &Client,
+    id: &str,
+) -> rusqlite::Result<bool> {
+    if client.kind == crate::access::Kind::Lead {
+        let job: Option<String> = db
+            .query_row(
+                "SELECT job_id FROM action_approvals WHERE +org_id = :org_id AND id=?1
+             AND json_extract(request,'$.kind')='land' AND job_id IS NOT NULL",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        return job.map_or(Ok(false), |job| {
+            crate::lead::visible(db, client, Record::Job, &job)
+        });
+    }
+    db.prepare(
+        "SELECT 1 FROM (SELECT id,job_id FROM action_approvals WHERE +org_id = :org_id) a
+         JOIN (SELECT approval_id FROM land_requests WHERE +org_id = :org_id) l ON l.approval_id=a.id
+         JOIN (SELECT job_id,responsible_member_id FROM jobs WHERE +org_id = :org_id) j ON j.job_id=a.job_id
+         WHERE id=?1 AND (?2 OR COALESCE(j.responsible_member_id,:member_id)=?3)",
+    )?.exists(params![id, client.member.scope.role == Some(crate::access::Role::Owner), client.member_id()])
+}
+
+fn standalone_reply(db: &ScopedConnection, client: &Client, id: &str) -> rusqlite::Result<Reply> {
+    if !standalone_visible(db, client, id)? {
+        return Ok(missing());
+    }
+    let mut row = record(db, id)?.unwrap_or_default();
+    row["conversation_id"] = Value::Null;
+    Ok(json(200, &with_stage(row)))
+}
+
+pub(crate) fn with_stage(mut row: Value) -> Value {
+    row["stage"] = json!(stage(&row));
+    row["progress"] = row["progress"].clone();
+    if row["outcome"]["status"] == "interrupted" && row["outcome"]["reason"].is_null() {
+        row["outcome"]["reason"] =
+            json!("The node was interrupted before recording a final landing result.");
+    }
+    row
+}
+
+pub fn detail(state: &State, client: &Client, id: &str) -> Reply {
+    let db = state.store.db();
+    (|| {
+        crate::action_approvals::expire_land_requests(&db)?;
+        standalone_reply(&db, client, id)
+    })()
+    .unwrap_or_else(|e| internal(&e))
+}
+
+pub fn request_job(state: &State, call: &Call, client: &Client, job: &str) -> Reply {
+    let body: Value = serde_json::from_slice(&call.body).unwrap_or_default();
+    // Lead credentials are always lead requests. An owner's own `cs mcp` marks its requests as a lead's so D16
+    // applies; the marker is ignored for anyone else, so a member cannot opt out of owner confirmation.
+    let lead_requested = client.kind == crate::access::Kind::Lead
+        || (body["requested_by"] == "lead"
+            && client.member.scope.role == Some(crate::access::Role::Owner));
+    let mut db = state.store.db();
+    let result = (|| -> rusqlite::Result<Reply> {
+        crate::action_approvals::expire_land_requests(&db)?;
+        let tx = write_tx(&mut db)?;
+        let (repo, lane, run) = match job_land(&tx, job)? {
+            JobLand::Ready { repo, lane, run } => (repo, lane, run),
+            JobLand::Replay(id) => return standalone_reply(&tx, client, &id),
+            JobLand::Missing => return Ok(missing()),
+            JobLand::Blocked => return Ok(conflict()),
+        };
+        let id = create(
+            &tx,
+            client,
+            (&repo, &lane, &run),
+            None,
+            Some(job),
+            lead_requested,
+        )?;
+        tx.commit()?;
+        standalone_reply(&db, client, &id)
+    })();
+    result.unwrap_or_else(|e| internal(&e))
+}
+
+pub(crate) enum JobLand {
+    Ready {
+        repo: String,
+        lane: String,
+        run: String,
+    },
+    Replay(String),
+    Missing,
+    Blocked,
+}
+
+// The POST route and the job projection both apply the Land policy before
+// checking whether a new request can be created.
+pub(crate) fn job_land(db: &ScopedConnection, job: &str) -> rusqlite::Result<JobLand> {
+    let Some((node, run, repo, lane)) = db.query_row(
+        &format!("SELECT j.node_id,j.run_id,json_extract(i.meta,'$.repo'),json_extract(i.meta,'$.lane')
+                 {JOB_LANES} AND j.job_id=?1 AND r.verdict='pass'"),
+        [job],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
+    ).optional()? else {
+        return Ok(JobLand::Missing);
+    };
+    if !slug(&repo) || !slug(&lane) {
+        return Ok(JobLand::Missing);
+    }
+    // Expiring a claim touches its approval, so its revision records when the window began.
+    let awaiting_outcome: Option<String> = db
+        .query_row(
+            &format!(
+                "SELECT id FROM action_approvals WHERE +org_id = :org_id
+                 AND id=({LATEST_JOB_REQUEST}) AND status='expired'
+                 AND json_type(outcome,'$.while_landing')='true'
+                 AND (SELECT at FROM changes WHERE +org_id = :org_id AND seq=action_approvals.revision)>?2"
+            ),
+            params![job, crate::util::utc_in(-LATE_OUTCOME_WINDOW_SECONDS)],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(id) = awaiting_outcome {
+        return Ok(JobLand::Replay(id));
+    }
+    if !current_job(db, node, &repo, &lane, job, &run)? {
+        return Ok(JobLand::Blocked);
+    }
+    if let Some(id) = existing_lane_request(db, node, &repo, &lane, &run)? {
+        let row = record(db, &id)?.unwrap_or_default();
+        return Ok(if row["job_id"] == job && row["run_id"] == run {
+            JobLand::Replay(id)
+        } else {
+            JobLand::Blocked
+        });
+    }
+    if db.prepare(
+        "SELECT 1 FROM lands WHERE +org_id = :org_id AND run_id=?1 AND current=1 AND state='landed'",
+    )?.exists([&run])? {
+        return Ok(JobLand::Blocked);
+    }
+    Ok(JobLand::Ready { repo, lane, run })
+}
+
+pub(crate) fn stage(row: &Value) -> &'static str {
+    let outcome = &row["outcome"];
+    match text(row, "status") {
+        "pending" => "pinning",
+        "needs_owner" => "waiting_on_owner",
+        "denied" => "denied",
+        "approved" => match text(outcome, "status") {
+            "succeeded" => "landed",
+            "failed"
+                if outcome["attempts"]
+                    .as_array()
+                    .and_then(|a| a.last())
+                    .is_some_and(|attempt| attempt["state"] == "refused") =>
+            {
+                "refused"
+            }
+            "failed" => "red",
+            "refused" | "interrupted" => "refused",
+            _ if row["claimed_at"].is_null() => "approved",
+            _ => "landing",
+        },
+        _ => "expired",
+    }
+}
+
+const STALE_PIN: &str = "The approved lane pin or finished run changed before execution.";
+
+pub(crate) fn job_request(db: &ScopedConnection, job: &str) -> rusqlite::Result<Value> {
+    let id: Option<String> = db
+        .query_row(LATEST_JOB_REQUEST, [job], |r| r.get(0))
+        .optional()?;
+    if let Some(id) = id
+        && let Some(row) = record(db, &id)?
+    {
+        return Ok(
+            json!({"id":id,"stage":stage(&row),"revision":row["revision"],"progress":row["progress"]}),
+        );
+    }
+    Ok(Value::Null)
+}
+
+fn current_job(
+    db: &ScopedConnection,
+    node: i64,
+    repo: &str,
+    lane: &str,
+    job: &str,
+    run: &str,
+) -> rusqlite::Result<bool> {
+    db.prepare(&format!(
+        "SELECT 1 FROM (SELECT j.job_id,j.run_id {JOB_LANES} AND j.node_id=?1
+          AND json_extract(i.meta,'$.repo')=?2 AND json_extract(i.meta,'$.lane')=?3
+          ORDER BY j.created_at DESC,j.rowid DESC LIMIT 1) WHERE job_id=?4 AND run_id=?5"
+    ))?
+    .exists(params![node, repo, lane, job, run])
+}
+
+pub(crate) fn current_job_pin(db: &ScopedConnection, row: &Value) -> rusqlite::Result<bool> {
+    let job = text(row, "job_id");
+    let node = db.query_row(
+        "SELECT node_id FROM jobs WHERE +org_id=:org_id AND job_id=?1",
+        [job],
+        |r| r.get(0),
+    )?;
+    current_job(
+        db,
+        node,
+        text(row, "repo"),
+        text(row, "lane"),
+        job,
+        text(row, "target_run_id"),
+    )
+}
+
+// Match reviewer runs to the target builder's project (or its projectless
+// conversation), node and lane. The node executes the actual land gate.
+const EVIDENCE: &str = "
+    SELECT builder.row_line, builder.usage, review.row_line, review.usage
+    FROM (SELECT * FROM runs WHERE +org_id = :org_id) builder
+    JOIN (SELECT * FROM jobs WHERE +org_id = :org_id) bj
+      ON bj.run_id=builder.run_id AND bj.node_id=builder.node_id
+    JOIN (SELECT * FROM intents WHERE +org_id = :org_id) bi ON bi.intent_id=bj.intent_id
+    JOIN (SELECT * FROM intents WHERE +org_id = :org_id) ri
+      ON ri.project_id IS bi.project_id
+      AND (bi.project_id IS NOT NULL OR ri.lead_conversation_id IS bi.lead_conversation_id)
+    JOIN (SELECT * FROM jobs WHERE +org_id = :org_id) rj
+      ON rj.intent_id=ri.intent_id AND rj.node_id=bj.node_id AND rj.state='done'
+    JOIN (SELECT * FROM runs WHERE +org_id = :org_id) review
+      ON review.run_id=rj.run_id AND review.node_id=rj.node_id AND review.verdict='pass'
+    WHERE builder.run_id=?1 AND builder.node_id=?2
+      AND json_extract(ri.meta,'$.repo')=?3 AND json_extract(ri.meta,'$.lane')=?4
+      AND json_extract(ri.meta,'$.agent')='reviewer' AND json_extract(ri.meta,'$.task_type')='review'";
+
+// A writer whose recorded result is the pinned base authored the base itself.
+// Keep other runs when the Director cannot prove their changes predate the pin.
+const LANE_WRITERS: &str = "
+    SELECT r.row_line, r.usage
+    FROM (SELECT * FROM runs WHERE +org_id = :org_id) r
+    LEFT JOIN (SELECT * FROM jobs WHERE +org_id = :org_id) j ON j.node_id=r.node_id
+      AND (j.job_id=r.job_id OR (r.job_id IS NULL AND j.run_id=r.run_id))
+    LEFT JOIN (SELECT * FROM intents WHERE +org_id = :org_id) i ON i.intent_id=j.intent_id
+    WHERE r.node_id=?1 AND json_extract(r.row_line,'$.lane.repo')=?2
+      AND json_extract(r.row_line,'$.lane.lane')=?3
+      AND json_extract(r.row_line,'$.lane.commit') IS NOT ?4
+      AND (json_type(r.row_line,'$.lane.commit')='text'
+           OR CASE json_extract(i.meta,'$.writes')
+                WHEN 'true' THEN 1 WHEN 'false' THEN 0
+                ELSE COALESCE(json_extract(i.meta,'$.agent'),'') NOT IN
+                     ('gate','reviewer','researcher','verifier','action-reviewer')
+              END)";
+
+fn run_vendor(run: &Value, usage: &Value) -> Option<&'static str> {
+    if let Some(model) = usage["source"]["reported_model"]
+        .as_str()
+        .filter(|model| !model.trim().is_empty())
+    {
+        return model_vendor(model);
+    }
+    // Only a snapshot supplied by the node describes the template it used.
+    let template = &run["executor_template"];
+    if let Some(model) = template["args"].as_array().and_then(|args| {
+        args.windows(2)
+            .find(|pair| pair[0] == "--model")
+            .and_then(|pair| pair[1].as_str())
+    }) {
+        return model_vendor(model);
+    }
+    let binary = template["binary"].as_str()?;
+    if binary == "cursor-agent" {
+        return None;
+    }
+    match template["harness"]["provider"].as_str() {
+        Some("anthropic") => Some("anthropic"),
+        Some("openai") => Some("openai"),
+        Some("google") => Some("google"),
+        Some("xai") => Some("xai"),
+        Some("cursor") => Some("cursor"),
+        None if binary == "claude" => Some("anthropic"),
+        _ => None,
+    }
+}
+
+fn different_vendor(builder: Option<&str>, reviewer: &str) -> bool {
+    builder.is_some_and(|vendor| vendor != reviewer)
+}
+
+fn run_evidence(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<(Value, Option<&'static str>)> {
+    let run = row
+        .get::<_, Option<String>>(column)?
+        .and_then(|line| serde_json::from_str(&line).ok())
+        .unwrap_or_default();
+    let usage = serde_json::from_str(&row.get::<_, String>(column + 1)?).unwrap_or_default();
+    let vendor = run_vendor(&run, &usage);
+    Ok((run, vendor))
+}
+
+fn model_vendor(model: &str) -> Option<&'static str> {
+    let model = model.split_once(':').map_or(model, |(_, model)| model);
+    let model = model.trim().rsplit('/').next()?;
+    let model = model.strip_prefix("cursor-").unwrap_or(model);
+    match model.split('-').next()? {
+        "claude" | "opus" | "sonnet" | "haiku" => Some("anthropic"),
+        "gpt" | "codex" | "o1" | "o2" | "o3" | "o4" => Some("openai"),
+        "gemini" => Some("google"),
+        "grok" => Some("xai"),
+        "composer" => Some("cursor"),
+        _ => None,
+    }
+}
+
+fn policy(db: &ScopedConnection, node: i64, row: &Value) -> rusqlite::Result<&'static str> {
     if row["protected"] != false {
-        return Ok("Protected paths changed or could not be verified.");
+        return Ok("waiting for owner: protected paths changed");
     }
     if row["tracing"] != false {
-        return Ok("The lane changes tracing/.");
+        return Ok("waiting for owner: tracing paths changed");
     }
-    let mut stmt = db.prepare(EVIDENCE)?;
-    let mut for_role = |role| {
-        stmt.query_map(
+    match row["land_check"].as_str() {
+        Some("sandbox") => {}
+        Some("host") => return Ok("waiting for owner: check runs in host mode"),
+        _ => return Ok("waiting for owner: sandbox check mode could not be verified"),
+    }
+    let mut writers = db.prepare(LANE_WRITERS)?;
+    let writers = writers
+        .query_map(
             params![
-                text(row, "conversation_id"),
                 node,
                 text(row, "repo"),
                 text(row, "lane"),
-                role
+                text(row, "base")
             ],
-            |r| {
-                Ok((
-                    r.get::<_, Option<String>>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            },
-        )
-        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
-    };
-    // The newest gate takes precedence, including a running or failed gate.
-    let gate = for_role("gate")?
-        .into_iter()
-        .next()
-        .and_then(|(execution, hash, _)| {
-            let execution: Value = serde_json::from_str(execution.as_deref()?).ok()?;
-            if execution["model"] != "gate" || !verified_lane_run(&execution, row) {
-                return None;
-            }
-            serde_json::from_slice::<Value>(&state.store.read_object(&hash?)?).ok()
-        })
-        .unwrap_or_default();
-    if gate["verdict"] != "pass"
-        || gate["complete"] != true
-        || !gate["uncovered"].as_array().is_some_and(Vec::is_empty)
-    {
-        return Ok("The latest gate lacks a complete pass for this commit.");
-    }
-    for (execution, _, verdict) in for_role("reviewer")? {
-        let Some(execution) = execution.and_then(|json| serde_json::from_str::<Value>(&json).ok())
-        else {
-            continue;
-        };
-        if execution["base_sha"] == row["commit"] {
-            return Ok(
-                if verdict.as_deref() == Some("pass")
-                    && verified_lane_run(&execution, row)
-                    && execution["review_verdict"] == "approve"
-                {
-                    ""
-                } else {
-                    "The newest independent reviewer did not approve this commit."
-                },
-            );
+            |r| Ok(run_evidence(r, 0)?.1),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut stmt = db.prepare(EVIDENCE)?;
+    let reviews = stmt.query_map(
+        params![
+            text(row, "target_run_id"),
+            node,
+            text(row, "repo"),
+            text(row, "lane")
+        ],
+        |r| Ok((run_evidence(r, 0)?.1, run_evidence(r, 2)?)),
+    )?;
+    for review in reviews {
+        let (builder, (review, reviewer)) = review?;
+        if review["base_sha"] == row["commit"]
+            && review["lane"]["repo"] == row["repo"]
+            && review["lane"]["lane"] == row["lane"]
+            && review["lane"]["dirty_at_start"] == false
+            && matches!(review["review_verdict"].as_str(), Some("approve" | "go"))
+            && reviewer.is_some_and(|reviewer| {
+                different_vendor(builder, reviewer)
+                    && writers
+                        .iter()
+                        .all(|writer| different_vendor(*writer, reviewer))
+            })
+        {
+            return Ok("");
         }
     }
-    Ok("No independent reviewer lane approved this commit.")
+    Ok("waiting for owner: no approving review from a different vendor")
+}
+
+#[test]
+fn land_same_reported_model_across_labels() {
+    let builder = json!({"model": "claude-code"});
+    let review = json!({"model": "codex"});
+    let usage = json!({"source": {"reported_model": "gpt-6.2-sol"}});
+    assert!(
+        run_vendor(&review, &usage)
+            .is_some_and(|reviewer| !different_vendor(run_vendor(&builder, &usage), reviewer))
+    );
+}
+
+#[test]
+fn land_reported_model_takes_precedence() {
+    let run = json!({
+        "model": "codex",
+        "executor_template": {"binary": "codex", "harness": {"provider": "openai"}},
+    });
+    let mut usage = json!({"source": {"reported_model": "claude-opus-5-5"}});
+    assert_eq!(run_vendor(&run, &usage), Some("anthropic"));
+    usage["source"]["reported_model"] = json!("unrecognised");
+    assert_eq!(run_vendor(&run, &usage), None);
+}
+
+#[test]
+fn land_missing_reported_model_requires_recorded_template() {
+    let mut run = json!({"model": "codex:gpt-6.2-sol"});
+    let usage = json!({"source": {"model": "gpt-6.2-sol"}});
+    assert_eq!(run_vendor(&run, &usage), None);
+    assert!(!different_vendor(run_vendor(&run, &usage), "anthropic"));
+    run["executor_template"] =
+        serde_json::json!({"binary": "cursor-agent", "args": ["--model", "o2-preview"]});
+    assert_eq!(run_vendor(&run, &usage), Some("openai"));
+    run["executor_template"] =
+        serde_json::json!({"binary": "opencode", "harness": {"provider": "vllm"}});
+    assert_eq!(run_vendor(&run, &usage), None);
+}
+
+#[test]
+fn land_model_vendors() {
+    for (model, expected) in [
+        (
+            "cursor-sonnet:claude-sonnet-5-thinking-high",
+            Some("anthropic"),
+        ),
+        ("cursor-sol:gpt-5.6-sol-high", Some("openai")),
+        ("codex:gpt-6.2-sol", Some("openai")),
+        ("pi:openai-codex/gpt-6.1-sol", Some("openai")),
+        ("harness:claude-sonnet-4-20250514", Some("anthropic")),
+        ("harness:gpt-4o", Some("openai")),
+        ("harness:local-coder", None),
+        ("cursor-agent:auto", None),
+        ("opus", Some("anthropic")),
+        ("sonnet", Some("anthropic")),
+        ("gpt-5.6-sol", Some("openai")),
+        ("gemini-4-hydrogen", Some("google")),
+        ("cursor-claude-sonnet-5-thinking-high", Some("anthropic")),
+        ("cursor-gpt-5.3-codex-high", Some("openai")),
+        ("cursor-gemini-4-hydrogen", Some("google")),
+        ("cursor-grok-4.7-high", Some("xai")),
+        ("cursor-composer-2.5", Some("cursor")),
+        ("unknown", None),
+    ] {
+        assert_eq!(model_vendor(model), expected, "{model}");
+    }
 }
 
 fn inspect(
-    state: &State,
     db: &ScopedConnection,
     node: i64,
     id: &str,
@@ -259,6 +666,14 @@ fn inspect(
     body: &Value,
 ) -> rusqlite::Result<Reply> {
     let (commit, base) = (text(body, "commit"), text(body, "base"));
+    let standalone = row["job_id"].is_string();
+    let mode = matches!(body["land_check"].as_str(), Some("host" | "sandbox"));
+    let diff_stat = body["diff_stat"]
+        .as_str()
+        .is_some_and(|stat| stat.len() <= 4096);
+    if standalone && !(mode && diff_stat) {
+        return Ok(bad("a land_check mode and diff_stat are required"));
+    }
     if !oid(commit)
         || !oid(base)
         || !body["protected"].is_boolean()
@@ -271,13 +686,24 @@ fn inspect(
     for key in ["commit", "base", "protected", "tracing"] {
         row[key] = body[key].clone();
     }
-    let prior: Option<bool> = db
+    if mode {
+        row["land_check"] = body["land_check"].clone();
+    }
+    let tx = db.unchecked_transaction()?;
+    let lead_requested: bool = tx.query_row(
+        "SELECT COALESCE(json_extract(request,'$.lead_requested'),0)
+         FROM action_approvals WHERE +org_id = :org_id AND id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    let prior: Option<bool> = tx
         .query_row(
-            "SELECT COALESCE(json_extract(outcome,'$.status')='failed',0)
-           FROM action_approvals WHERE +org_id = :org_id AND node_id=?1
+            &format!(
+                "SELECT COALESCE(json_extract(outcome,'$.status') IN ('failed','expired'),0) {NODE_LANDS}
            AND json_extract(request,'$.repo')=?2 AND json_extract(request,'$.lane')=?3
            AND json_extract(request,'$.commit')=?4 AND (status='denied' OR claimed_at IS NOT NULL)
-           ORDER BY 1 LIMIT 1",
+           ORDER BY 1 LIMIT 1"
+            ),
             params![node, text(&row, "repo"), text(&row, "lane"), commit],
             |r| r.get(0),
         )
@@ -285,10 +711,10 @@ fn inspect(
     let already_decided = prior == Some(false);
     let reason = if already_decided {
         "This lane commit was already claimed or denied."
-    } else if prior == Some(true) {
-        "An earlier landing attempt failed. The owner must approve another attempt."
+    } else if lead_requested {
+        policy(&tx, node, &row)?
     } else {
-        policy(state, db, node, &row)?
+        "The owner must approve this pinned land request."
     };
     let (status, verdict) = if reason.is_empty() {
         ("approved", "go")
@@ -297,17 +723,23 @@ fn inspect(
     } else {
         ("needs_owner", "no_go")
     };
-    let pin = json!({
+    let mut pin = json!({
         "commit":commit,"base":base,"protected":body["protected"],"tracing":body["tracing"],
         "reason": format!("Land {}/{} at {commit} locally", text(&row,"repo"), text(&row,"lane"))
     });
-    let tx = db.unchecked_transaction()?;
+    if mode {
+        pin["land_check"] = row["land_check"].clone();
+    }
+    if diff_stat {
+        pin["diff_stat"] = body["diff_stat"].clone();
+    }
     if tx.execute(
         "UPDATE action_approvals SET request=json_patch(request,?2),status=?3,verdict=?4,
             review_reason=?5,reviewed_at=?6,
-            outcome=CASE WHEN ?3='needs_owner' THEN json_object('status','waiting_on_owner') END
+            outcome=CASE WHEN ?3='needs_owner' THEN json_object('status','waiting_on_owner','reason',?5)
+                         WHEN ?7 AND ?3='expired' THEN json_object('status','refused','reason',?5) END
             WHERE +org_id = :org_id AND id=?1 AND status='pending'",
-        params![id, pin.to_string(), status, verdict, reason, now_utc()],
+        params![id, pin.to_string(), status, verdict, reason, now_utc(), standalone],
     )? == 0
     {
         return Ok(conflict());
@@ -319,32 +751,51 @@ fn inspect(
 }
 
 fn claim(
-    state: &State,
     db: &ScopedConnection,
     node: i64,
     id: &str,
     row: &Value,
+    body: &Value,
 ) -> rusqlite::Result<Reply> {
+    let Some(claim_id) = body["claim_id"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+    else {
+        return Ok(bad("invalid land claim id"));
+    };
+    if stage(row) == "landing" && row["claim_id"] == claim_id {
+        return Ok(json(200, row));
+    }
     if row["status"] != "approved" || !row["claimed_at"].is_null() {
         return Ok(conflict());
     }
-    let current = target(
-        db,
-        text(row, "conversation_id"),
-        text(row, "repo"),
-        text(row, "lane"),
-    )?;
-    let target_changed = current
-        .as_ref()
-        .is_none_or(|(n, run)| *n != node || run != text(row, "target_run_id"));
-    let reason = if target_changed {
+    let tx = db.unchecked_transaction()?;
+    let standalone = row["job_id"].is_string();
+    let pin_changed = (standalone
+        || (row["decided_by"].is_null() && row["land_check"].is_string()))
+        && ["commit", "base", "land_check", "protected", "tracing"]
+            .iter()
+            .any(|&key| body[key] != row[key]);
+    let target_changed = if standalone {
+        !current_job_pin(&tx, row)?
+    } else {
+        target(
+            &tx,
+            text(row, "conversation_id"),
+            text(row, "repo"),
+            text(row, "lane"),
+        )?
+        .is_none_or(|(n, run)| n != node || run != text(row, "target_run_id"))
+    };
+    let reason = if pin_changed || (standalone && target_changed) {
+        STALE_PIN
+    } else if target_changed {
         "The lane's finished run changed before execution."
     } else if row["decided_by"].is_null() {
-        policy(state, db, node, row)?
+        policy(&tx, node, row)?
     } else {
         ""
     };
-    let tx = db.unchecked_transaction()?;
     if reason.is_empty() {
         if tx.execute(
             "UPDATE action_approvals SET claimed_at=?2,outcome=json_object('status','unknown')
@@ -357,11 +808,11 @@ fn claim(
     } else {
         tx.execute(
             "UPDATE action_approvals SET status=?2,verdict='no_go',review_reason=?3,reviewed_at=?4,
-             outcome=json_object('status',CASE WHEN ?2='expired' THEN 'expired' ELSE 'waiting_on_owner' END)
+             outcome=json_object('status',CASE WHEN ?2='expired' THEN 'expired' ELSE 'waiting_on_owner' END,'reason',?3)
              WHERE +org_id = :org_id AND id=?1 AND status='approved' AND claimed_at IS NULL",
             params![
                 id,
-                if target_changed {
+                if pin_changed || target_changed {
                     "expired"
                 } else {
                     "needs_owner"
@@ -371,7 +822,14 @@ fn claim(
             ],
         )?;
     }
-    touch(&tx, Record::ActionApproval, id)?;
+    let revision = touch(&tx, Record::ActionApproval, id)?;
+    if reason.is_empty() {
+        tx.execute(
+            "UPDATE action_approvals SET request=json_set(request,'$.claim_revision',?2,'$.claim_id',?3)
+             WHERE +org_id = :org_id AND id=?1",
+            params![id, revision, claim_id],
+        )?;
+    }
     touch_conversations(&tx, id)?;
     tx.commit()?;
     Ok(if reason.is_empty() {
@@ -388,13 +846,13 @@ pub fn node(state: &State, call: &Call, node: i64, path: &str) -> Reply {
         crate::action_approvals::expire_land_requests(&db)?;
         match (call.method.as_str(), parts.as_slice()) {
             ("GET", ["land-requests"]) => {
-                let mut stmt = db.prepare(
-                "SELECT id FROM (SELECT * FROM action_approvals WHERE +org_id = :org_id) a
-                    JOIN (SELECT approval_id FROM land_requests WHERE +org_id = :org_id) l ON l.approval_id=a.id
-                    WHERE node_id=?1
-                    AND status IN ('pending','approved') AND claimed_at IS NULL
-                    ORDER BY created_at,id LIMIT 100",
-            )?;
+                let mut stmt = db.prepare(&format!(
+                    "SELECT id {NODE_LANDS} AND status IN ('pending','approved')
+                     AND (claimed_at IS NULL OR (status='approved'
+                          AND json_extract(outcome,'$.status')='unknown'
+                          AND json_extract(request,'$.claim_id') IS NOT NULL))
+                     ORDER BY claimed_at IS NOT NULL,created_at,id LIMIT 100"
+                ))?;
                 let ids = stmt.query_map([node], |r| r.get::<_, String>(0))?;
                 let mut rows = Vec::new();
                 for id in ids {
@@ -403,18 +861,19 @@ pub fn node(state: &State, call: &Call, node: i64, path: &str) -> Reply {
                 Ok(json(200, &json!({"land_requests":rows})))
             }
             ("POST", ["land-requests", id, op]) => {
-                if !db.prepare("SELECT 1 FROM (SELECT * FROM action_approvals WHERE +org_id = :org_id) a
-                JOIN (SELECT approval_id FROM land_requests WHERE +org_id = :org_id) l ON l.approval_id=a.id
-                WHERE id=?1 AND node_id=?2")?
-                    .exists(params![id,node])? {
+                if !db
+                    .prepare(&format!("SELECT 1 {NODE_LANDS} AND id=?2"))?
+                    .exists(params![node, id])?
+                {
                     return Ok(missing());
                 }
                 let row = record(&db, id)?.unwrap_or_default();
-                let body: Value = serde_json::from_slice(&call.body).unwrap_or_default();
+                let mut body: Value = serde_json::from_slice(&call.body).unwrap_or_default();
                 match *op {
-                    "inspect" => inspect(state, &db, node, id, row, &body),
+                    "inspect" => inspect(&db, node, id, row, &body),
                     "unavailable" => unavailable(&db, id),
-                    "claim" => claim(state, &db, node, id, &row),
+                    "claim" => claim(&db, node, id, &row, &body),
+                    "progress" => update_progress(&db, id, &row, &body),
                     "outcome" => {
                         if body["status"] == "busy" {
                             return release_busy(&db, id, &row, &body);
@@ -422,16 +881,32 @@ pub fn node(state: &State, call: &Call, node: i64, path: &str) -> Reply {
                         if !valid_outcome(&body) {
                             return Ok(bad("invalid land outcome"));
                         }
-                        Ok(if record_outcome(&db, id, &body.to_string())? {
-                            reply(&db, id)
-                        } else {
-                            conflict()
-                        })
+                        let Some(revision) = body["claim_revision"].as_i64() else {
+                            return Ok(conflict());
+                        };
+                        let Some(fields) = body.as_object_mut() else {
+                            return Ok(bad("invalid land outcome"));
+                        };
+                        fields.remove("claim_revision");
+                        let claim_id = fields.remove("claim_id");
+                        let claim_id = match claim_id.as_ref() {
+                            Some(Value::String(id)) => Some(id.as_str()),
+                            None => None,
+                            _ => return Ok(conflict()),
+                        };
+                        let claim = (revision, claim_id);
+                        Ok(
+                            if record_outcome(&db, id, &body.to_string(), Some(claim))? {
+                                reply(&db, id)
+                            } else {
+                                conflict()
+                            },
+                        )
                     }
-                    _ => Ok(missing()),
+                    _ => Ok(crate::server::unknown_route()),
                 }
             }
-            _ => Ok(missing()),
+            _ => Ok(crate::server::unknown_route()),
         }
     })();
     result.unwrap_or_else(|e| internal(&e))
@@ -454,6 +929,61 @@ fn unavailable(db: &ScopedConnection, id: &str) -> rusqlite::Result<Reply> {
     Ok(reply(db, id))
 }
 
+fn update_progress(
+    db: &ScopedConnection,
+    id: &str,
+    row: &Value,
+    body: &Value,
+) -> rusqlite::Result<Reply> {
+    let progress = &body["progress"];
+    let Some(elapsed) = progress["elapsed_s"]
+        .as_f64()
+        .filter(|s| s.is_finite() && *s >= 0.0)
+    else {
+        return Ok(bad("invalid land progress"));
+    };
+    if body["claim_revision"].as_i64().is_none()
+        || !matches!(
+            text(progress, "step"),
+            "inspect" | "merge" | "gate" | "commit"
+        )
+        || progress["rules_failed"].as_u64().is_none()
+        || progress
+            .get("rules_done")
+            .is_some_and(|n| n.as_u64().is_none())
+        || progress
+            .as_object()
+            .is_none_or(|o| o.len() != 3 + usize::from(o.contains_key("rules_done")))
+    {
+        return Ok(bad("invalid land progress"));
+    }
+    if row["claim_revision"] != body["claim_revision"] {
+        return Ok(conflict());
+    }
+    if row["progress"] == *progress {
+        return Ok(reply(db, id));
+    }
+    if stage(row) != "landing"
+        || row["progress"]["elapsed_s"]
+            .as_f64()
+            .is_some_and(|last| last >= elapsed)
+    {
+        return Ok(conflict());
+    }
+    let tx = db.unchecked_transaction()?;
+    if tx.execute(
+        "UPDATE action_approvals SET request=json_set(request,'$.progress',json(?2),'$.claim_progress_at',?4)
+         WHERE +org_id = :org_id AND id=?1 AND revision=?3",
+        params![id, progress.to_string(), row["revision"].as_i64(), now_utc()],
+    )? == 0
+    {
+        return Ok(conflict());
+    }
+    touch(&tx, Record::ActionApproval, id)?;
+    tx.commit()?;
+    Ok(reply(db, id))
+}
+
 fn release_busy(
     db: &ScopedConnection,
     id: &str,
@@ -463,8 +993,9 @@ fn release_busy(
     let Some(revision) = body["claim_revision"].as_i64().filter(|r| *r > 0) else {
         return Ok(bad("busy outcome requires a claim revision"));
     };
-    if row["revision"]
+    if row["claim_revision"]
         .as_i64()
+        .or_else(|| row["revision"].as_i64())
         .is_some_and(|current| current > revision)
     {
         // A lost response can be retried after the release or subsequent claim.
@@ -472,8 +1003,9 @@ fn release_busy(
     }
     let tx = db.unchecked_transaction()?;
     if tx.execute(
-        "UPDATE action_approvals SET claimed_at=NULL,outcome=json_object('status','busy')
-         WHERE +org_id = :org_id AND id=?1 AND revision=?2 AND status='approved'
+        "UPDATE action_approvals SET claimed_at=NULL,outcome=json_object('status','busy'),
+         request=json_remove(request,'$.progress','$.claim_revision','$.claim_id','$.claim_progress_at')
+         WHERE +org_id = :org_id AND id=?1 AND json_extract(request,'$.claim_revision')=?2 AND status='approved'
          AND claimed_at IS NOT NULL AND json_extract(outcome,'$.status')='unknown'",
         params![id, revision],
     )? == 0
@@ -486,7 +1018,8 @@ fn release_busy(
 }
 
 fn valid_outcome(body: &Value) -> bool {
-    let Some(attempts) = body["attempts"].as_array() else {
+    let mut summary = body.clone();
+    let Some(attempts) = summary.get_mut("attempts").and_then(Value::as_array_mut) else {
         return false;
     };
     let valid_count = match text(body, "status") {
@@ -494,5 +1027,18 @@ fn valid_outcome(body: &Value) -> bool {
         "interrupted" => attempts.len() < 2,
         _ => false,
     };
-    valid_count && body.to_string().len() <= 16_000
+    if !valid_count {
+        return false;
+    }
+    for attempt in attempts {
+        let Some(fields) = attempt.as_object_mut() else {
+            return false;
+        };
+        if crate::land::red_detail(fields).is_err() {
+            return false;
+        }
+        fields.remove("failed");
+        fields.remove("output_tail");
+    }
+    summary.to_string().len() <= 16_000
 }

@@ -15,8 +15,10 @@ from itertools import groupby
 from pathlib import Path
 from urllib.parse import quote, quote_plus
 
+import _land_prefetch
 import _toolchains
 from _estate_io import land_check_request, render_land_check_request, sandbox_request
+from _land_prefetch import HOST_MODE, refusal
 
 SEATBELT = "/usr/bin/sandbox-exec"
 KIT = Path(__file__).resolve().parents[2]
@@ -28,6 +30,8 @@ FLUX_HOST = "composer.fluxui.dev"
 TMPDIR_LIMIT = 32
 KEPT_LOG_BYTES = 4 * 1024 * 1024
 KEPT_LOG_COUNT = 100
+# Git URLs, hosting shorthands and "owner/repository".
+GIT_SPEC = re.compile(r"(?i)git[+:@]|(?:github|gitlab|bitbucket|gist):|[^#]*\.git(?:#|$)|[\w-][\w.-]*/[\w.-]+(?:#|$)")
 # "\berror" leaves out dependency names such as thiserror.
 ERROR_LINE = re.compile(r"\berror|Error|ERROR|ERR!|\[plugin|Caused by:|\b[Ff]ailed|ENOTFOUND|EPERM")
 STACK_FRAME = re.compile(r"at .*(?::\d+:\d+|<anonymous>|\bnative|\bindex \d+)\)?(?: \{)?$")
@@ -106,7 +110,9 @@ def tool_environment():
 def error_tail(output):
     """The first error lines and the last few, with stack frames collapsed: at most 12 lines of 240."""
     # Registry and proxy diagnostics can embed credentials in URLs. Redact before truncating.
-    output = re.sub(r"\b(?:https?|socks5h?)://[^\s<>]+", "[redacted URL]", output)
+    from _job_reason import redact_diagnostic
+
+    output = redact_diagnostic(output)
     lines = []
     for is_frame, group in groupby(filter(None, map(str.strip, output.splitlines())),
                                    lambda line: bool(STACK_FRAME.match(line))):
@@ -115,14 +121,22 @@ def error_tail(output):
     return "\n".join(lines[index][:240] for index in sorted({*errors, *range(len(lines))[-4:]}))
 
 
-def prep(run, argv, cwd, env, record, *, command=None, error_detail=error_tail):
-    entry = {"command": command or " ".join(argv[:2]), "status": "started"}
+def prep(run, argv, cwd, env, record, *, kind, path, command=None, error_detail=error_tail):
+    entry = {"command": command or " ".join(argv[:2]), "status": "started", "kind": kind, "path": path,
+             "result": "failed"}
     record.append(entry)
     rc, output = run(argv, cwd, env)
     entry["status"] = rc
     if rc:
         detail = error_detail(output)
-        raise RuntimeError("%s pre-fetch failed (%s)%s" % (entry["command"], rc, ": " + detail if detail else ""))
+        raise RuntimeError("%s: %s pre-fetch failed (%s)%s"
+                           % (path, entry["command"], rc, ": " + detail if detail else ""))
+    entry["result"] = "fetched"
+
+
+def skip(record, command, kind, path, reason):
+    record.append({"command": command, "status": "skipped", "kind": kind, "path": path, "result": "skipped",
+                   "reason": reason})
 
 
 def copy_cache(source, destination):
@@ -130,49 +144,85 @@ def copy_cache(source, destination):
     subprocess.run(["/bin/cp", flags, str(source), str(destination)], check=True, stdin=subprocess.DEVNULL)
 
 
-def npm_dependencies(worktree, run, scratch, env, record, relative="cs/tools/defuddle", npm="npm"):
+def project_files(worktree, relative, names):
+    """The project directory, whose dependency inputs are regular files reached through no symlink."""
     project = worktree / relative
     if project.resolve() != project:
-        raise RuntimeError("defuddle project path must not traverse a symlink")
-    lock = project / "package-lock.json"
-    if not lock.exists() and not lock.is_symlink():
-        return
-    manifest = project / "package.json"
-    if any(path.is_symlink() or not path.is_file() for path in (manifest, lock)):
-        raise RuntimeError("defuddle dependency manifests must be regular files")
+        raise RuntimeError("%s: dependency project path must not traverse a symlink %s" % (relative, HOST_MODE))
+    for name in names:
+        source = project / name
+        if source.is_symlink() or not source.is_file():
+            raise RuntimeError("%s: %s must exist and be a regular file %s" % (relative, name, HOST_MODE))
+    return project
+
+
+def staging_directory(scratch, kind, relative):
+    # Projects share names (a/web, b/web), so each is staged under its kind and whole path.
+    staging = scratch / "prefetch" / ("%s-%s" % (kind, hashlib.sha256(os.fsencode(relative)).hexdigest()[:12]))
+    staging.mkdir(parents=True)
+    return staging
+
+
+def load_json(path, relative):
+    try:
+        return json.loads(path.read_text())
+    except ValueError:
+        raise RuntimeError("%s: %s is not valid JSON %s" % (relative, path.name, HOST_MODE)) from None
+
+
+def spec_problem(spec):
+    """What a refused npm dependency spec is, for the refusal message."""
+    if isinstance(spec, str):
+        for prefix, problem in (("file:", "is a file path"), ("link:", "is a link"),
+                                ("workspace:", "is a workspace link")):
+            if prefix in spec:
+                return problem
+        if spec.startswith((".", "/", "~/")):
+            return "is a file path"
+        if GIT_SPEC.match(spec):
+            return "is a git URL"
+        if "://" in spec:
+            return "is a URL"
+    return "is not a registry version range"
+
+
+def npm_dependencies(worktree, run, scratch, env, record, relative, npm="npm"):
+    project = project_files(worktree, relative, ("package-lock.json", "package.json"))
+    lock, manifest = project / "package-lock.json", project / "package.json"
     modules = project / "node_modules"
     if modules.exists() or modules.is_symlink():
-        raise RuntimeError("defuddle node_modules must come from the dependency install")
-    staging = scratch / project.name
-    staging.mkdir()
+        raise RuntimeError("%s: node_modules must come from the dependency install %s" % (relative, HOST_MODE))
+    staging = staging_directory(scratch, "npm", relative)
     # Keep candidate .npmrc, local dependencies and Git helpers out of the host install.
-    lock_data = json.loads(lock.read_text())
-    manifest_data = json.loads(manifest.read_text())
+    lock_data = load_json(lock, relative)
+    manifest_data = load_json(manifest, relative)
     packages = lock_data.get("packages") if isinstance(lock_data, dict) else None
     if not isinstance(packages, dict) or not isinstance(manifest_data, dict) or lock_data.get("lockfileVersion") != 3:
-        raise RuntimeError("expected npm lockfile version 3 and a package manifest")
+        raise refusal(relative, "expected npm lockfile version 3 and a package manifest")
     dependency_keys = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
     version_range = r"[\d*^~<>=xX|. +\-]+[\w.*^~<>=| +\-]*"
     # npm reads a leading dot or an archive suffix as a local path.
     not_path = r"(?!\.|.*\.(?i:tgz|tar|tar\.gz)$)"
     registry_spec = re.compile(r"(?:npm:(?:@[\w.-]+/)?[\w.-]+@)?" + not_path + version_range)
 
-    def check_specs(specs, nested=False):
+    def check_specs(specs, where, nested=False):
         if not isinstance(specs, dict):
-            raise RuntimeError("npm dependencies must use registry version ranges")
-        for spec in specs.values():
+            raise refusal(relative, "%s entries must be registry version ranges" % where)
+        for name, spec in specs.items():
             if nested and isinstance(spec, dict):
-                check_specs(spec, nested)
+                check_specs(spec, where, nested)
             elif not isinstance(spec, str) or not registry_spec.fullmatch(spec):
-                raise RuntimeError("npm dependencies must use registry version ranges")
+                raise refusal(relative, '%s "%s" %s' % (where, name, spec_problem(spec)))
 
-    for package in [manifest_data, *packages.values()]:
+    for source, package in [(None, manifest_data), *packages.items()]:
         if not isinstance(package, dict):
-            raise RuntimeError("invalid npm dependency entry")
+            raise refusal(relative, "invalid npm dependency entry")
         for key in dependency_keys:
-            check_specs(package.get(key, {}))
-    check_specs(manifest_data.get("overrides", {}), nested=True)
-    check_specs(manifest_data.get("resolutions", {}))
+            where = ("package.json dependency" if source is None
+                     else "package-lock.json %s %s" % (source or "root", key))
+            check_specs(package.get(key, {}), where)
+    check_specs(manifest_data.get("overrides", {}), "package.json override", nested=True)
+    check_specs(manifest_data.get("resolutions", {}), "package.json resolution")
     for name, spec in packages.items():
         if not name:
             continue
@@ -180,7 +230,8 @@ def npm_dependencies(worktree, run, scratch, env, record, relative="cs/tools/def
             str(spec.get("resolved", "")).startswith("https://registry.npmjs.org/") and spec.get("integrity")
             or spec.get("inBundle") is True and "resolved" not in spec and "/node_modules/" in name
         ):
-            raise RuntimeError("npm dependencies must be pinned registry tarballs or bundled packages")
+            raise refusal(relative, 'package-lock.json package "%s" is not a pinned registry tarball '
+                                    "or a bundled package" % name)
     # npm only needs package identity and dependency specs, including the version
     # overrides it resolved the lock with. Omit executable and project-discovery
     # settings such as scripts and workspaces.
@@ -194,80 +245,86 @@ def npm_dependencies(worktree, run, scratch, env, record, relative="cs/tools/def
     user_rc.write_text(""); global_rc.write_text("")
     prep(run, [npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund",
                "--userconfig=%s" % user_rc, "--globalconfig=%s" % global_rc], staging, env, record,
-         command="npm ci")
-    (staging / "node_modules").rename(modules)
+         command="npm ci", kind="npm", path=relative)
+    # npm creates no node_modules for a project without dependencies.
+    if (staging / "node_modules").is_dir():
+        (staging / "node_modules").rename(modules)
 
 
-def cargo_dependencies(worktree, target, scratch, env, run, record):
-    manifest = worktree / "Cargo.toml"
-    if manifest.exists() or manifest.is_symlink():
-        import tomllib
-
-        lock = worktree / "Cargo.lock"
-        for path in (manifest, lock):
-            if path.is_symlink() or not path.is_file():
-                raise RuntimeError(f"{path.name} must exist and be a regular file")
-        checkout_target = worktree / "target"
-        if checkout_target.exists() or checkout_target.is_symlink():
-            raise RuntimeError("tracked target path conflicts with the private Cargo target directory")
-        for package in tomllib.loads(lock.read_text()).get("package", []):
-            if package.get("source") not in (None, "registry+https://github.com/rust-lang/crates.io-index"):
-                raise RuntimeError("land Cargo dependencies must use crates.io")
-        # Outside the checkout, Cargo cannot discover candidate config or rustup overrides.
-        cargo_env = _toolchains.cargo_lane_env(scratch, land=True)
-        registry = Path(cargo_env["CARGO_HOME"]) / "registry"
-        if registry.is_symlink():
-            host_registry = registry.resolve()
-            registry.unlink()
-            # Cargo's cache lock is relative to CARGO_HOME. Use a private
-            # registry with that lock rather than writing to the host cache.
-            copy_cache(host_registry, registry)
+def cargo_dependencies(worktree, target, scratch, env, run, record, relative):
+    project = project_files(worktree, relative, ("Cargo.lock", "Cargo.toml"))
+    checkout_target = project / "target"
+    if checkout_target.exists() or checkout_target.is_symlink():
+        raise RuntimeError("%s: tracked target path conflicts with the private Cargo target directory %s"
+                           % (relative, HOST_MODE))
+    workspace = _land_prefetch.validate_cargo(project, relative)
+    # Outside the checkout, Cargo cannot discover candidate config or rustup overrides.
+    cargo_env = _toolchains.cargo_lane_env(scratch, land=True)
+    registry = Path(cargo_env["CARGO_HOME"]) / "registry"
+    if registry.is_symlink():
+        host_registry = registry.resolve()
+        registry.unlink()
+        # Cargo's cache lock is relative to CARGO_HOME. Use a private
+        # registry with that lock rather than writing to the host cache.
+        copy_cache(host_registry, registry)
+    manifest = project / "Cargo.toml"
+    original = None if workspace else manifest.read_bytes()
+    try:
+        # Cargo searches parent directories for a workspace when the manifest is standalone.
+        if original is not None:
+            manifest.write_bytes(original + b"\n[workspace]\n")
         prep(run, ["cargo", "fetch", "--locked", "--manifest-path", str(manifest)], scratch,
              {**env, **cargo_env, "CARGO_NET_OFFLINE": "false", "RUSTUP_AUTO_INSTALL": "0",
-              "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}, record)
-        env.update(cargo_env)
-        # The check also locates built binaries using checkout-relative paths.
-        checkout_target.symlink_to(target, target_is_directory=True)
+              "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}, record, kind="cargo", path=relative)
+    finally:
+        if original is not None:
+            manifest.write_bytes(original)
+    env.update(cargo_env)
+    # The check also locates built binaries using checkout-relative paths.
+    checkout_target.symlink_to(target, target_is_directory=True)
 
 
-def stage_lock(project, staging, names):
-    if project.resolve() != project:
-        raise RuntimeError("dependency project path must not traverse a symlink")
-    staging.mkdir()
-    for name in names:
-        source = project / name
-        if source.is_symlink() or not source.is_file():
-            raise RuntimeError("%s must be a regular dependency input" % source)
-        shutil.copyfile(source, staging / name)
-
-
-def python_dependencies(worktree, scratch, env, run, record):
-    project = worktree / "cs"
-    lock = project / "uv.lock"
-    if not (lock.exists() or lock.is_symlink()) or not shutil.which("uv", path=env["PATH"]):
-        return
+def python_dependencies(worktree, scratch, env, run, record, relative):
+    """Sync one uv project. Returns the host cache to copy once every project is synced, if there is one."""
+    names = ["uv.lock", "pyproject.toml"]
+    pin = worktree / relative / ".python-version"
+    if pin.exists() or pin.is_symlink():
+        names.append(pin.name)
+    project = project_files(worktree, relative, names)
+    if not shutil.which("uv", path=env["PATH"]):
+        skip(record, "uv sync", "uv", relative, "missing tools: uv")
+        return None
     import tomllib
 
-    staging = scratch / "python"
-    stage_lock(project, staging, ("pyproject.toml", lock.name, ".python-version"))
+    staging = staging_directory(scratch, "uv", relative)
+    for name in names:
+        shutil.copyfile(project / name, staging / name)
     config = tomllib.loads((staging / "pyproject.toml").read_text())
     if set(config.get("tool", {}).get("uv", {})) - {"package", "python-preference"}:
-        raise RuntimeError("land Python pre-fetch does not accept project uv overrides")
+        raise refusal(relative, "pyproject.toml has project uv overrides (tool.uv)")
     project_config = config.get("project", {})
     dependency_groups = (project_config.get("dependencies", []),
                          *project_config.get("optional-dependencies", {}).values(),
                          *config.get("dependency-groups", {}).values())
-    if any("@" in requirement for group in dependency_groups for requirement in group
-           if isinstance(requirement, str)):
-        raise RuntimeError("land Python pre-fetch does not accept direct dependency URLs")
-    for package in tomllib.loads((staging / lock.name).read_text()).get("package", []):
+    for group in dependency_groups:
+        for requirement in group:
+            if isinstance(requirement, str) and "@" in requirement:
+                raise refusal(relative, 'pyproject.toml dependency "%s" is a direct URL'
+                              % requirement.split("@")[0].strip())
+    for package in tomllib.loads((staging / "uv.lock").read_text()).get("package", []):
         if "source" not in package:
-            raise RuntimeError("cs/uv.lock package is missing 'source'")
+            raise refusal(relative, "uv.lock package is missing 'source'")
         if package["source"] not in ({"virtual": "."}, {"registry": "https://pypi.org/simple"}):
-            raise RuntimeError("land Python dependencies must use PyPI wheels")
-        if any(not re.fullmatch(r"https://files\.pythonhosted\.org/[^\s]+", wheel.get("url", ""))
-               for wheel in package.get("wheels", [])):
-            raise RuntimeError("cs/uv.lock wheel is missing a valid 'url' on files.pythonhosted.org")
+            raise refusal(relative, 'uv.lock package "%s" is not from PyPI' % package.get("name"))
+        artifacts = [("wheel", wheel) for wheel in package.get("wheels", [])]
+        if "sdist" in package:
+            artifacts.append(("sdist", package["sdist"]))
+        for kind, artifact in artifacts:
+            if not re.fullmatch(r"https://files\.pythonhosted\.org/[^\s]+", artifact.get("url", "")):
+                raise refusal(relative, "uv.lock %s is missing a valid 'url' on files.pythonhosted.org" % kind)
+            if not re.fullmatch(r"sha256:[a-fA-F0-9]{64}", str(artifact.get("hash", ""))):
+                raise refusal(relative, 'uv.lock package "%s" %s is missing a valid SHA-256 hash'
+                              % (package.get("name"), kind))
     uv_env = _toolchains.uv_lane_env(scratch, land=True)
     uv_env.update(UV_LINK_MODE="copy", UV_NO_BUILD="1", UV_KEYRING_PROVIDER="disabled")
     host_cache = _toolchains.land_uv_cache()
@@ -275,12 +332,9 @@ def python_dependencies(worktree, scratch, env, run, record):
     if host_cache is not None:
         host_env["UV_CACHE_DIR"] = str(host_cache)
     prep(run, ["uv", "sync", "--locked", "--no-install-project", "--no-build"], staging,
-         host_env, record)
-    if host_cache is not None:
-        # uv takes cache locks even offline. Give it a private copy while the
-        # shared cache remains read-only in the gate.
-        copy_cache(host_cache, uv_env["UV_CACHE_DIR"])
+         host_env, record, kind="uv", path=relative)
     env.update(uv_env)
+    return host_cache
 
 
 def read_composer_auth(path):
@@ -288,7 +342,7 @@ def read_composer_auth(path):
         info = path.lstat()
     except FileNotFoundError:
         return ""
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o044:
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise RuntimeError("unsafe Composer credentials file %s: use a regular file you own with mode 0600" % path)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, encoding="utf-8") as stream:
@@ -297,10 +351,10 @@ def read_composer_auth(path):
         return stream.read()
 
 
-def composer_auth(main):
+def composer_auth(main, relative):
     home = Path.home()
     config = Path(os.environ.get("XDG_CONFIG_HOME", home / ".config"))
-    directories = [home / ".composer", config / "composer", main / "clients/web"]
+    directories = [home / ".composer", config / "composer", main / relative]
     if "COMPOSER_HOME" in os.environ:
         directories.insert(0, Path(os.environ["COMPOSER_HOME"]))
     for source in (None, *(directory / "auth.json" for directory in directories)):
@@ -333,52 +387,98 @@ def composer_error(output, auth):
     return line
 
 
-def composer_dependencies(main, worktree, scratch, env, run, record):
-    project = worktree / "clients/web"
-    lock = project / "composer.lock"
-    if not (lock.exists() or lock.is_symlink()):
-        return False
-    missing = [tool for tool in ("composer", "php", "npm") if not shutil.which(tool, path=env["PATH"])]
+def private_registry_only(manifest, downloads):
+    """Whether every refused download is a ZIP, beside a private Composer repository the manifest declares."""
+    repositories = manifest.get("repositories")
+    if isinstance(repositories, dict):
+        repositories = list(repositories.values())
+    return (isinstance(repositories, list)
+            and any(isinstance(item, dict) and item.get("type") == "composer" for item in repositories)
+            and all(kind == "zip" and str(url).startswith("https://") for kind, url in downloads))
+
+
+def composer_dependencies(main, worktree, scratch, env, run, record, relative, *, discovered=False, builds=False):
+    """Install one Composer project's vendor/. Returns why it was skipped, else None.
+
+    `builds`: a build step runs in this project, so it also needs npm and is never skipped over a private registry.
+    """
+    project = project_files(worktree, relative, ("composer.lock", "composer.json"))
+    tools = ("composer", "php", "npm") if builds else ("composer", "php")
+    missing = [tool for tool in tools if not shutil.which(tool, path=env["PATH"])]
     if missing:
-        record.append({"command": "client-web asset build", "status": "skipped",
-                       "reason": "missing tools: " + ", ".join(missing)})
-        return False
-    staging = scratch / "composer"
-    stage_lock(project, staging, ("composer.json", lock.name))
+        reason = "missing tools: " + ", ".join(missing)
+        skip(record, "composer install", "composer", relative, reason)
+        return reason
+    staging = staging_directory(scratch, "composer", relative)
+    for name in ("composer.json", "composer.lock"):
+        shutil.copyfile(project / name, staging / name)
     manifest = staging / "composer.json"
-    data = json.loads(manifest.read_text())
+    original = load_json(manifest, relative)
     # Omit project commands, plugins, repositories, and host path overrides.
-    manifest.write_text(json.dumps({k: data[k] for k in ("name", "require", "autoload") if k in data}))
-    staged_lock = staging / lock.name
-    data = json.loads(staged_lock.read_text())
-    needs_flux = False
+    manifest.write_text(json.dumps({k: original[k] for k in ("name", "require", "autoload") if k in original}))
+    staged_lock = staging / "composer.lock"
+    data = load_json(staged_lock, relative)
+    needs_flux, untrusted = False, []
     packages = data.get("packages") if isinstance(data, dict) else None
     if not isinstance(packages, list):
-        raise RuntimeError("clients/web/composer.lock requires a 'packages' list")
-    for package in packages:
+        raise refusal(relative, "composer.lock requires a 'packages' list")
+    dev_packages = data.get("packages-dev", [])
+    if not isinstance(dev_packages, list):
+        raise refusal(relative, "composer.lock requires a 'packages-dev' list")
+    for key in ("repositories", "mirrors", "transport-options"):
+        data.pop(key, None)
+    for index, package in enumerate([*packages, *dev_packages]):
         dist = package.get("dist", {})
-        if dist.get("type") != "zip" or not re.fullmatch(
-            r"https://(?:api\.github\.com/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/zipball/[a-f0-9]+"
-            r"|composer\.fluxui\.dev/download/[a-f0-9-]+/flux-pro-[0-9.]+\.zip)", dist.get("url", "")
-        ):
-            raise RuntimeError("land Composer dependencies must use trusted ZIP distributions")
-        needs_flux |= dist["url"].startswith("https://" + FLUX_HOST + "/")
+        if "mirrors" in dist:
+            raise refusal(relative, 'composer.lock package "%s" contains dist.mirrors' % package.get("name"))
+        url = str(dist.get("url", ""))
+        github = re.fullmatch(r"https://api\.github\.com/repos/[\w.-]+/[\w.-]+/zipball/(.+)", url)
+        gitlab = re.fullmatch(r"https://gitlab\.com/api/v4/projects/(?:[\w.-]|%2[fF])+/repository/"
+                              r"archive\.zip\?sha=(.+)", url)
+        flux = re.fullmatch(r"https://composer\.fluxui\.dev/download/[a-f0-9-]+/flux-pro-[0-9.]+\.zip", url)
+        if dist.get("type") != "zip" or not (github or gitlab or flux):
+            untrusted.append((package.get("name"), dist.get("type"), url))
+            continue
+        # Composer omits checksums for public VCS archives. Pin those archives to a full commit.
+        archive = github or gitlab
+        checksum = re.fullmatch(r"[a-fA-F0-9]{40}", str(dist.get("shasum", "")))
+        if (archive and not re.fullmatch(r"[a-fA-F0-9]{40}", archive[1])) or (not archive and not checksum):
+            raise refusal(relative, 'composer.lock package "%s" requires a dist.shasum or an immutable '
+                          "GitHub/GitLab ZIP URL with a full 40-hex commit" % package.get("name"))
+        needs_flux |= bool(flux) and index < len(packages)
+        # Composer can rewrite the archive URL using dist.reference.
+        if archive:
+            dist["reference"] = archive[1]
         package.pop("source", None)
         package.pop("notification-url", None)
+        package.pop("transport-options", None)
+        dist.pop("transport-options", None)
+    if untrusted:
+        reason = 'composer.lock package "%s" is not a trusted ZIP distribution' % untrusted[0][0]
+        # Discovery alone does not stop a land over a project that needs a private registry: nothing of it is
+        # fetched. Listed in land_prefetch, or a build step's project, it is refused like any other.
+        if discovered and not builds and private_registry_only(original, [item[1:] for item in untrusted]):
+            reason += " (private Composer repository; nothing fetched)"
+            skip(record, "composer install", "composer", relative, reason)
+            return reason
+        raise refusal(relative, reason)
     staged_lock.write_text(json.dumps(data))
-    auth = composer_auth(main)
+    auth = composer_auth(main, relative) if needs_flux else {}
     if needs_flux and not auth:
-        raise RuntimeError("no credentials for composer.fluxui.dev: put them in ~/.composer/auth.json or %s"
-                           % (main / "clients/web/auth.json"))
-    composer_env = {**env, "COMPOSER_HOME": str(scratch / "composer-home"),
+        places = "~/.composer/auth.json or %s" % (main / relative / "auth.json")
+        raise RuntimeError("%s: no credentials for composer.fluxui.dev: put them in %s" % (relative, places))
+    composer_home = staging / ".composer-home"
+    composer_home.mkdir()
+    composer_env = {**env, "COMPOSER_HOME": str(composer_home),
                     "COMPOSER_NO_INTERACTION": "1", "COMPOSER_AUTH": json.dumps(auth)}
     prep(run, ["composer", "install", "--prefer-dist", "--no-dev", "--no-plugins", "--no-scripts", "--no-ansi"],
-         staging, composer_env, record, error_detail=lambda output: composer_error(output, auth))
+         staging, composer_env, record, error_detail=lambda output: composer_error(output, auth),
+         kind="composer", path=relative)
     vendor = project / "vendor"
     if vendor.exists() or vendor.is_symlink():
-        raise RuntimeError("web vendor must come from the dependency install")
+        raise RuntimeError("%s: vendor must come from the dependency install %s" % (relative, HOST_MODE))
     (staging / "vendor").rename(vendor)
-    return True
+    return None
 
 
 def npm_path(node, path):
@@ -389,32 +489,95 @@ def npm_path(node, path):
     return os.pathsep.join((str(binary.parent), path))
 
 
-def web_build_command(node, path):
-    """The offline asset build, using the npm and node the pre-fetch used."""
+def build_command(step, node, path):
+    """One offline build step, in its project, using the npm and node the pre-fetch used."""
     pinned = npm_path(node, path)
     prefix = "PATH=%s " % shlex.quote(pinned) if pinned != path else ""
-    return "cd clients/web && %s%s run build" % (prefix, shlex.quote(node["npm"] or "npm"))
+    return "cd -- %s && %s%s run %s --offline" % (
+        shlex.quote(step["path"]), prefix, shlex.quote(node["npm"] or "npm"), shlex.quote(step["run"]))
 
 
-def prepare_dependencies(main, worktree, target, scratch, home, env, run, record):
+def run_build_steps(steps, skipped, argv, node, worktree, env, run, record):
+    """Run each step through the sandbox launcher `argv`, recording every one; the first failure refuses."""
+    entries = [{**step, "status": "not run", "result": "not run"} for step in steps]
+    record.extend(entries)
+    for entry in entries:
+        if entry["path"] in skipped:
+            entry.update(status="skipped", result="skipped", reason=skipped[entry["path"]])
+            continue
+        rc, output = run([*argv, build_command(entry, node, env["PATH"])], worktree, env)
+        entry.update(status=rc, result="failed" if rc else "built")
+        if rc:
+            raise RuntimeError("%s: offline build step npm run %s failed (%s): %s"
+                               % (entry["path"], entry["run"], rc, error_tail(output)))
+
+
+def fetch_order(project, build_paths):
+    # A build project's npm install follows its Composer install, which decides whether its steps run.
+    after_composer = project["kind"] == "npm" and project["path"] in build_paths
+    return (("cargo", "uv", "npm", "composer").index(project["kind"]) + 2 * after_composer, project["path"])
+
+
+def fetch_projects(projects, main, worktree, target, scratch, env, run, record, *, npm, npm_env, discovered,
+                   build_paths=frozenset()):
+    """Pre-fetch and record every project.
+
+    Returns the vendor folders installed and, for each build project whose steps cannot run, why.
+    """
+    pending = sorted(projects, key=lambda project: fetch_order(project, build_paths))
+    vendors, skipped, host_cache = [], {}, None
+    for index, project in enumerate(pending):
+        kind, relative = project["kind"], project["path"]
+        recorded = len(record)
+        try:
+            if kind == "cargo":
+                cargo_dependencies(worktree, target, scratch, env, run, record, relative)
+            elif kind == "uv":
+                host_cache = python_dependencies(worktree, scratch, env, run, record, relative) or host_cache
+            elif kind == "composer":
+                reason = composer_dependencies(main, worktree, scratch, env, run, record, relative,
+                                               discovered=discovered, builds=relative in build_paths)
+                if reason is None:
+                    vendors.append(worktree / relative / "vendor")
+                elif relative in build_paths:
+                    skipped[relative] = reason
+            elif relative in skipped:
+                skip(record, "npm ci", kind, relative, "its build step is skipped")
+            else:
+                npm_dependencies(worktree, run, scratch, npm_env, record, relative, npm)
+        except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            if len(record) == recorded:
+                record.append({"command": kind + " pre-fetch", "status": "refused", **project,
+                               "result": "refused", "reason": str(error)})
+            record.extend({"command": later["kind"] + " pre-fetch", "status": "not run", **later,
+                           "result": "not run"} for later in pending[index + 1:])
+            raise
+    if host_cache is not None:
+        # uv takes cache locks even offline. Give it a private copy while the
+        # shared cache remains read-only in the gate.
+        copy_cache(host_cache, env["UV_CACHE_DIR"])
+    return vendors, skipped
+
+
+def prepare_dependencies(main, worktree, target, scratch, home, env, run, record, prefetch=None, build=None):
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_OPTIONAL_LOCKS="0")
     env["PATH"] = os.pathsep.join((*_toolchains.discover_path_dirs(land=True), env["PATH"]))
+    # Listed before any install adds to the checkout.
+    projects = _land_prefetch.projects(worktree, prefetch, env)
+    steps = _land_prefetch.build_steps(worktree, projects, build)
     # Resolved from the final land PATH: another install may shadow the configured one.
     node = _toolchains.node_toolchain(env["PATH"])
     if node["prefixes"]:
         record.append({"command": "node toolchain", "status": 0,
                        **{key: node[key] for key in ("node", "npm", "prefixes")}})
-    cargo_dependencies(worktree, target, scratch, env, run, record)
-    python_dependencies(worktree, scratch, env, run, record)
     npm_env = {**env, "PATH": npm_path(node, env["PATH"]), "npm_config_cache": str(home / ".npm")}
-    npm = node["npm"] or "npm"
-    npm_dependencies(worktree, run, scratch, npm_env, record, npm=npm)
-    web_build = composer_dependencies(main, worktree, scratch, env, run, record)
-    if web_build:
-        npm_dependencies(worktree, run, scratch, npm_env, record, "clients/web", npm)
+    vendors, skipped = fetch_projects(projects, main, worktree, target, scratch, env, run, record,
+                                      npm=node["npm"] or "npm", npm_env=npm_env, discovered=prefetch is None,
+                                      build_paths={step["path"] for step in steps})
     env.update(npm_config_cache=npm_env["npm_config_cache"], npm_config_offline="true",
                COMPOSER_DISABLE_NETWORK="1")
-    return tuple(dict.fromkeys((*_toolchains.discover(land=True), *node["roots"]))), web_build, node
+    toolchains = tuple(dict.fromkeys((*_toolchains.discover(land=True), *node["roots"])))
+    return toolchains, (steps, skipped), node, vendors
 
 
 def land_scratch(state, common):
@@ -498,7 +661,8 @@ def detached_checkout(main, before, tree, worktree, git, out):
 
 
 @contextmanager
-def sandbox_gate(main, common, before, tree, scratch_root, estate, git, out, run, record):
+def sandbox_gate(main, common, before, tree, scratch_root, estate, git, out, run, record, prefetch=None, *,
+                 build=None, build_record):
     binary = (estate / "current/bin/cs-sandbox").resolve(strict=True)
     darwin_temp = None
     if sys.platform == "darwin":
@@ -528,24 +692,22 @@ def sandbox_gate(main, common, before, tree, scratch_root, estate, git, out, run
                     private = scratch / name
                     private.mkdir()
                     env[variable] = str(private)
-            toolchains, web_build, node = prepare_dependencies(main, worktree, target, scratch, home, env, run, record)
+            toolchains, (steps, skipped), node, vendors = prepare_dependencies(
+                main, worktree, target, scratch, home, env, run, record, prefetch, build)
             request = land_check_request(
                 root=estate, home=Path.home(), main_checkout=main, worktree=worktree,
                 run_tmp=run_tmp, cargo_target_dir=target, tmpdir=tmpdir, scratch=scratch,
                 darwin_user_temp=darwin_temp, cache_dirs=(home,), toolchain_roots=toolchains,
                 ssh_auth_sock=os.environ.get("SSH_AUTH_SOCK"),
                 toolchain_links=(*_toolchains.discover_sandbox_links(land=True), *node["links"]), git_dir=common,
-                readonly_dirs=(worktree / "clients/web/vendor",) if web_build else ())
+                readonly_dirs=tuple(vendors))
             if darwin_temp:
                 profile = root / "seatbelt.sb"
                 profile.write_bytes(render_land_check_request(binary, request))
                 argv = [SEATBELT, "-f", str(profile), "/bin/sh", "-c"]
             else:
                 argv = linux_gate_command(binary, request)
-            if web_build:
-                rc, output = run([*argv, web_build_command(node, env["PATH"])], worktree, env)
-                if rc:
-                    raise RuntimeError("offline client-web asset build failed (%s): %s" % (rc, error_tail(output)))
+            run_build_steps(steps, skipped, argv, node, worktree, env, run, build_record)
             yield (worktree, argv, env,
                    host_only_regressions(worktree), pointer)
 

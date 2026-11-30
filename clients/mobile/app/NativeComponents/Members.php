@@ -11,23 +11,23 @@ use App\Client\Json;
 use App\Native\DirectorScreen;
 use App\Native\InviteQr;
 use Illuminate\View\View;
-use Native\Mobile\Attributes\On;
-use Native\Mobile\Events\Biometric\Completed;
-use Native\Mobile\Facades\Biometrics;
 
 /**
  * The Director's members (CLIENT-API.md §2, "Member management and enrollment"), as this credential may manage them:
  * owners see everyone, admins members and viewers. Change a role, disable or reactivate a member, invite someone new
  * or reissue a pending member's invite, revoke an unspent invite, list and revoke a member's devices, and issue a
- * recovery pairing for a member. Every change first asks for this device's own unlock, as budget changes do.
+ * recovery pairing for a member. Each change goes to the Director straight away: the app lock is the only device
+ * unlock.
+ *
+ * Each member row's `actions` (`rename`, `set_role`, `reactivate`, `reissue`, `disable`, `recovery_codes`) and each
+ * device row's `actions.revoke` alone decide which controls show, and the method behind each control sends nothing
+ * when its action is not true.
  *
  * A new invite's or pairing's code, link and QR show once, in the answer that issued them, and are dropped when the
  * person taps Done or leaves the screen; nothing is written to the device.
  */
 class Members extends DirectorScreen
 {
-    public const array Roles = ['owner', 'admin', 'member', 'viewer'];
-
     /** @var array<string, array<string, mixed>> member id => member */
     public array $members = [];
 
@@ -49,13 +49,6 @@ class Members extends DirectorScreen
     public string $renameName = '';
 
     /**
-     * The change waiting on the device unlock: its action (the Biometrics id), its target and value.
-     *
-     * @var array{action: string, target: string, value: string}|array{}
-     */
-    public array $pending = [];
-
-    /**
      * A just-issued invite or recovery pairing, shown once.
      *
      * @var array{kind: string, name: string, code: string, link: string, expires_at: string}|array{}
@@ -64,7 +57,7 @@ class Members extends DirectorScreen
 
     public bool $loaded = false;
 
-    /** This device's credential: it is never offered for revoking here (Settings forgets it instead). */
+    /** This device's credential, labelled "This device" (the Director never offers to revoke it). */
     public string $thisDevice = '';
 
     public function mount(): void
@@ -84,10 +77,8 @@ class Members extends DirectorScreen
                 }
             }
             $this->invites = Json::records($director->get('invites')['invites'] ?? null);
-            $this->devices = $this->can('manage_member_devices')
-                ? array_values(array_filter(Json::records($director->get('credentials')['credentials'] ?? null),
-                    fn (array $credential): bool => ($credential['kind'] ?? null) === 'device'))
-                : [];
+            $this->devices = array_values(array_filter(Json::records($director->get('credentials')['credentials'] ?? null),
+                fn (array $credential): bool => ($credential['kind'] ?? null) === 'device'));
             $this->loaded = true;
         });
 
@@ -110,33 +101,24 @@ class Members extends DirectorScreen
     }
 
     /**
-     * The roles a member's role may be changed to: an owner may give any role, an admin only member and viewer.
+     * The roles this caller may give this member: the member row's own `assignable_roles` (the Director computes it with
+     * the role route's rules), and none when the row does not say.
      *
      * @return list<string>
      */
-    public function roleChoices(): array
+    public function roleChoices(string $memberId): array
     {
-        $told = $this->identity()?->assignableRoles;
-        if ($told !== null) {
-            return $told;
-        }
-
-        return $this->identity()?->owner === true ? self::Roles : ['member', 'viewer'];
+        return Json::strings($this->members[$memberId]['assignable_roles'] ?? null);
     }
 
     /**
-     * The roles an invite may carry: never owner (the Director refuses it), and admin only from an owner.
+     * The roles an invite may carry: `me.invitable_roles`, and none when the Director does not say.
      *
      * @return list<string>
      */
     public function inviteRoleChoices(): array
     {
-        $told = $this->identity()?->invitableRoles;
-        if ($told !== null) {
-            return $told;
-        }
-
-        return $this->identity()?->owner === true ? ['admin', 'member', 'viewer'] : ['member', 'viewer'];
+        return $this->identity()->invitableRoles ?? [];
     }
 
     /**
@@ -163,35 +145,42 @@ class Members extends DirectorScreen
         return self::roleWords(Json::string($member['role'] ?? null)).($status !== '' && $status !== 'active' ? ' · '.$status : '');
     }
 
+    /**
+     * Whether the member's own `actions` offers this action to this credential.
+     */
+    public function memberAllows(string $memberId, string $action): bool
+    {
+        return isset($this->members[$memberId]) && self::action($this->members[$memberId], $action);
+    }
+
     public function changeRole(string $memberId, string $role): void
     {
-        if (isset($this->members[$memberId]) && in_array($role, $this->roleChoices(), true) && ($this->members[$memberId]['role'] ?? null) !== $role) {
-            $this->ask('member-role', $memberId, $role);
+        if ($this->memberAllows($memberId, 'set_role') && in_array($role, $this->roleChoices($memberId), true) && ($this->members[$memberId]['role'] ?? null) !== $role) {
+            $this->perform('member-role', $memberId, $role);
         }
     }
 
     public function disableMember(string $memberId): void
     {
-        if (isset($this->members[$memberId])) {
-            $this->ask('member-status', $memberId, 'disabled');
+        if ($this->memberAllows($memberId, 'disable')) {
+            $this->perform('member-status', $memberId, 'disabled');
         }
     }
 
     public function reactivateMember(string $memberId): void
     {
-        if (isset($this->members[$memberId])) {
-            $this->ask('member-status', $memberId, 'active');
+        if ($this->memberAllows($memberId, 'reactivate')) {
+            $this->perform('member-status', $memberId, 'active');
         }
     }
 
     /**
-     * Rename the member (`PATCH members/{id}` with `display_name` alone). Renaming someone else asks for the device
-     * unlock like every other member change; renaming yourself does not, as in Settings, since it changes only your
-     * own name. The Director checks the hierarchy.
+     * Rename the member (`PATCH members/{id}` with `display_name` alone). The member's `actions.rename` says whether it
+     * is offered.
      */
     public function renameMember(string $memberId): void
     {
-        if (! isset($this->members[$memberId])) {
+        if (! $this->memberAllows($memberId, 'rename')) {
             return;
         }
         $name = trim($this->renameName);
@@ -204,13 +193,7 @@ class Members extends DirectorScreen
         if ($name === Json::string($this->members[$memberId]['display_name'] ?? null)) {
             return;
         }
-        if ($this->identity()?->isMe($memberId) === true) {
-            $this->problem = '';
-            $this->perform('member-rename', $memberId, $name);
-
-            return;
-        }
-        $this->ask('member-rename', $memberId, $name);
+        $this->perform('member-rename', $memberId, $name);
     }
 
     /**
@@ -236,36 +219,52 @@ class Members extends DirectorScreen
 
             return;
         }
-        $this->ask('invite', '', $name);
+        $this->perform('invite', '', $name);
     }
 
     public function reissue(string $memberId): void
     {
-        if (isset($this->members[$memberId])) {
-            $this->ask('invite-reissue', $memberId, '');
+        if ($this->memberAllows($memberId, 'reissue')) {
+            $this->perform('invite-reissue', $memberId, '');
         }
     }
 
+    /**
+     * Revoke an invite (`DELETE invites/{id}`) only when its row's `actions.revoke` is true.
+     */
     public function revokeInvite(string $inviteId): void
     {
-        $this->ask('invite-revoke', $inviteId, '');
+        foreach ($this->invites as $invite) {
+            if (Json::string($invite['id'] ?? null) === $inviteId && self::action($invite, 'revoke')) {
+                $this->perform('invite-revoke', $inviteId, '');
+
+                return;
+            }
+        }
     }
 
     public function recoveryPairing(string $memberId): void
     {
+        if (! $this->memberAllows($memberId, 'recovery_codes')) {
+            return;
+        }
         $name = trim($this->recoveryName);
         if (preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/', $name) !== 1) {
             $this->problem = 'Name the new device with letters, numbers, dots, dashes or underscores, starting with a letter or number (for example ipad).';
 
             return;
         }
-        $this->ask('recovery-pair', $memberId, $name);
+        $this->perform('recovery-pair', $memberId, $name);
     }
 
     public function revokeDevice(string $credentialId): void
     {
-        if ($credentialId !== $this->thisDevice && in_array($credentialId, array_map(fn (array $device): string => Json::string($device['id'] ?? null), $this->devices), true)) {
-            $this->ask('device-revoke', $credentialId, '');
+        foreach ($this->devices as $device) {
+            if (Json::string($device['id'] ?? null) === $credentialId && self::action($device, 'revoke')) {
+                $this->perform('device-revoke', $credentialId, '');
+
+                return;
+            }
         }
     }
 
@@ -273,26 +272,6 @@ class Members extends DirectorScreen
     {
         $this->issued = [];
         $this->refresh();
-    }
-
-    /**
-     * The device unlock answered. Only a success for the change that asked goes on to the Director.
-     */
-    #[On(Completed::class)]
-    public function unlocked(bool $success, ?string $id = null): void
-    {
-        if ($this->pending === [] || $id !== $this->pending['action']) {
-            return;
-        }
-        $pending = $this->pending;
-        $this->pending = [];
-        if (! $success) {
-            $this->problem = 'Not unlocked, so nothing changed.';
-
-            return;
-        }
-
-        $this->perform($pending['action'], $pending['target'], $pending['value']);
     }
 
     public function render(): View
@@ -305,15 +284,9 @@ class Members extends DirectorScreen
         ]);
     }
 
-    private function ask(string $action, string $target, string $value): void
-    {
-        $this->problem = '';
-        $this->pending = ['action' => $action, 'target' => $target, 'value' => $value];
-        Biometrics::prompt()->id($action)->prompt();
-    }
-
     private function perform(string $action, string $target, string $value): void
     {
+        $this->problem = '';
         $key = $action.':'.$target.':'.$value;
 
         try {

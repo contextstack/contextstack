@@ -66,17 +66,19 @@ def main():
         def __init__(self):
             self.posts = []
 
-        def get(self, path):
+        def get(self, path, *, timeout):
             return {"conversation_id": "c1"} if path == "me" else {}
 
-        def post(self, path, body):
+        def post(self, path, body, *, timeout):
             self.posts.append((path, body))
-            return {"request": "r1"}
+            return {"id": "act_lead", "stage": "pinning", "revision": 1}
 
     rec = _Recorder()
-    never = ["/nonexistent/cs-land-must-not-run"]
-    req_tools = cs_mcp.Tools(rec, None, land_command=never, request_land=True)
-    cs_mcp.handle(req_tools, {"method": "tools/call", "params": {"name": "land_task", "arguments": {"repo": "x", "lane": "y"}}})
+    req_tools = cs_mcp.Tools(rec, None, request_land=True)
+    reply = cs_mcp.handle(req_tools, {"method": "tools/call", "params": {"name": "land_task", "arguments": {"repo": "x", "lane": "y"}}})
+    expect(not reply.get("isError") and json.loads(reply["content"][0]["text"]) ==
+           {"land_request_id": "act_lead", "stage": "pinning", "revision": 1},
+           "--request-land returns the queued request", reply)
     expect(rec.posts == [("conversations/c1/land", {"repo": "x", "lane": "y"})],
            "--request-land files one land request for the lead's own conversation and runs no local land", rec.posts)
     for extra in ({"job_id": "j1"}, {"message": "m"}, {"timeout_seconds": 5}):
@@ -105,6 +107,11 @@ def main():
         owner_cred = target.data / "local-credential"
         cs_root = Path(tmp) / "cs"
         (cs_root / "config").mkdir(parents=True)
+        (cs_root / "state").mkdir()
+        (cs_root / "state/director").symlink_to(target.data)
+        (cs_root / "config/install.json").write_text(json.dumps({
+            "serve_director_rs": True, "director_rs_listen": [target.url.split("://", 1)[1]],
+        }))
         env = {**hermetic_env(), 'CS_ROOT': str(cs_root), 'HOME': target.env['HOME']}
         argv = [sys.executable, "-I", str(KIT / "scripts" / "cs"), "lead", "create",
                 "--director", target.url, "--credential-file", str(owner_cred),
@@ -122,7 +129,7 @@ def main():
             record["welcome_reply"] = "fixture reply"
             save()
         with patch.object(cs_lead, "check_model"), patch.object(cs_lead, "welcome", fixture_welcome), \
-             patch.object(cs_lead, "open_conversation"), contextlib.redirect_stdout(output):
+             contextlib.redirect_stdout(output):
             shim = cs_lead.types_shim()
             shim.ROOT, shim.CONFIG = cs_root, cs_root / "config"
             cs_lead.create(args, shim)

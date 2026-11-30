@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""A restored cs backup is a complete Director: database, objects and local credential."""
+import base64
+from contextlib import closing
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+from threading import Thread
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.request import Request, urlopen
+import xml.etree.ElementTree as xml
+
+HERE = Path(__file__).resolve().parent
+CS = HERE.parents[2]
+sys.path.insert(0, str(HERE.parent / "_lib"))
+from hermetic_env import hermetic_env
+from http_fixture import read_request_body
+sys.path.insert(0, str(CS / "scripts"))
+from cs_backup import crypto, recovery_key
+
+DIRECTOR = Path(os.environ.get("DIRECTOR_BIN") or CS.parent / "target/release/cs-director").resolve()
+PREFIX = "backups/fixture/"
+
+
+class FakeS3(BaseHTTPRequestHandler):
+    """A local backup target. Request signing is covered by director-backup."""
+
+    def log_message(self, *_):
+        pass
+
+    def respond(self, code, body=b""):
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def key(self):
+        return unquote(urlsplit(self.path).path.removeprefix("/bucket/"))
+
+    def do_GET(self):
+        uri = urlsplit(self.path)
+        if uri.path == "/bucket":
+            prefix = parse_qs(uri.query)["prefix"][0]
+            listing = xml.Element("ListBucketResult")
+            for key in sorted(self.server.objects):
+                if key.startswith(prefix):
+                    xml.SubElement(xml.SubElement(listing, "Contents"), "Key").text = key
+            xml.SubElement(listing, "IsTruncated").text = "false"
+            return self.respond(200, xml.tostring(listing))
+        if self.key() not in self.server.objects:
+            return self.respond(404)
+        self.respond(200, self.server.objects[self.key()])
+
+    def do_PUT(self):
+        self.server.objects[self.key()] = self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.puts.append(self.key())
+        self.respond(200)
+
+    def do_DELETE(self):
+        read_request_body(self)
+        self.server.objects.pop(self.key(), None)
+        self.respond(204)
+
+
+def tables(db):
+    # The fixture Director is stopped, with its WAL checkpointed at close.
+    with closing(sqlite3.connect(db.as_uri() + "?immutable=1", uri=True)) as connection:
+        names = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+        counts = {name: connection.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0] for name in names}
+        return connection.execute("PRAGMA user_version").fetchone()[0], counts
+
+
+def files(directory):
+    return {path.relative_to(directory).as_posix(): path.read_bytes()
+            for path in directory.rglob("*") if path.is_file()}
+
+
+def put_object(data_dir, data):
+    sha = hashlib.sha256(data).hexdigest()
+    shard = data_dir / "objects" / sha[:2]
+    shard.mkdir(mode=0o700, exist_ok=True)
+    (shard / sha).write_bytes(data)
+    (shard / sha).chmod(0o600)
+    return sha
+
+
+def exercise(server, home):
+    root = home / ".contextstack"
+    live = root / "state/director"
+    creds, config = root / "credentials", root / "config"
+    for directory in (creds, config, root / "current/bin", root / "state"):
+        directory.mkdir(parents=True)
+    (root / "current/bin/cs-director").symlink_to(DIRECTOR)
+    env = {**hermetic_env(), "HOME": str(home), "NO_PROXY": "*"}
+    transcript = []
+
+    def run(command, success=True):
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+        output = result.stdout + result.stderr
+        transcript.append(output)
+        assert (result.returncode == 0) == success, (command[1:], result.returncode, result.stderr[-2000:])
+        return result.stdout if command[0] == DIRECTOR else output
+
+    def cli(*args, **kwargs):
+        return run([CS / "scripts/cs", "backup", *args], **kwargs)
+
+    def director(data_dir):
+        value = run([DIRECTOR, "installation", "--data-dir", data_dir]).strip()
+        assert value.startswith("inst_"), "unexpected installation output"
+        return value
+
+    installation = director(live)
+    credential = (live / "local-credential").read_bytes()
+    # Two shards, an empty object and one spanning several encryption records.
+    for data in (b"stored bundle\n", b"", os.urandom(3 * 1024 * 1024 + 7)):
+        put_object(live, data)
+    # An interrupted Director write leaves a temporary file; it is not an object.
+    (live / "objects/ab").mkdir(mode=0o700, exist_ok=True)
+    (live / ("objects/ab/." + "ab" * 32 + ".123.0.tmp")).write_bytes(b"partial")
+
+    (config / "backup.json").write_text(json.dumps({
+        "endpoint": f"http://127.0.0.1:{server.server_port}", "bucket": "bucket",
+        "prefix": "backups", "machine": "fixture",
+    }))
+    cli("init", "--no-load")
+    key = (creds / "backup-encryption-key").read_bytes().strip()
+    for name in ("backup-s3-access-key", "backup-s3-secret-key"):
+        (creds / name).write_bytes(b"fixture")
+        (creds / name).chmod(0o600)
+
+    def remote_objects():
+        return {name for name in server.objects if name.startswith(PREFIX + "objects/")}
+
+    cli("run")
+    first = remote_objects()
+    assert len(first) == 3, sorted(server.objects)
+    added = put_object(live, b"written after the first backup\n")
+    server.puts.clear()
+    uploaded = cli("run").strip().removeprefix("s3://bucket/")
+    new = remote_objects() - first
+    assert len(new) == 1 and sorted(server.puts) == sorted([*new, uploaded]), server.puts
+    assert added not in "".join(server.objects), "object names must not expose content hashes"
+
+    expected_objects = {name: data for name, data in files(live / "objects").items() if ".tmp" not in name}
+    size = sum(map(len, expected_objects.values()))
+    contents = json.loads(cli("status"))["contents"]
+    assert contents["taken_at"] and contents["database"] is True and contents["credential"] is True, contents
+    assert contents["objects"] == 4 and contents["objects_bytes"] == size, contents
+
+    for name, data in server.objects.items():
+        assert data.startswith(b"CSBACKUP\x01"), name
+        for secret in (credential.strip(), base64.b64encode(credential), key, base64.b64decode(key)):
+            assert secret not in data and secret.decode("latin-1") not in name, name
+        assert b"stored bundle" not in data and b"SQLite format 3\x00" not in data, name
+
+    expected = tables(live / "director.sqlite")
+    restored = home / "fresh/director"
+    restored.mkdir(parents=True)
+    previous = os.umask(0o022)
+    try:
+        cli("restore", "latest", "--to", restored)
+    finally:
+        os.umask(previous)
+    schema, counts = expected
+    assert tables(restored / "director.sqlite") == (schema, {**counts, "credentials": counts["credentials"] + 1})
+    assert files(restored / "objects") == expected_objects
+    fresh_credential = (restored / "local-credential").read_bytes()
+    assert fresh_credential.startswith(b"csl_") and fresh_credential != credential
+    with closing(sqlite3.connect(restored / "director.sqlite")) as connection:
+        for token, revoked in ((credential, True), (fresh_credential, False)):
+            row = connection.execute("SELECT revoked_at IS NOT NULL FROM credentials WHERE token_hash = ?",
+                                     (hashlib.sha256(token.strip()).hexdigest(),)).fetchone()
+            assert row == (revoked,), "unexpected local credential revocation state"
+    for path in (restored, *restored.rglob("*")):
+        assert path.stat().st_mode & 0o777 == (0o700 if path.is_dir() else 0o600), path
+    assert director(restored) == installation
+    assert (restored / "local-credential").read_bytes() == fresh_credential
+    with subprocess.Popen([DIRECTOR, "serve", "--data-dir", restored, "--listen", "127.0.0.1:0"],
+                          env=env, stderr=subprocess.PIPE, text=True) as process:
+        try:
+            address = next((line.split("listening on ", 1)[1].split()[0] for line in process.stderr
+                            if "listening on http://" in line), None)
+            assert address, "restored Director did not start"
+            for token, expected_status in ((credential, 401), (fresh_credential, 200)):
+                request = Request(address + "/api/v1/client/credentials",
+                                  headers={"Authorization": "Bearer " + token.decode().strip()})
+                try:
+                    response = urlopen(request, timeout=5)
+                except HTTPError as error:
+                    response = error
+                with response:
+                    assert response.code == expected_status, "unexpected owner authentication status"
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+
+    # Re-encrypt a valid archive with incorrect counts. SQLite integrity alone would accept it.
+    encrypted = home / "snapshot.csenc"
+    archive = home / "snapshot.tar"
+    intact_snapshot = server.objects[uploaded]
+    encrypted.write_bytes(intact_snapshot)
+    cipher_key = recovery_key(root)
+    crypto(root, "decrypt", cipher_key, encrypted, archive)
+    for missing in (False, True):
+        def alter(pipe):
+            with tarfile.open(archive) as source, tarfile.open(fileobj=pipe, mode="w|") as target:
+                for entry in source:
+                    data = source.extractfile(entry) if entry.isfile() else None
+                    if entry.name == "manifest.json":
+                        manifest = json.load(data)
+                        assert manifest["row_counts"] == expected[1]
+                        if missing:
+                            del manifest["row_counts"]
+                        else:
+                            manifest["row_counts"]["credentials"] += 1
+                        payload = json.dumps(manifest).encode()
+                        entry.size = len(payload)
+                        data = io.BytesIO(payload)
+                    target.addfile(entry, data)
+
+        crypto(root, "encrypt", cipher_key, alter, encrypted)
+        server.objects[uploaded] = encrypted.read_bytes()
+        destination = home / "bad-counts"
+        error = cli("restore", "latest", "--to", destination, success=False)
+        assert ("missing row counts" if missing else "row counts differ") in error, error
+        assert not destination.exists()
+    server.objects[uploaded] = intact_snapshot
+    archive.unlink()
+    encrypted.unlink()
+
+    # The live data folder is refused, including the default one while CS_STATE_ROOT points elsewhere.
+    before = files(live)
+    assert "live Director" in cli("restore", "latest", "--to", live, success=False)
+    env["CS_STATE_ROOT"] = str(home / "other-state")
+    assert "live Director" in cli("restore", "latest", "--to", live / "inside", success=False)
+    del env["CS_STATE_ROOT"]
+    assert "new or empty" in cli("restore", "latest", "--to", restored, success=False)
+    assert files(live) == before
+
+    damaged = next(iter(new))
+    intact = server.objects[damaged]
+    for replacement in (intact[:-1], server.objects[next(iter(first))], None):
+        server.objects.pop(damaged, None)
+        if replacement is not None:
+            server.objects[damaged] = replacement
+        cli("restore", "latest", "--to", home / "damaged", success=False)
+        assert not (home / "damaged").exists()
+    # The next run repairs a missing object.
+    cli("run")
+    cli("restore", "latest", "--to", home / "repaired")
+    assert files(home / "repaired/objects") == expected_objects
+
+    (restored / "objects" / added[:2] / added).write_bytes(b"corrupt")
+    server.objects = {name: data for name, data in server.objects.items() if name not in new}
+    (live / "objects" / added[:2] / added).write_bytes(b"corrupt")
+    assert "does not match its name" in cli("run", success=False)
+
+    # A database with a broken reference is not restored as healthy.
+    (live / "objects" / added[:2] / added).write_bytes(b"written after the first backup\n")
+    with closing(sqlite3.connect(live / "director.sqlite")) as db:
+        db.executescript("CREATE TABLE parent(id INTEGER PRIMARY KEY);"
+                         "CREATE TABLE child(parent INTEGER REFERENCES parent(id));"
+                         "INSERT INTO child VALUES (1);")
+    cli("run")
+    assert "foreign_key_check" in cli("restore", "latest", "--to", home / "broken", success=False)
+    assert not (home / "broken").exists()
+    with closing(sqlite3.connect(live / "director.sqlite")) as db:
+        db.executescript("DROP TABLE child; DROP TABLE parent; PRAGMA user_version=99999;")
+    cli("run")
+    assert "schema" in cli("restore", "latest", "--to", home / "newer", success=False)
+    assert not (home / "newer").exists()
+
+    output = "".join(transcript)
+    assert credential.strip().decode() not in output and key.decode() not in output
+    assert not list((root / "state").glob(".backup-*")) and not list(home.glob(".restore-*"))
+
+
+assert DIRECTOR.is_file(), "build cs-director first: cargo build --release -p cs-director (or set DIRECTOR_BIN)"
+with tempfile.TemporaryDirectory(prefix="director-backup-complete-") as tmp, ThreadingHTTPServer(
+        ("127.0.0.1", 0), FakeS3) as server:
+    server.objects, server.puts = {}, []
+    thread = Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        exercise(server, Path(tmp).resolve())
+    finally:
+        server.shutdown()
+        thread.join()
+print("director-backup-complete: objects, credential, incremental upload and verified restore OK")

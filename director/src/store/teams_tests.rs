@@ -122,7 +122,7 @@ fn fresh_store_has_work_attribution() -> Res {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn v10_upgrade_keeps_live_identity_and_in_flight_work_across_restart() -> Res {
-    use crate::{access, ui_auth, util};
+    use crate::{access, util};
 
     let temp = tempfile::tempdir()?;
     let dir = temp.path().join("data");
@@ -131,9 +131,6 @@ fn v10_upgrade_keeps_live_identity_and_in_flight_work_across_restart() -> Res {
     assert_eq!(user_version(&db)?, teams::VERSION);
     let token_hash = |token: &str| sha256_hex(token.as_bytes());
     let local = "fixture-credential";
-    let cookie = "a".repeat(64);
-    let code = "b".repeat(64);
-    let future = chrono::Utc::now().timestamp() + 300;
     db.execute(
         "UPDATE credentials SET token_hash = ?1 WHERE id = 'owner'",
         [token_hash(local)],
@@ -141,19 +138,6 @@ fn v10_upgrade_keeps_live_identity_and_in_flight_work_across_restart() -> Res {
     db.execute(
         "UPDATE nodes SET token_hash = ?1 WHERE id = 7",
         [token_hash("old-node")],
-    )?;
-    db.execute("DELETE FROM ui_sessions", [])?;
-    db.execute("DELETE FROM ui_codes", [])?;
-    db.execute("INSERT INTO ui_sessions (org_id, member_id, token_hash, expires_at) VALUES (?1, ?2, ?3, ?4)",
-        params![bootstrap.org_id, bootstrap.member_id, token_hash(&cookie), future])?;
-    db.execute(
-        "INSERT INTO ui_codes (org_id, member_id, code_hash, expires_at) VALUES (?1, ?2, ?3, ?4)",
-        params![
-            bootstrap.org_id,
-            bootstrap.member_id,
-            token_hash(&code),
-            future
-        ],
     )?;
     for (id, kind, conversation, node) in [
         ("old-device", "device", None, None),
@@ -200,19 +184,9 @@ fn v10_upgrade_keeps_live_identity_and_in_flight_work_across_restart() -> Res {
         fs::read_to_string(access::local_credential_path(&store))?.trim(),
         local
     );
-    let (browser, csrf) = ui_auth::authenticate(&store, &cookie)?.ok_or("lost old cookie")?;
-    assert!(matches!(browser.kind, access::Kind::Browser { .. }));
-    assert_eq!(browser.id, owner.id);
-    assert_eq!(browser.member_id(), owner.member_id());
     drop(store);
 
     let store = Store::open(&dir)?;
-    let (session, restarted_csrf) =
-        ui_auth::authenticate(&store, &cookie)?.ok_or("lost old cookie on restart")?;
-    assert_eq!(session.kind, browser.kind);
-    assert_eq!(restarted_csrf, csrf);
-    let (new_cookie, _) = ui_auth::exchange(&store, &code)?.ok_or("lost old UI link")?;
-    assert!(ui_auth::authenticate(&store, &new_cookie)?.is_some());
     let device = access::client(&store, "old-device")?.ok_or("lost device")?;
     assert_eq!(device.kind, access::Kind::Device);
     assert_eq!(device.member_id(), owner.member_id());
@@ -418,6 +392,7 @@ async fn upgraded_v10_authorizes_mixed_roles() -> Res {
                 headers,
                 body: body.to_string().into(),
             },
+            std::net::Ipv4Addr::LOCALHOST.into(),
         ))
     };
     // The migrated job predates this conversation's lead credential and has no
@@ -782,54 +757,6 @@ fn invalid_bootstrap_graph_refuses_startup() -> Res {
         error.contains("invalid Director bootstrap graph"),
         "{error}"
     );
-    Ok(())
-}
-
-#[test]
-fn browser_writes_and_expiry_use_the_validated_scope() -> Res {
-    use crate::{ui_auth, util};
-
-    let tmp = tempfile::tempdir()?;
-    let store = Store::open(&tmp.path().join("data"))?;
-    let foreign_code = "f".repeat(64);
-    let foreign_hash = util::sha256_hex(foreign_code.as_bytes());
-    {
-        let db = store.db();
-        db.raw().execute_batch(
-            "INSERT INTO orgs VALUES ('foreign', 'Foreign');
-             INSERT INTO members VALUES ('foreign-member', 'foreign', 'Owner', 'owner', 'active');
-             INSERT INTO ui_codes (org_id, member_id, code_hash, expires_at)
-             VALUES ('foreign', 'foreign-member', 'foreign-expired', 0);",
-        )?;
-        db.raw().execute(
-            "INSERT INTO ui_codes (org_id, member_id, code_hash, expires_at)
-             VALUES ('foreign', 'foreign-member', ?1, ?2)",
-            params![foreign_hash, i64::MAX],
-        )?;
-        db.execute(
-            "INSERT INTO ui_codes (org_id, member_id, code_hash, expires_at)
-             VALUES (:org_id, :member_id, 'local-expired', 0)",
-            params![],
-        )?;
-    }
-
-    assert!(ui_auth::exchange(&store, &foreign_code)?.is_none());
-    let local_code = ui_auth::issue(&store)?;
-    assert!(ui_auth::exchange(&store, &local_code)?.is_some());
-
-    let db = store.db();
-    let codes = db
-        .raw()
-        .prepare("SELECT code_hash FROM ui_codes")?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
-    assert_eq!(codes, [foreign_hash, "foreign-expired".into()].into());
-    let session_count: i64 = db.query_row(
-        "SELECT COUNT(*) FROM ui_sessions WHERE org_id = :org_id AND member_id = :member_id",
-        params![],
-        |row| row.get(0),
-    )?;
-    assert_eq!(session_count, 1);
     Ok(())
 }
 

@@ -39,6 +39,10 @@ resumes from the durable check and publication records.
   a semantic no-work check, hosted-turn finishing, a profiled CLI check, or a
   terminal outcome that skips the check. A terminal outcome supplies an
   already determined verdict.
+- `finish.writer_reply` is present only when the job's agent profile writes
+  (`writes: true`): the end of its final reply. A lane job carrying it that
+  finishes natively with no new commit and nothing to commit fails with stop
+  `no_changes`, and the row's `reason` quotes the reply's last lines.
 - For the harness, `finish.mode` is `harness`, `sandbox` is null, and `row`
   carries the terminal metadata. The existing finalizer supplies the verdict
   and ledger row from that metadata and the frozen check. A void execution

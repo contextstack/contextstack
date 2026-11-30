@@ -186,8 +186,9 @@ CREATE INDEX IF NOT EXISTS intents_lead_conversation ON intents(lead_conversatio
 CREATE UNIQUE INDEX IF NOT EXISTS lands_one_current ON lands(run_id) WHERE current = 1;
 ";
 
+const NODE_ROTATION_VERSION: u32 = 15;
 /// Schema version this binary creates and upgrades through.
-pub(crate) const SCHEMA_VERSION: u32 = teams::SPONSORSHIP_VERSION;
+pub(crate) const SCHEMA_VERSION: u32 = 16;
 const LAST_LEGACY_VERSION: u32 = 9;
 
 /// Numbered migrations after the v0 baseline path. Each entry is the `user_version` after it runs.
@@ -609,6 +610,26 @@ fn open_database(
     land_requests::migrate(&mut conn, &scope).map_err(context)?;
     teams::migrate_invites(&mut conn).map_err(context)?;
     teams::migrate_sponsorship(&mut conn).map_err(context)?;
+    if user_version(&conn).map_err(context)? < SCHEMA_VERSION {
+        let tx = migration_tx(&mut conn).map_err(context)?;
+        if user_version(&tx).map_err(context)? == teams::SPONSORSHIP_VERSION {
+            add_columns(&tx, &[("nodes", "pending_token_hash", "TEXT")]).map_err(context)?;
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS nodes_pending_token_hash ON nodes (pending_token_hash)
+                 WHERE pending_token_hash IS NOT NULL;",
+            )
+            .map_err(context)?;
+            tx.pragma_update(None, "user_version", NODE_ROTATION_VERSION)
+                .map_err(context)?;
+        }
+        if user_version(&tx).map_err(context)? == NODE_ROTATION_VERSION {
+            // Existing pending tokens have no issuance timestamp. A NULL deadline makes them unusable.
+            add_columns(&tx, &[("nodes", "pending_token_expires_at", "TEXT")]).map_err(context)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .map_err(context)?;
+        }
+        tx.commit().map_err(context)?;
+    }
     teams::check_assignment_members(&conn)
         .map_err(|e| format!("database {}: {e}", path.display()))?;
     let ver = user_version(&conn).map_err(context)?;

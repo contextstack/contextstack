@@ -11,8 +11,6 @@ import os
 import threading
 import re
 import socket
-import signal
-import subprocess
 import sys
 import time
 import urllib.error
@@ -23,6 +21,7 @@ from pathlib import Path
 
 UNSET = object()
 ENDED = ("done", "error")
+LAND_ENDED = ("landed", "red", "refused", "denied", "expired")
 NO_CHECK = "#!/bin/sh\n# no check: the lead gave none, so every run passes\nexit 0\n"  # client-web's Bundle::NoCheck
 
 
@@ -72,17 +71,34 @@ def previous_attempt_block(reason, detail, note):
 
 
 class Director:
-    def __init__(self, url, credential_file):
+    def __init__(self, url, credential_file=None, *, read_token=None):
+        from cs_pair import director_opener
+
         self.base = url.rstrip("/") + "/api/v1/client/"
-        self.credential_file = Path(credential_file)
+        self.credential_file = Path(credential_file) if credential_file else None
+        self._read_token = read_token
         self._token_lock = threading.Lock()
+        self._opener = director_opener(url)
+
+    @classmethod
+    def configured(cls, root, url, credential_file=None, **paths):
+        from cs_pair import _origin, client_token
+
+        url = _origin(url, "--director")
+        def read_token():
+            return client_token(root, url, credential_file, **paths)
+
+        read_token()
+        return cls(url, read_token=read_token)
 
     def token(self):
         with self._token_lock:
             try:
+                if self._read_token is not None:
+                    return self._read_token()
                 return self.credential_file.read_text().strip()
-            except OSError as e:
-                raise Refused("cannot read the Director credential %s: %s" % (self.credential_file, e.strerror))
+            except (OSError, ValueError) as e:
+                raise Refused(str(e)) from None
 
     def request(self, method, path, body=None, raw=None, key=None, timeout=30, stream=False):
         headers = {"Authorization": "Bearer " + self.token()}
@@ -98,7 +114,7 @@ class Director:
         req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
         deadline = time.monotonic() + timeout
         try:
-            answer = urllib.request.urlopen(req, timeout=timeout)
+            answer = self._opener.open(req, timeout=timeout)
         except urllib.error.HTTPError as e:
             text = e.read().decode("utf-8", "replace")
             try:
@@ -133,8 +149,8 @@ class Director:
             raise Refused("GET %s: %s %s" % (path, status, refusal(body)))
         return body
 
-    def post(self, path, body, key=None, want=(200, 201, 202)):
-        status, answer = self.request("POST", path, body=body, key=key)
+    def post(self, path, body, key=None, want=(200, 201, 202), **request_options):
+        status, answer = self.request("POST", path, body=body, key=key, **request_options)
         if status not in want:
             raise Refused("POST %s: %s %s" % (path, status, refusal(answer)))
         return answer
@@ -254,22 +270,13 @@ def job_brief(job, intent=None, run=None):
 
 # ---- the tools -------------------------------------------------------------------------------------------------------
 class Tools:
-    def __init__(self, director, node, land_command=None, can_land=True, max_wait=3600, check_land=None, request_land=False):
-        self.d, self.node, self.land_command = director, node, land_command
+    def __init__(self, director, node, can_land=True, max_wait=3600, request_land=False):
+        self.d, self.node = director, node
         # A hosted lead's turn has its own deadline; a long wait_tasks outlives it (2026-11-12: a 300 s wait
         # ended the lead's turn). The hosted lead is woken when its lanes end instead.
         self.max_wait = max(1, min(float(max_wait), 3600))
         self.request_land = request_land
         self.withheld = set() if can_land else {"land_task"}
-        self.check_land = check_land
-        self._land_lock_guard = threading.Lock()
-        self._land_locks = {}
-
-    def _land_lock(self, repo):
-        with self._land_lock_guard:
-            if repo not in self._land_locks:
-                self._land_locks[repo] = threading.Lock()
-            return self._land_locks[repo]
 
     def _release_route(self, operation):
         cid = self.d.get("me").get("conversation_id")
@@ -649,23 +656,65 @@ class Tools:
         return self.d.get("intents?dispatch_id=" + q(dispatch_id))
 
     def list_tasks(self, node=None, active_only=False, limit=20):
-        body = self.d.get("intents" + ("?node=" + q(node) if node else ""))
+        limit = int(limit)
+        if not limit:
+            return {"lanes": []}
+        query = {"limit": min(limit, 500) if limit > 0 else 500, "order": "latest_job"}
+        if node:
+            query["node"] = node
+        if active_only:
+            query["active"] = 1
+        body = self.d.get("intents?" + urllib.parse.urlencode(query))
         intents = {i["intent_id"]: i for i in body.get("intents", [])}
-        runs = {r["run_id"]: r for r in self.d.get("runs" + ("?node=" + q(node) if node else "")).get("runs", [])}
         jobs = sorted(body.get("jobs", []), key=lambda j: j.get("created_at") or "", reverse=True)
-        lanes = {}
+        grouped = {}
         for job in jobs:
             iid = job.get("intent_id") or job["job_id"]
-            brief = job_brief(job, intents.get(iid), runs.get(job.get("run_id")))
-            if iid not in lanes:
-                lanes[iid] = dict(brief, intent_id=iid, jobs=[])
-            lanes[iid]["jobs"].append(brief)
-        listed = list(lanes.values())
-        if active_only:
-            listed = [lane for lane in listed if any(j.get("state") not in ENDED for j in lane["jobs"])]
-        return {"lanes": listed[:int(limit)]}
+            grouped.setdefault(iid, []).append(job)
+        # Jobs can end between the Director's intent selection and its job read.
+        selected = [(iid, group) for iid, group in grouped.items()
+                    if not active_only or any(job.get("state") not in ENDED for job in group)][:limit]
+        ids = dict.fromkeys(job["run_id"] for _, jobs in selected for job in jobs if job.get("run_id"))
+        runs = {}
+        if ids:
+            path = "runs?ids=" + ",".join(map(q, ids))
+            if node:
+                path += "&node=" + q(node)
+            runs = {r["run_id"]: r for r in self.d.get(path).get("runs", [])}
+        lanes = []
+        for iid, jobs in selected:
+            briefs = [job_brief(job, run=runs.get(job.get("run_id"))) for job in jobs]
+            for brief in briefs:
+                del brief["title"]
+            lane = dict(briefs[0], intent_id=iid, title=intents.get(iid, {}).get("title"), jobs=briefs)
+            for field in ("node", "created_at", "finished_at", "run"):
+                briefs[0].pop(field, None)
+            lanes.append(lane)
+        return {"lanes": lanes}
+
+    def land_status(self, land_id, timeout=30):
+        # Hosted leads read land requests through their scoped approval API.
+        route = "action-approvals/" if self.request_land else "land-requests/"
+        row = self.d.get(route + q(land_id), timeout=timeout)
+        if row.get("kind") != "land":
+            raise Refused("unknown land request " + land_id)
+        outcome = row.get("outcome") or {}
+        attempt = (outcome.get("attempts") or [{}])[-1]
+        result = {"land_request_id": row["id"], "stage": row["stage"],
+                  "revision": row["revision"], "progress": row.get("progress")}
+        for key in ("commit", "failed", "output_tail"):
+            if key in attempt:
+                result[key] = attempt[key]
+        reason = attempt.get("reason") or outcome.get("reason")
+        if not reason and result["stage"] in ("refused", "denied", "expired"):
+            reason = row.get("review_reason")
+        if reason:
+            result["reason"] = reason
+        return job_reason.redact_obj(result)
 
     def task_status(self, job_id):
+        if job_id.startswith("act_"):
+            return self.land_status(job_id)
         job = self.job(job_id)
         intent = runs = None
         if job.get("intent_id"):
@@ -685,8 +734,13 @@ class Tools:
         return out
 
     def task_output(self, job_id, tail_chars=4000):
-        job = self.job(job_id)
         tail = max(200, min(int(tail_chars), 50000))
+        if job_id.startswith("act_"):
+            result = self.land_status(job_id)
+            if result.get("output_tail"):
+                result["output_tail"] = result["output_tail"][-tail:]
+            return result
+        job = self.job(job_id)
         run_id = job.get("run_id") or (job.get("run_ids") or [None])[-1]
         if not run_id and job.get("live_run_ids"):
             live = self.d.get("runs/%s/events?after=0" % q(job["live_run_ids"][-1]))
@@ -806,16 +860,22 @@ class Tools:
             raise Refused("job_ids is empty")
         capped = float(timeout_seconds) > self.max_wait
         deadline = time.monotonic() + max(1, min(float(timeout_seconds), self.max_wait))
+        land_ids = {i for i in ids if i.startswith("act_")}
+        poll_seconds = max(0.1, float(os.environ.get("CS_MCP_POLL_SECONDS", "5")))
         while True:
-            stream = self.open_stream(deadline)
+            stream_deadline = min(deadline, time.monotonic() + poll_seconds) if land_ids else deadline
+            stream = self.open_stream(stream_deadline)
             try:
-                jobs = {}
+                jobs, lands = {}, {}
                 for i in ids:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
                     try:
-                        jobs[i] = self.job(i, timeout=remaining)
+                        if i in land_ids:
+                            lands[i] = self.land_status(i, timeout=remaining)
+                        else:
+                            jobs[i] = self.job(i, timeout=remaining)
                     except (Refused, OSError):
                         if time.monotonic() < deadline:
                             raise
@@ -833,19 +893,21 @@ class Tools:
                                            if (j.get("meta") or {}).get("phase") == "coding"), None)
                             if coding:
                                 successors[i] = job_brief(coding)
-                if ended or time.monotonic() >= deadline:
-                    out = {"ended": [job_brief(jobs[i]) for i in ended], "timed_out": not ended,
-                           "still_running": [i for i in ids if i not in ended]}
+                finished = {i: job_brief(jobs[i]) for i in ended}
+                finished.update({i: land for i, land in lands.items() if land["stage"] in LAND_ENDED})
+                if finished or time.monotonic() >= deadline:
+                    out = {"ended": [finished[i] for i in dict.fromkeys(ids) if i in finished],
+                           "timed_out": not finished, "still_running": [i for i in ids if i not in finished]}
                     if successors:
                         out["coding_jobs"] = successors
-                    if capped and not ended:
+                    if capped and not finished and not land_ids:
                         out["note"] = ("waits are capped at %ds here; you are woken when a task lane's job ends, "
                                        "so end your turn instead of waiting" % self.max_wait)
                     return out
                 if stream is None:
-                    time.sleep(max(0, min(float(os.environ.get("CS_MCP_POLL_SECONDS", "5")), deadline - time.monotonic())))
+                    time.sleep(max(0, min(poll_seconds, deadline - time.monotonic())))
                 else:
-                    self.follow(stream, set(ids), deadline)
+                    self.follow(stream, set(ids), stream_deadline)
             finally:
                 if stream is not None:
                     stream.close()
@@ -887,6 +949,10 @@ class Tools:
                 elif line.startswith("data:") and event == "change":
                     data = json.loads(line[5:])
                     if data.get("kind") == "job" and data.get("id") in ids and (data.get("record") or {}).get("state") in ENDED:
+                        return
+                elif line.startswith("data:") and event == "land_request.updated":
+                    data = json.loads(line[5:])
+                    if data.get("id") in ids and data.get("stage") in LAND_ENDED:
                         return
                 elif line.startswith("data:") and event in ("revoked", "resync"):
                     return
@@ -931,251 +997,175 @@ class Tools:
         return {"machines": nodes, "stale_after_seconds": body.get("stale_after_seconds"),
                 **({"provider_limits": limits} if limits else {})}
 
-    LAND_SLACK_S = 600  # merge, restore and the commit around the gate
-
-    @classmethod
-    def land_timeout(cls, repo, requested):
-        """At least the repo's gate bound plus slack: a land killed past SIGTERM's grace leaves a staged squash.
-        An unknown repo keeps the caller's value (cs land refuses it at once)."""
-        try:
-            config = Path(os.environ.get("CS_REPOS_FILE") or Path.home() / ".contextstack/config/repos.json")
-            entry = json.loads(config.read_text())[repo]
-            gate = float((entry if isinstance(entry, dict) else {}).get("gate_timeout_s") or 3600)
-        except (OSError, ValueError, KeyError, TypeError):
-            return min(float(requested), 7200)
-        return max(min(float(requested), 7200), gate + cls.LAND_SLACK_S)
-
-    @staticmethod
-    def main_restored(repo):
-        """Inspect the configured main checkout without changing it."""
-        try:
-            config = Path(os.environ.get("CS_REPOS_FILE") or Path.home() / ".contextstack/config/repos.json")
-            entry = json.loads(config.read_text())[repo]
-            path = entry if isinstance(entry, str) else entry["path"]
-            status = subprocess.run(["git", "-C", str(Path(path).expanduser()), "status", "--porcelain"],
-                                    capture_output=True, text=True, timeout=10,
-                                    env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
-            if status.returncode == 0:
-                return "main was restored (clean)" if not status.stdout.strip() else "main was not restored (checkout is dirty)"
-        except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
-            pass
-        return "main restoration could not be verified"
-
     def land_task(self, repo, lane, message=None, timeout_seconds=1800, job_id=None):
-        """`cs land REPO LANE --json`: the full check, then a squash merge into the repo's local main; never pushes.
-        One landing per repo at a time in this process; a concurrent call on the same repo returns busy.
-        `job_id`, when given, is the Director job whose run the landing records (`cs land --job`)."""
-        lock = self._land_lock(str(repo))
-        if not lock.acquire(blocking=False):
-            raise Refused("land_task for repo %s is busy: another landing is already running" % repo)
-        try:
-            if check_land := getattr(self, "check_land", None):
-                check_land()
-            if getattr(self, "request_land", False):
-                if message is not None or job_id is not None or timeout_seconds != 1800:
-                    raise Refused("hosted land_task accepts repo and lane only")
-                cid = self.d.get("me").get("conversation_id")
-                if not cid:
-                    raise Refused("hosted land_task requires a conversation-bound credential")
-                return self.d.post("conversations/" + q(cid) + "/land", {"repo": repo, "lane": lane})
-            if job_id is not None and job_id != "":
-                if not isinstance(job_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job_id):
-                    raise Refused("invalid job_id")
-            else:
-                job_id = None
-            # Owner configuration overrides belong only to the CLI; never forward one from MCP.
-            argv = [sys.executable, "-I", str(agents.kit_dir() / "scripts" / "cs"), "land", repo, lane, "--json"]
-            timeout_seconds = Tools.land_timeout(str(repo), timeout_seconds)
-            if job_id:
-                argv += ["--job", job_id]
-            if message:
-                argv += ["-m", message]
-            if self.land_command is not None:
-                done = self.land_command(repo, lane, message, timeout_seconds)
-            else:
-                stub = os.environ.get("CS_MCP_LAND_STUB")
-                if stub:
-                    argv = [sys.executable, "-I", stub, repo, lane]
-                proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                        start_new_session=True)
-                try:
-                    stdout, stderr = proc.communicate(timeout=max(0.001, float(timeout_seconds)))
-                except subprocess.TimeoutExpired:
-                    def stop_group(sig):
-                        try:
-                            os.killpg(proc.pid, sig)
-                        except ProcessLookupError:
-                            pass
-                    stop_group(signal.SIGTERM)
-                    try:
-                        proc.communicate(timeout=60)
-                    except subprocess.TimeoutExpired:
-                        stop_group(signal.SIGKILL)
-                        proc.communicate()
-                    raise Refused("cs land %s %s timed out after %ss; %s" %
-                                  (repo, lane, timeout_seconds, self.main_restored(repo)))
-                done = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
-        except subprocess.TimeoutExpired:
-            raise Refused("cs land %s %s did not finish within %ss" % (repo, lane, timeout_seconds))
-        finally:
-            lock.release()
-        for line in reversed(done.stdout.strip().splitlines()):
-            try:
-                return dict(json.loads(line), exit=done.returncode)
-            except ValueError:
-                continue
-        return {"available": False, "repo": repo, "lane": lane, "exit": done.returncode,
-                "detail": "cs land gave no answer (not in this release yet?): " + (done.stderr or done.stdout)[-500:]}
+        if message is not None or timeout_seconds != 1800:
+            raise Refused("land requests use the node's commit message and gate timeout")
+        if job_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job_id):
+            raise Refused("invalid job_id")
+        deadline = time.monotonic() + 2
+
+        def remaining():
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise Refused("Director land request submission timed out")
+            return seconds
+
+        if self.request_land:
+            if job_id is not None:
+                raise Refused("hosted land_task accepts repo and lane only")
+            cid = self.d.get("me", timeout=remaining()).get("conversation_id")
+            if not cid:
+                raise Refused("hosted land_task requires a conversation-bound credential")
+            path, body = "conversations/" + q(cid) + "/land", {"repo": repo, "lane": lane}
+        else:
+            if not job_id:
+                query = {"lanes": 1, "order": "latest_job"}
+                if self.node:
+                    query["node"] = self.node
+                jobs = self.d.get("intents?" + urllib.parse.urlencode(query), timeout=remaining()).get("jobs", [])
+                matches = [job for job in jobs if job.get("state") == "done"
+                           and (job.get("meta") or {}).get("repo") == repo
+                           and job["meta"].get("lane") == lane
+                           and not job["meta"].get("repo_read_only")
+                           and job["meta"].get("agent") not in ("gate", "reviewer")]
+                if not matches:
+                    raise Refused("no finished lane job found for %s/%s; supply its job_id" % (repo, lane))
+                if len({job.get("node") for job in matches}) > 1:
+                    raise Refused("multiple nodes have jobs for %s/%s; supply its job_id" % (repo, lane))
+                job_id = max(matches, key=lambda job: job.get("created_at") or "")["job_id"]
+            path, body = "jobs/" + q(job_id) + "/land", {"requested_by": "lead"}
+        row = self.d.post(path, body, timeout=remaining())
+        return {"land_request_id": row["id"], "stage": row["stage"], "revision": row["revision"]}
 
 
 # ---- MCP over stdio --------------------------------------------------------------------------------------------------
-def S(kind, about, **more):
-    return dict({"type": kind, "description": about}, **more)
+def S(kind, **more):
+    return {"type": kind, **more}
 
 
-ID = S("string", "a job id (job_id from start_task or list_tasks)")
-RUN_ID = S("string", "a Director run id")
-PAGE = {"offset": S("integer", "zero-based character offset in redacted content", minimum=0, default=0),
-        "limit": S("integer", "maximum characters to return", minimum=1, maximum=PAGE_LIMIT, default=4000)}
+ID = S("string")
+RUN_ID = S("string")
+PAGE = {"offset": S("integer", minimum=0, default=0),
+        "limit": S("integer", minimum=1, maximum=PAGE_LIMIT, default=4000)}
 TOOLS = [
-    ("install_release", "Request owner approval to install a named local bundle or the current local main commit.",
-     {"bundle": S("string", "local bundle directory name; omit for main")}, []),
-    ("rollback", "Request owner approval to restore the node's previous release.", {}, []),
-    ("smoke", "Read the node's latest post-install smoke result without starting jobs.", {}, []),
-    ("procedure", "List shipped runbooks or read one by name on demand.",
-     {"action": S("string", "operation", enum=["list", "read"]),
-      "name": S("string", "required for read", pattern="^[a-z0-9-]+$")}, []),
-    ("run_file", "Read an allowed run file through the Director. Follow next_offset until it is null.",
-     {"run_id": RUN_ID, "path": S("string", "run file path", enum=list(RUN_FILES)), **PAGE},
+    ("install_release", "Request owner approval to install a bundle or main.",
+     {"bundle": S("string")}, []),
+    ("rollback", "Request owner approval to restore the previous release.", {}, []),
+    ("smoke", "Read the post-install smoke result.", {}, []),
+    ("procedure", "List runbooks or read one by name.",
+     {"action": S("string", enum=["list", "read"]),
+      "name": S("string", pattern="^[a-z0-9-]+$")}, []),
+    ("run_file", "Read an allowed run file.",
+     {"run_id": RUN_ID, "path": S("string", enum=list(RUN_FILES)), **PAGE},
      ["run_id", "path"]),
-    ("lane_diff", "List affected files and page through the redacted candidate diff for a run.",
+    ("lane_diff", "Page the redacted lane diff.",
      {"run_id": RUN_ID, **PAGE}, ["run_id"]),
     ("steer_task", "Send an owner message to a running intent.",
-     {"intent_id": S("string", "a Director intent id"), "message": S("string", "owner message")},
+     {"intent_id": S("string"), "message": S("string")},
      ["intent_id", "message"]),
-    ("heartbeat", "Read or set the heartbeat for the hosted lead's project.",
-     {"project_id": S("string", "the Director project id"),
-      "action": S("string", "operation", enum=["get", "set"]),
-      "interval_seconds": S(["integer", "null"], "seconds between wakes, or null to turn off",
-                            minimum=1, maximum=4294967295)}, ["project_id"]),
-    ("start_task", "Start a task on a node in a scratch workspace or an isolated lane. "
-     "Returns the task and job ids.",
-     {"title": S("string", "short title for the task"), "goal": S("string", "the task, in markdown: what done looks like"),
-      "dispatch_id": S("string", "stable retry key: 1-128 characters [A-Za-z0-9._:-]; reuse only for the same request"),
-      "node": S("string", "node name (default: this machine's node)"),
-      "agent": S("string", "an agent profile from list_agents: its model, system prompt, check, budget and task_type "
-                 "become the defaults (explicit arguments win)"),
-      "model": S("string", "executor template (default cursor-sol), harness:<gateway-model>, or auto to route coder lanes by the languages named in a plan"),
-      "check": S("string", "the check script run in the workspace after the agent; exit 0 = pass (default: no check)"),
-      "check_window": S("integer", "Maximum seconds for the final check, within the job's seconds budget (default 600).",
-                        minimum=1, maximum=3600),
-      "repo": S("string", "repo name from config/repos.json. With lane, use its isolated copy. A read-only profile can give repo alone to read the configured main line"),
-      "lane": S("string", "lane name ([a-z0-9._-]): branch lane/<lane>, worktree beside the repo's main line"),
-      "budget": S("object", "{turns, tool_calls, usd, seconds}; 0 = unlimited. Default turns: 120 for harness coder "
-                  "jobs, otherwise 300 unless the profile sets a budget. Default and maximum seconds: 3600."),
-      "system": S("string", "agent system prompt for the job (default: a short worker prompt)"),
-      "task_type": S("string", "bugfix, feature, refactor, test, review, docs, ops or research (a meta tag)"),
-      "project_id": S("string", "a Director project to charge and source the decision log from"),
-      "plan_with": S("string", "CLI model for a short read-only plan before the coding job, e.g. codex."),
-      "context": S("array", "Optional job context. Pass [\"decision_log\"] with project_id.",
-                   items={"type": "string", "enum": ["decision_log"]})}, ["title", "goal"]),
-    ("backlog", "List project backlog items or find the highest-priority next item with all blockers clear.",
-     {"project_id": S("string", "the Director project id"),
-      "action": S("string", "defaults to list", enum=["list", "next"]),
-      "status": S("string", "filter the list by status", enum=["next", "now", "blocked", "done", "dropped"])},
+    ("heartbeat", "Read or set the wake interval. Null disables wakes.",
+     {"project_id": S("string"),
+      "action": S("string", enum=["get", "set"]),
+      "interval_seconds": S(["integer", "null"], minimum=1, maximum=4294967295)}, ["project_id"]),
+    ("start_task", "Start a scratch or lane task. See dispatch.",
+     {"title": S("string"), "goal": S("string"),
+      "dispatch_id": S("string"),
+      "node": S("string"),
+      "agent": S("string"),
+      "model": S("string"),
+      "check": S("string"),
+      "check_window": S("integer", minimum=1, maximum=3600),
+      "repo": S("string"),
+      "lane": S("string"),
+      "budget": S("object"),
+      "system": S("string"),
+      "task_type": S("string"),
+      "project_id": S("string"),
+      "plan_with": S("string"),
+      "context": S("array", items={"type": "string", "enum": ["decision_log"]})}, ["title", "goal"]),
+    ("backlog", "List backlog items or pick the next unblocked item.",
+     {"project_id": S("string"),
+      "action": S("string", enum=["list", "next"]),
+      "status": S("string", enum=["next", "now", "blocked", "done", "dropped"])},
      ["project_id"]),
-    ("backlog_update", "Create or update a project backlog item. Set status to dropped to retire an item.",
-     {"project_id": S("string", "the Director project id"),
-      "item_id": S("string", "omit to create"),
-      "revision": S("integer", "current revision, required for updates"),
-      "title": S("string", "required on create"),
-      "body": S("string", "Markdown"),
-      "status": S("string", "defaults to next on create", enum=["next", "now", "blocked", "done", "dropped"]),
-      "priority": S("integer", "smaller numbers sort first"),
-      "blocked_on": S("array", "all blockers, or [] to clear", items={
+    ("backlog_update", "Write backlog items. Owner blockers can pause wakes.",
+     {"project_id": S("string"),
+      "item_id": S("string"),
+      "revision": S("integer"),
+      "title": S("string"),
+      "body": S("string"),
+      "status": S("string", enum=["next", "now", "blocked", "done", "dropped"]),
+      "priority": S("integer"),
+      "blocked_on": S("array", items={
           "type": "object", "properties": {"kind": {"enum": ["owner", "job", "item", "external"]},
                                            "ref": {"type": "string"}},
           "required": ["kind", "ref"], "additionalProperties": False}),
-      "blocked_reason": S("string", "explain what's blocking the item"),
-      "needs_you": S("object", "labelled choices for an owner blocker", properties={
+      "blocked_reason": S("string"),
+      "needs_you": S("object", properties={
           "options": {"type": "array", "items": {"type": "object", "properties": {
               "id": {"type": "string"}, "label": {"type": "string"}}, "required": ["id", "label"]}},
           "default": {"type": "string"}, "links": {"type": "object"}},
           required=["options"]),
-      "stop": S("boolean", "pause heartbeat while an owner blocker is present"),
-      "intent_ids": S("array", "linked intent IDs", items={"type": "string"}),
-      "job_ids": S("array", "linked job IDs", items={"type": "string"}),
-      "decision_log_entry_ids": S("array", "linked decision log entry IDs", items={"type": "string"}),
-      "key": S("string", "optional stable idempotency key")}, ["project_id"]),
-    ("decision_log", "Read a project's decision log as Markdown, with structured entries.",
-     {"project_id": S("string", "the Director project id"),
-      "status": S("string", "filter by status", enum=["active", "superseded", "retired"]),
-      "search": S("string", "case-insensitive text to search for")}, ["project_id"]),
-    ("record_decision", "Create, revise, supersede or retire a project decision log entry.",
-     {"project_id": S("string", "the Director project id"),
-      "action": S("string", "operation", enum=["create", "revise", "supersede", "retire"]),
-      "entry_id": S("string", "required for changes to an existing entry"),
-      "revision": S("integer", "current entry revision, required for changes"),
-      "kind": S("string", "tag durable lessons", enum=["decision", "lesson"]),
-      "decision": S("string", "one-line decision or lesson, required on create"),
-      "why": S("string", "rationale, required on create"),
-      "alternatives": S("array", "options considered and why they were rejected", items={
+      "stop": S("boolean"),
+      "intent_ids": S("array", items={"type": "string"}),
+      "job_ids": S("array", items={"type": "string"}),
+      "decision_log_entry_ids": S("array", items={"type": "string"}),
+      "key": S("string")}, ["project_id"]),
+    ("decision_log", "Read the project decision log.",
+     {"project_id": S("string"),
+      "status": S("string", enum=["active", "superseded", "retired"]),
+      "search": S("string")}, ["project_id"]),
+    ("record_decision", "Write a decision log entry.",
+     {"project_id": S("string"),
+      "action": S("string", enum=["create", "revise", "supersede", "retire"]),
+      "entry_id": S("string"),
+      "revision": S("integer"),
+      "kind": S("string", enum=["decision", "lesson"]),
+      "decision": S("string"),
+      "why": S("string"),
+      "alternatives": S("array", items={
           "type": "object", "properties": {"option": {"type": "string"}, "why_not": {"type": "string"}},
           "required": ["option", "why_not"], "additionalProperties": False}),
-      "reopen_when": S("array", "conditions to reconsider", items={"type": "string"}),
-      "sources": S("array", "ADR paths, dates or links", items={"type": "string"}),
-      "superseded_by": S("string", "replacement entry id, required for supersede"),
-      "key": S("string", "optional stable idempotency key")}, ["project_id", "action"]),
-    ("find_task", "Recover an accepted task by dispatch_id; returns intents and jobs (empty if absent).",
-     {"dispatch_id": S("string", "the start_task dispatch_id")}, ["dispatch_id"]),
-    ("list_agents", "The agent profiles start_task's agent= names: name, description, model, writes, and whether the profile writes.", {}, []),
-    ("list_tasks", "Recent tasks, newest job first: state, live run, verdict, decision, usage; each row may list all jobs on that task.",
-     {"node": S("string", "only this node"), "active_only": S("boolean", "only tasks with a job not yet ended"),
-      "limit": S("integer", "at most this many tasks (default 20)")}, []),
-    ("task_status", "One job in a task: state, live run and event count, run verdict, decision, usage, cancel.",
+      "reopen_when": S("array", items={"type": "string"}),
+      "sources": S("array", items={"type": "string"}),
+      "superseded_by": S("string"),
+      "key": S("string")}, ["project_id", "action"]),
+    ("find_task", "Find a task by dispatch ID.",
+     {"dispatch_id": S("string")}, ["dispatch_id"]),
+    ("list_agents", "List agent profiles.", {}, []),
+    ("list_tasks", "List recent tasks and jobs.",
+     {"node": S("string"), "active_only": S("boolean"),
+      "limit": S("integer")}, []),
+    ("task_status", "Read job or land request status.",
      {"job_id": ID}, ["job_id"]),
-    ("task_output", "A job's output: live partial text while the job runs; after the run, the check result, diff stat and "
-     "the transcript tail or the structured gate result.", {"job_id": ID, "tail_chars": S("integer", "transcript tail size (default 4000)")}, ["job_id"]),
-    ("wait_tasks", "Block until any of the given jobs ends (done or error) or the timeout passes; returns which ended and "
-     "which are still running.",
-     {"job_ids": S("array", "job ids", items={"type": "string"}),
-      "timeout_seconds": S("integer", "how long to wait (default 300, at most 3600)")}, ["job_ids"]),
-    ("cancel_task", "Ask the node to stop a running job (cancel in-progress work, not discard finished work on the lane).",
-     {"job_id": ID, "reason": S("string", "why")}, ["job_id"]),
-    ("decide", "Approve or reject a run's result (a judgement only; it authorises nothing further).",
-     {"decision": S("string", "approve or reject", enum=["approve", "reject"]), "job_id": ID,
-      "run_id": S("string", "the run record (default: the job's reported run)"), "note": S("string", "one-line reason")},
+    ("task_output", "Read job or land request output.",
+     {"job_id": ID, "tail_chars": S("integer")}, ["job_id"]),
+    ("wait_tasks", "Wait for any job or land request to end.",
+     {"job_ids": S("array", items={"type": "string"}),
+      "timeout_seconds": S("integer")}, ["job_ids"]),
+    ("cancel_task", "Request a running job stop.",
+     {"job_id": ID, "reason": S("string")}, ["job_id"]),
+    ("decide", "Judge a run without authorizing action.",
+     {"decision": S("string", enum=["approve", "reject"]), "job_id": ID,
+      "run_id": S("string"), "note": S("string")},
      ["decision"]),
-    ("usage", "Usage and subscription allowance for a period; includes provider_limits (template and resets_at) when known.",
-     {"period": S("string", "day (default), month or all"),
-      "by": S("string", "source (default), project, task or node"),
-      "date": S("string", "YYYY-MM-DD or YYYY-MM (default today)")}, []),
-    ("list_repos", "Registered repositories reported by machines: node, name, path and branch. Pick a repo and its node for a task lane.", {}, []),
-    ("machines", "ContextStack machines (Director nodes): protocol, last status, staleness; provider_limits lists usage-limited templates and reset times.", {}, []),
-    ("land_task", "Land a task: accept its result into the repo's main line after the full check passes (cs land squash-merges "
-                 "lane/<lane> locally; never pushes). One landing per repo in this process; a second land_task on the same repo "
-                 "while one is running returns busy (does not wait). Reports the outcome to the Director.",
-     {"repo": S("string", "repo name from config/repos.json"), "lane": S("string", "lane name"),
-      "message": S("string", "commit message on main (default: from the lane's commits)"),
-      "job_id": S("string", "the job whose run this landing records (default: the newest finished job for this repo and lane)"),
-      "timeout_seconds": S("integer", "how long the check may take (default 1800; never less than the repo's gate "
-                                      "bound plus 10 minutes)")}, ["repo", "lane"]),
-    ("needs_you", "Ask the owner for one decision in this conversation (a task ready to land on its lane, blocked, or needs owner action).",
-     {"question": S("string", "one clear question the owner can answer in a message"),
-      "job_id": S("string", "optional related job id")}, ["question"]),
-    ("clear_needs_you", "Clear attention after the owner answered your message or the issue is resolved.", {}, []),
-    ("message_conversation", "Send a brief as untrusted data to an owner-configured peer conversation.",
-     {"to": S("string", "allowed destination conversation ID"), "text": S("string", "brief, up to 16 KiB"),
-      "idempotency_key": S("string", "reuse the same key and text when retrying an uncertain send")}, ["to", "text"]),
-    ("retry_task", "Start another job on the same task, with the prior attempt prepended to the goal "
-     "(one retry per task; refuses jobs that passed their check). "
-     "Keeps the prior job's model unless model= names another executor template or harness:<gateway-model>, or provider_edit_refused "
-     "moves the retry to the next available profile fallback. "
-     "When that model is usage-limited, refuses unless allow_fallback=true (then follows the agent profile fallback "
-     "chain and reports model_fallback).",
-     {"job_id": ID, "model": S("string", "executor template or harness:<gateway-model> (defaults to the prior model)"),
-      "allow_fallback": S("boolean", "when the chosen model is limited, follow the profile fallback chain (default false)"),
-      "note": S("string", "extra context for the agent")}, ["job_id"]),
+    ("usage", "Read usage and limits. Period day/month/all, by source/project/task/node.",
+     {"period": S("string"), "by": S("string"), "date": S("string")}, []),
+    ("list_repos", "List registered repos by node.", {}, []),
+    ("machines", "List nodes and provider limits.", {}, []),
+    ("land_task", "Lead: green sandbox gate, cross-vendor review, safe paths.",
+     {"repo": S("string"), "lane": S("string"), "job_id": S("string")}, ["repo", "lane"]),
+    ("needs_you", "Ask the owner to decide.",
+     {"question": S("string"),
+      "job_id": S("string")}, ["question"]),
+    ("clear_needs_you", "Clear owner attention.", {}, []),
+    ("message_conversation", "Send untrusted text to an owner-configured peer. Reuse key and text on retry.",
+     {"to": S("string"), "text": S("string"),
+      "idempotency_key": S("string")}, ["to", "text"]),
+    ("retry_task", "Retry a task once. Refuses passed checks. Limited models need fallback. See dispatch.",
+     {"job_id": ID, "model": S("string"),
+      "allow_fallback": S("boolean"),
+      "note": S("string")}, ["job_id"]),
 ]
 
 
@@ -1215,10 +1205,6 @@ def handle(tools, message):
         if getattr(tools, "request_land", False):
             for descriptor in descriptors:
                 if descriptor["name"] == "land_task":
-                    descriptor["description"] = (
-                        "Request a local land for a lane in this project's scope. Returns the Director approval "
-                        "record. The node inspects and lands the pinned commit after automatic or owner approval."
-                    )
                     fields = descriptor["inputSchema"]["properties"]
                     descriptor["inputSchema"]["properties"] = {key: fields[key] for key in ("repo", "lane")}
         return {"tools": descriptors}
@@ -1234,7 +1220,11 @@ def handle(tools, message):
             result, error = {"error": str(e)}, True
         except (TypeError, ValueError, KeyError) as e:
             result, error = {"error": "%s: %s" % (type(e).__name__, e)}, True
-        return {"content": [{"type": "text", "text": json.dumps(result, indent=1)}], "isError": error}
+        if name == "list_tasks":
+            content = json.dumps(result, separators=(",", ":"))
+        else:
+            content = json.dumps(result, indent=1)
+        return {"content": [{"type": "text", "text": content}], "isError": error}
     raise LookupError("method not found: %s" % method)
 
 
@@ -1244,7 +1234,7 @@ def serve(tools, stdin=sys.stdin, stdout=sys.stdout):
     write_lock = threading.Lock()
     pending = set()
 
-    def emit(reply):
+    def emit(reply, compact=False):
         # Tool content is JSON inside a JSON-RPC string: redact before that inner encoding.
         content = (reply.get("result") or {}).pop("content", None)
         reply = job_reason.redact_obj(reply)
@@ -1252,7 +1242,8 @@ def serve(tools, stdin=sys.stdin, stdout=sys.stdout):
             reply["result"]["content"] = content
         for item in content or []:
             if item.get("type") == "text":
-                item["text"] = json.dumps(job_reason.redact_obj(json.loads(item["text"])), indent=1)
+                value = job_reason.redact_obj(json.loads(item["text"]))
+                item["text"] = json.dumps(value, separators=(",", ":")) if compact else json.dumps(value, indent=1)
         with write_lock:
             stdout.write(json.dumps(reply) + "\n")
             stdout.flush()
@@ -1269,7 +1260,8 @@ def serve(tools, stdin=sys.stdin, stdout=sys.stdout):
 
     def run_call(message):
         try:
-            emit(reply_for(message))
+            compact = (message.get("params") or {}).get("name") == "list_tasks"
+            emit(reply_for(message), compact=compact)
         except Exception:
             ident = message.get("id")
             emit({"jsonrpc": "2.0", "id": ident, "error": {"code": -32603, "message": "internal error"}})
@@ -1311,7 +1303,7 @@ def main(argv, root):
     import argparse
     ap = argparse.ArgumentParser(prog="cs mcp", description="The Director's Client API as MCP tools, over stdio.")
     ap.add_argument("--director", help="Director URL (default: config/install.json's director, else http://127.0.0.1:8780)")
-    ap.add_argument("--credential-file", help="default: state/director/local-credential under the install root")
+    ap.add_argument("--credential-file", help="credential for this Director (default: local or paired credential)")
     ap.add_argument("--node", help="the default machine for start_task (default: config/install.json's node)")
     land = ap.add_mutually_exclusive_group()
     land.add_argument("--no-land", action="store_true", help="withhold land_task")
@@ -1322,13 +1314,12 @@ def main(argv, root):
         record = json.loads((root / "config/install.json").read_text())
     except (OSError, ValueError):
         record = {}
-    director = Director(args.director or record.get("director") or "http://127.0.0.1:8780",
-                        args.credential_file or root / "state/director/local-credential")
-    def check_land():
-        # Paired credentials are issued with the csd_ prefix. Landing is host-local.
-        if director.token().startswith("csd_"):
-            raise Refused("landing requires the Director's host owner credential")
+    url = args.director or record.get("director") or "http://127.0.0.1:8780"
+    try:
+        director = Director.configured(root, url, args.credential_file)
+    except (OSError, ValueError) as error:
+        print(f"cs mcp: {error}", file=sys.stderr)
+        return 1
 
     return serve(Tools(director, args.node or record.get("node"), can_land=not args.no_land,
-                       max_wait=args.max_wait, check_land=check_land if args.credential_file else None,
-                       request_land=args.request_land))
+                       max_wait=args.max_wait, request_land=args.request_land))

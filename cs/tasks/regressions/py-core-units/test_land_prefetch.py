@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -24,6 +25,8 @@ class LandPrefetchTests(unittest.TestCase):
         self.enterContext(patch.object(_land_check.shutil, "which", return_value="/trusted/tool"))
         self.flux = {"http-basic": {"composer.fluxui.dev": {"username": "flux-user", "password": "flux-secret"}}}
 
+    web = {"kind": "composer", "path": "clients/web"}
+
     def write_auth(self, path, contents, mode=0o600):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(contents))
@@ -35,10 +38,10 @@ class LandPrefetchTests(unittest.TestCase):
         project.mkdir(parents=True, exist_ok=True)
         (project / "composer.json").write_text("{}")
         (project / "composer.lock").write_text(json.dumps({"packages": [{"dist": {
-            "type": "zip", "url": "https://composer.fluxui.dev/download/abc123/flux-pro-1.2.zip"
+            "type": "zip", "url": "https://composer.fluxui.dev/download/abc123/flux-pro-1.2.zip", "shasum": "a" * 40
         }}]}))
         return _land_check.composer_dependencies(self.main, self.lane, self.scratch,
-                                                 {"PATH": os.defpath}, run, record)
+                                                 {"PATH": os.defpath}, run, record, "clients/web")
 
     def test_prefetch_uses_only_flux_credentials_from_main_when_home_has_none(self):
         other = {"other.example": {"username": "other-user", "password": "other-secret"}}
@@ -55,8 +58,8 @@ class LandPrefetchTests(unittest.TestCase):
             return 0, ""
 
         record = []
-        self.assertTrue(self.fetch_flux(run, record))
-        self.assertEqual(record, [{"command": "composer install", "status": 0}])
+        self.assertIsNone(self.fetch_flux(run, record))
+        self.assertEqual(record, [{"command": "composer install", "status": 0, **self.web, "result": "fetched"}])
 
     def test_missing_credentials_do_not_use_lane_auth(self):
         self.write_auth(self.lane / "clients/web/auth.json", self.flux)
@@ -64,14 +67,78 @@ class LandPrefetchTests(unittest.TestCase):
                                     " ~/.composer/auth.json or .*main/clients/web/auth.json"):
             self.fetch_flux(lambda *_: self.fail("Composer ran without Flux credentials"), [])
 
+    def test_public_prefetch_uses_empty_composer_home_without_reading_auth(self):
+        self.write_auth(self.home / ".composer/auth.json", {"unrelated": {}}, mode=0)
+        project = self.lane / "public"
+        project.mkdir(parents=True)
+        (project / "composer.json").write_text("{}")
+        (project / "composer.lock").write_text(json.dumps({"packages": [{"name": "a/b", "dist": {
+            "type": "zip", "url": "https://api.github.com/repos/a/b/zipball/" + "a" * 40,
+            "reference": "main", "shasum": ""
+        }, "transport-options": {"http": {}}}], "repositories": [], "mirrors": []}))
+
+        def run(argv, cwd, env):
+            home = Path(env["COMPOSER_HOME"])
+            self.assertTrue(home.is_relative_to(self.scratch))
+            self.assertEqual(list(home.iterdir()), [])
+            self.assertEqual(json.loads(env["COMPOSER_AUTH"]), {})
+            lock = json.loads((cwd / "composer.lock").read_text())
+            self.assertEqual(set(lock), {"packages"})
+            self.assertNotIn("transport-options", lock["packages"][0])
+            self.assertEqual(lock["packages"][0]["dist"]["reference"], "a" * 40)
+            (cwd / "vendor").mkdir()
+            return 0, ""
+
+        with patch.object(_land_check, "composer_auth", side_effect=AssertionError("read host auth")):
+            _land_check.composer_dependencies(self.main, self.lane, self.scratch,
+                                              {"PATH": os.defpath}, run, [], "public")
+
+    def test_composer_refuses_dist_mirrors_before_running_composer(self):
+        self.lane.mkdir()
+        (self.lane / "composer.json").write_text("{}")
+        (self.lane / "composer.lock").write_text(json.dumps({"packages": [{"name": "a/b", "dist": {
+            "type": "zip", "url": "https://api.github.com/repos/a/b/zipball/" + "a" * 40,
+            "mirrors": [{"url": "https://archive.example/a.zip", "preferred": True}],
+        }}]}))
+        with self.assertRaisesRegex(RuntimeError, r'package "a/b" contains dist\.mirrors'):
+            _land_check.composer_dependencies(self.main, self.lane, self.scratch, {"PATH": os.defpath},
+                                              lambda *_: self.fail("Composer ran"), [], ".")
+
+    def test_malformed_cargo_dependency_tables_are_refused(self):
+        self.lane.mkdir()
+        manifest = self.lane / "Cargo.toml"
+        for contents, key in (("dependencies = false", "dependencies"), ("[target]\nfixture = []", "fixture")):
+            with self.subTest(contents=contents):
+                manifest.write_text(contents)
+                with self.assertRaisesRegex(RuntimeError, f'Cargo.toml "{key}" must be a table'):
+                    _land_check._land_prefetch.validate_cargo(self.lane, ".")
+
+    def test_standalone_cargo_fetch_does_not_search_for_parent_workspaces(self):
+        self.lane.mkdir()
+        manifest = self.lane / "Cargo.toml"
+        original = b'[package]\nname = "standalone"\nversion = "1.0.0"'
+        manifest.write_bytes(original)
+        (self.lane / "Cargo.lock").write_text('[[package]]\nname = "standalone"\nversion = "1.0.0"\n')
+
+        def run(argv, cwd, env):
+            self.assertEqual(Path(argv[-1]).read_bytes(), original + b"\n[workspace]\n")
+            return 1, "fetch failed"
+
+        with patch.object(_land_check._toolchains, "land_entries", return_value=[]):
+            with self.assertRaisesRegex(RuntimeError, "fetch failed"):
+                _land_check.cargo_dependencies(self.lane, self.root / "target", self.scratch, {}, run, [], ".")
+        self.assertEqual(manifest.read_bytes(), original)
+
     def test_refuses_readable_or_symlinked_auth_file(self):
-        path = self.write_auth(self.main / "clients/web/auth.json", self.flux, mode=0o644)
-        with self.assertRaisesRegex(RuntimeError, "unsafe Composer credentials file"):
-            _land_check.composer_auth(self.main)
+        path = self.write_auth(self.main / "clients/web/auth.json", self.flux)
+        for mode in (0o644, 0o620, 0o601):
+            path.chmod(mode)
+            with self.assertRaisesRegex(RuntimeError, "unsafe Composer credentials file"):
+                _land_check.composer_auth(self.main, "clients/web")
         path.rename(path.with_name("target.json")).chmod(0o600)
         path.symlink_to("target.json")
         with self.assertRaisesRegex(RuntimeError, "unsafe Composer credentials file"):
-            _land_check.composer_auth(self.main)
+            _land_check.composer_auth(self.main, "clients/web")
 
     def test_composer_failure_surfaces_sanitized_last_error(self):
         self.write_auth(self.main / "clients/web/auth.json", self.flux)
@@ -80,9 +147,9 @@ class LandPrefetchTests(unittest.TestCase):
             self.fetch_flux(lambda *_: (100, "Earlier output\n"
                 "Failed to download https://composer.fluxui.dev/download/abc123/flux-pro-1.2.zip (HTTP 403)\n"
                 "\ninstall [--prefer-dist] [--no-dev]\n"), record)
-        self.assertEqual(str(raised.exception), "composer install pre-fetch failed (100): "
+        self.assertEqual(str(raised.exception), "clients/web: composer install pre-fetch failed (100): "
                          "Failed to download https://composer.fluxui.dev/download/[redacted]/flux-pro-1.2.zip (HTTP 403)")
-        self.assertEqual(record, [{"command": "composer install", "status": 100}])
+        self.assertEqual(record, [{"command": "composer install", "status": 100, **self.web, "result": "failed"}])
         self.assertEqual(_land_check.composer_error("Rejected password flux-secret", self.flux),
                          "[redacted Composer error]")
 
@@ -121,21 +188,21 @@ class LandPrefetchTests(unittest.TestCase):
                  "npm:vite@file:../vite", "$vite", "latest", "", 1, None, ["1"])
         for key in ("overrides", "resolutions"):
             for spec in specs:
-                with self.subTest(key=key, spec=spec), self.assertRaisesRegex(RuntimeError, "registry version"):
+                with self.subTest(key=key, spec=spec), self.assertRaisesRegex(RuntimeError, "^clients/web: .*registry"):
                     self.stage_npm({key: {"vite": spec}})
             for value in ("1", ["1"], None):
-                with self.subTest(key=key, value=value), self.assertRaisesRegex(RuntimeError, "registry version"):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(RuntimeError, "^clients/web: .*registry"):
                     self.stage_npm({key: value})
 
     def test_nested_overrides_are_validated(self):
-        with self.assertRaisesRegex(RuntimeError, "registry version"):
+        with self.assertRaisesRegex(RuntimeError, "^clients/web: .*registry"):
             self.stage_npm({"overrides": {"a": {".": "1", "b": {"c": "file:../c"}}}})
-        with self.assertRaisesRegex(RuntimeError, "registry version"):
+        with self.assertRaisesRegex(RuntimeError, "^clients/web: .*registry"):
             self.stage_npm({"resolutions": {"a": {"b": "1"}}})
 
     def test_refuses_dependency_specs_npm_reads_as_paths(self):
         for spec in (".", "..", "1.tgz", "x.tar"):
-            with self.subTest(spec=spec), self.assertRaisesRegex(RuntimeError, "registry version"):
+            with self.subTest(spec=spec), self.assertRaisesRegex(RuntimeError, "^clients/web: .*registry"):
                 self.stage_npm({"dependencies": {"added": spec}})
 
     def test_new_locked_dependencies_are_prepared_before_running_offline(self):
@@ -144,6 +211,7 @@ class LandPrefetchTests(unittest.TestCase):
             checkout, scratch, target, home = (root / name for name in ("wt", "scratch", "target", "home"))
             for path in (checkout, scratch, target, home):
                 path.mkdir()
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
             registry = root / "registry"
             registry.mkdir()
             (registry / "cached").touch()
@@ -155,15 +223,17 @@ class LandPrefetchTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(contents)
 
-            write("Cargo.toml", '[dependencies]\nadded = "1"\n')
+            write("Cargo.toml", '[workspace]\nmembers = ["crates/*"]\n[dependencies]\nadded = "1"\n')
+            write("crates/member/Cargo.toml", '[package]\nname = "member"\nversion = "1.0.0"\n')
             write("Cargo.lock", '[[package]]\nname = "added"\nsource = '
-                  '"registry+https://github.com/rust-lang/crates.io-index"\n')
+                  '"registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "' + "a" * 64
+                  + '"\n[[package]]\nname = "member"\nversion = "1.0.0"\n')
             write("cs/pyproject.toml", '[project]\nname = "fixture"\ndependencies = ["added==1"]\n')
             write("cs/uv.lock", '[[package]]\nname = "added"\nsource = { registry = "https://pypi.org/simple" }\n')
             write("cs/.python-version", "3.13\n")
             for name in ("cs/tools/defuddle", "clients/web"):
                 write(name + "/package.json", json.dumps({"dependencies": {"added": "npm:@fixture/added@1"},
-                      "scripts": {"postinstall": "exit 99"}}))
+                      "scripts": {"postinstall": "exit 99", "build": "exit 0"}}))
                 write(name + "/package-lock.json", json.dumps({"lockfileVersion": 3, "packages": {
                       "": {"dependencies": {"added": "npm:@fixture/added@1"}},
                       "node_modules/added": {"resolved": "https://registry.npmjs.org/added/-/added-1.tgz",
@@ -171,7 +241,7 @@ class LandPrefetchTests(unittest.TestCase):
             write("clients/web/composer.json", json.dumps({"require": {"vendor/added": "1"},
                   "scripts": {"post-install-cmd": ["exit 99"]}}))
             write("clients/web/composer.lock", json.dumps({"packages": [{"name": "vendor/added",
-                  "dist": {"type": "zip", "url": "https://api.github.com/repos/vendor/added/zipball/abc"}}]}))
+                  "dist": {"type": "zip", "url": "https://api.github.com/repos/vendor/added/zipball/" + "a" * 40}}]}))
 
             def run(argv, cwd, env):
                 self.assertTrue(cwd.is_relative_to(scratch))
@@ -208,9 +278,14 @@ class LandPrefetchTests(unittest.TestCase):
 
             env, record = {"PATH": os.defpath, "HOME": str(home)}, []
             with patch.object(_land_check._toolchains, "land_entries", return_value=toolchains):
-                _, web_build, _ = _land_check.prepare_dependencies(
-                    self.main, checkout, target, scratch, home, env, run, record)
-            self.assertTrue(web_build)
+                _, build, _, vendors = _land_check.prepare_dependencies(
+                    self.main, checkout, target, scratch, home, env, run, record,
+                    build=[{"path": "clients/web", "run": "build"}])
+            self.assertEqual(build, ([{"path": "clients/web", "run": "build"}], {}))
+            self.assertEqual(vendors, [checkout / "clients/web/vendor"])
+            self.assertEqual([(item["kind"], item["path"]) for item in record],
+                             [("cargo", "."), ("uv", "cs"), ("npm", "cs/tools/defuddle"),
+                              ("composer", "clients/web"), ("npm", "clients/web")])
             self.assertEqual([item["command"] for item in record],
                              ["cargo fetch", "uv sync", "npm ci", "composer install", "npm ci"])
             self.assertTrue(all(item["status"] == 0 for item in record))

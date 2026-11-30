@@ -8,7 +8,7 @@
             @if ($problem !== '')
                 <native:text ref="problem" class="text-sm text-theme-destructive">{{ $problem }}</native:text>
             @endif
-            @include('native.partials.signed-out')
+            @include('native.partials.signed-out', ['screen' => $this])
 
             @if ($loaded && $job !== [])
                 @php($route = $this->modelRoute())
@@ -24,11 +24,29 @@
                     <native:text class="text-base text-theme-on-surface">Decision: {{ (string) $receipt['decision'] }}</native:text>
                 @endif
 
-                @if ($this->landed())
+                @if ($landRequest !== [])
+                    <native:column class="w-full gap-2">
+                        <native:text class="text-sm font-bold text-theme-on-surface">Land request</native:text>
+                        @include('native.partials.land-status', ['request' => $landRequest])
+                        @if ($this->awaitingLateOutcome())
+                            <native:text ref="land-late-outcome" class="text-sm text-theme-on-surface-variant">Expired while landing. Waiting to hear whether it finished…</native:text>
+                        @endif
+                        @if ($this->mayConfirmLand())
+                            <native:button label="Review the pin and confirm" variant="primary" icon="arrow.triangle.merge" @tap="reviewLandPin" />
+                        @endif
+                    </native:column>
+                @elseif ($this->landed())
                     <native:text class="text-base font-bold text-theme-on-surface">Landed.</native:text>
-                @elseif ($this->landCommand() !== '')
-                    <native:text class="text-sm text-theme-on-surface-variant">Landing runs on the machine. To land it, run:</native:text>
-                    <native:text class="font-mono text-base text-theme-on-surface">{{ $this->landCommand() }}</native:text>
+                @elseif (($cliLand = $this->commandLineLandFailure()) !== null)
+                    {{-- A `cs land` from the command line that did not land: read-only, nothing to tap. --}}
+                    <native:column ref="cli-land" class="w-full gap-1">
+                        <native:text ref="cli-land-heading" class="text-base font-bold text-theme-on-surface">{{ $cliLand['heading'] }}</native:text>
+                        <native:text ref="cli-land-reason" class="text-sm text-theme-destructive">{{ $cliLand['reason'] }}</native:text>
+                    </native:column>
+                @endif
+
+                @if ($this->canLand())
+                    <native:button label="{{ $landRequest !== [] ? 'Land again' : 'Land' }}" variant="primary" icon="arrow.triangle.merge" class="w-full" @tap="requestLand" />
                 @endif
 
                 <native:list-item headline="Model" supporting="{{ $route['model'] !== '' ? $route['model'] : '—' }}" />

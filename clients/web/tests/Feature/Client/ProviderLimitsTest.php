@@ -81,7 +81,7 @@ it('marks out-of-quota models in the new task lane picker and does not preselect
 });
 
 it('marks out-of-quota models in the new conversation picker for the machine it would run on', function () {
-    meOnDirector(['credential_id' => 'cred_local', 'owner' => true]);
+    meOnDirector([...meAs('owner'), 'credential_id' => 'cred_local']);
     Http::fake([
         director('lead-node') => Http::response(['node' => 'workstation', 'source' => 'set']),
         director('nodes') => Http::response(limitedNodes()),

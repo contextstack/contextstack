@@ -5,7 +5,6 @@ use App\NativeComponents\Conversation;
 use App\NativeComponents\Waiting;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
-use Native\Mobile\Events\Biometric\Completed as BiometricCompleted;
 use Native\Mobile\Testing\Native;
 
 beforeEach(function () {
@@ -157,7 +156,6 @@ it('shows the expired state when a decision after the window gets a 409', functi
     ]);
 
     Native::test(Waiting::class)->call('select', 'aa_b1')->tap('Approve')
-        ->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'release-decide'])
         ->assertSet('selected', 'aa_b1')
         ->assertSee('Expired: the window ended before it was decided')
         ->assertSee('The decision window had ended, so the Director expired this request. Nothing was submitted.')
@@ -204,7 +202,7 @@ it('says when the screenshot is gone', function () {
     Native::test(Waiting::class)->call('select', 'aa_b1')->assertSee('The Director no longer has this screenshot.');
 });
 
-it('approves only after the device unlock and then shows the approved state', function () {
+it('approves on the tap, with no unlock prompt, and then shows the approved state', function () {
     pairBrowserOwner();
     $state = ['record' => browserApproval()];
     Http::fake([
@@ -223,10 +221,7 @@ it('approves only after the device unlock and then shows the approved state', fu
         DirectorUrl.'/api/v1/client/conversations?*' => Http::response(['conversations' => []]),
     ]);
 
-    $screen = Native::test(Waiting::class)->call('select', 'aa_b1')->tap('Approve')->assertNativeCalled('Biometric.Prompt');
-    Http::assertNotSent(fn (Request $request) => str_ends_with($request->url(), '/decide'));
-
-    $screen->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'release-decide'])
+    $screen = Native::test(Waiting::class)->call('select', 'aa_b1')->tap('Approve')->assertNativeNotCalled('Biometric.Prompt')
         ->assertSet('selected', 'aa_b1')
         ->assertSee('Approved for one submission. Follow-up job job_follow carries it out in the same task')
         ->assertMissingElement('button', buttonLabelled('Approve'));
@@ -236,15 +231,14 @@ it('approves only after the device unlock and then shows the approved state', fu
     $screen->tap('Open the task')->assertNavigatedTo('/lanes/job_9');
 });
 
-it('denies only after the device unlock, and sends nothing when the unlock fails', function () {
+it('denies on the tap, with no unlock prompt', function () {
     pairBrowserOwner();
     fakeBrowserInbox([browserApproval()]);
     Http::fake([DirectorUrl.'/api/v1/client/action-approvals/aa_b1/decide' => Http::response(browserApproval(['status' => 'denied']))]);
 
     Native::test(Waiting::class)->call('select', 'aa_b1')->tap('Deny')
-        ->emitNative(BiometricCompleted::class, ['success' => false, 'id' => 'release-decide'])
-        ->assertSee('Not unlocked, so nothing was sent.');
-    Http::assertNotSent(fn (Request $request) => str_ends_with($request->url(), '/decide'));
+        ->assertNativeNotCalled('Biometric.Prompt');
+    Http::assertSent(fn (Request $request) => str_ends_with($request->url(), '/aa_b1/decide') && $request['decision'] === 'deny');
 });
 
 it('shows the denied and expired states', function (string $status, string $words) {
@@ -290,7 +284,7 @@ it('shows the full-size screenshot on its own screen', function () {
         ->assertElement('image', screenshotImage());
 });
 
-it('answers a browser needs-you item in a conversation only after the device unlock', function () {
+it('answers a browser needs-you item in a conversation on the tap, with no unlock prompt', function () {
     pairBrowserOwner();
     $attention = array_merge(browserApproval(), ['action_approval_id' => 'aa_b1', 'question' => 'This browser action requires the owner\'s approval before it expires.',
         'source_kind' => 'action_approval', 'options' => [['id' => 'go', 'label' => 'Go'], ['id' => 'no_go', 'label' => 'No-go']], 'default' => 'no_go',
@@ -303,16 +297,13 @@ it('answers a browser needs-you item in a conversation only after the device unl
         DirectorUrl.'/api/v1/client/conversations/con_b' => Http::response(['conversation' => ['conversation_id' => 'con_b', 'revision' => 1]]),
     ]);
 
-    $screen = Native::test(Conversation::class, params: ['id' => 'con_b'])
+    Native::test(Conversation::class, params: ['id' => 'con_b'])
         ->assertSee('Browser action approval')
         ->assertSee('https://shop.example/checkout/confirm')
         ->assertSee('masked, 16 characters')
         ->assertElement('image', screenshotImage())
         ->tap('Go')
-        ->assertNativeCalled('Biometric.Prompt');
-    Http::assertNotSent(fn (Request $request) => str_ends_with($request->url(), '/answer'));
-
-    $screen->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'release-answer']);
+        ->assertNativeNotCalled('Biometric.Prompt');
     Http::assertSent(fn (Request $request) => str_ends_with($request->url(), '/aa_b1/answer') && $request['choice'] === 'go');
 });
 
@@ -355,7 +346,6 @@ it('shows the expired state when a needs-you answer after the window gets a 409'
 
     Native::test(Conversation::class, params: ['id' => 'con_b'])
         ->tap('No-go')
-        ->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'release-answer'])
         ->assertSee('Expired: the window ended before it was decided')
         ->assertSee('Expired. Nothing was submitted.')
         ->assertSee('The decision window had ended, so the Director expired this request.')

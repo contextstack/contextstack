@@ -10,6 +10,7 @@ outcome stands.
 cancel {job_id}: the marker <state>/node/cancelled/<job> is written first, so job intake (_node_intake), tick's
 admission and every trial skip the job from then on. Then, from the dispatch shelf:
   over already (a terminal row)    already_finished (or stopped, when the row is this cancel's own)
+  orphan recovered after restart   stopped, with the orphan terminal kept for delivery
   not pulled, or queued            a terminal row {state: cancelled} under dispatch.lock: stopped
   running                          SIGTERM to the machine launcher, which forwards it to the harness.
                                    The harness cancels its CLI work order through the gateway. After
@@ -162,6 +163,10 @@ def cancel(state, job_id, cid):
         if over is not None:
             if over.get("control_id") == cid or over.get("state") == "cancelled":
                 return "applied", "stopped", "stopped earlier by this cancel", None
+            error = over.get("error")
+            if (over.get("state") == "error" and isinstance(error, dict)
+                    and error.get("class") == "node_restart" and error.get("code") == "orphaned_running"):
+                return "applied", "stopped", "the dispatcher is gone; the job will never run here", None
             return "applied", "already_finished", "the job was already %s" % over.get("state"), None
         running = next((r for r in reversed(rows) if r.get("state") == "running"), None)
         tick = int((running or {}).get("pid") or 0)
@@ -218,8 +223,8 @@ def close(state, job_id, cid, prior, stop):
                      "detail": stop}}
     row["reason"] = reason_of(row)
     row.update({k: prior[k] for k in META if prior.get(k)})
+    row = spool_job_terminal(outbox_dir(), shelf, row)
     append_jsonl(shelf, row, sort_keys=False, compact=False, sync=True, encoding="utf-8")
-    spool_job_terminal(outbox_dir(), shelf, row)
 
 
 def process_rows():

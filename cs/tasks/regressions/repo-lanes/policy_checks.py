@@ -2,7 +2,6 @@
 import inspect
 import os
 from pathlib import Path
-from unittest.mock import patch
 
 
 def run(_lanes, expect, git, state, cs_land, gwt, write_repos, tmp):
@@ -74,49 +73,39 @@ def run(_lanes, expect, git, state, cs_land, gwt, write_repos, tmp):
     import sys
     sys.path.insert(0, str(kit / "scripts"))
     import cs_mcp
-    cls = next(value for value in vars(cs_mcp).values()
-               if isinstance(value, type) and "land_task" in value.__dict__)
     schema = next(tool[2] for tool in cs_mcp.TOOLS if tool[0] == "land_task")
     expect("allow_agent_config" not in schema and "allow-agent-config" not in schema,
            "MCP schema exposes no owner override")
-    expect("allow_agent_config" not in inspect.signature(cls.land_task).parameters,
+    expect("allow_agent_config" not in inspect.signature(cs_mcp.Tools.land_task).parameters,
            "MCP land_task has no owner override parameter")
-    import threading
-    class Fake:
-        land_command = None
-        def _land_lock(self, repo):
-            return threading.Lock()
-    fake = Fake()
-    fake.land_task = cls.land_task.__get__(fake)
+
+    class Director:
+        def __init__(self):
+            self.posts = []
+
+        def post(self, path, body, *, timeout):
+            self.posts.append((path, body))
+            return {"id": "act_policy", "stage": "pinning", "revision": 1}
+
+    director = Director()
+    tools = cs_mcp.Tools(director, "n1")
     try:
-        fake.land_task("policy", "ordinary", allow_agent_config=True)
+        tools.land_task("policy", "ordinary", allow_agent_config=True)
         expect(False, "MCP rejects owner override argument")
     except TypeError:
         expect(True, "MCP rejects owner override argument")
+    expect(not director.posts, "Rejected override creates no land request", director.posts)
     protected = Path(_lanes.ensure_lane(_lanes.repo_config("policy"), "mcp-config")["path"])
     (protected / ".mcp.json").write_text("{}\n")
     _lanes.commit_lane(protected, "MCP config", main=main, lane="mcp-config")
     before = state(main)
-    mcp_home = tmp / "mcp-home"
-    mcp_home.mkdir(exist_ok=True)
-    with patch.object(cs_mcp.agents, "kit_dir", return_value=kit), patch.dict(os.environ, {"HOME": str(mcp_home)}):
-        out = fake.land_task("policy", "mcp-config")
-    expect(out.get("exit") == 2 and ".mcp.json" in out.get("reason", ""),
-           "MCP refuses committed protected paths", out)
-    expect(state(main) == before, "MCP refusal preserves main")
-    seen = {}
-
-    class FakeLand:  # land_task runs `cs land` with Popen; record the argv it would run
-        def __init__(self, argv, **_kwargs):
-            seen["argv"] = list(argv)
-            self.pid, self.returncode = 0, 2
-
-        def communicate(self, timeout=None):
-            return '{"ok":false}', ''
-
-    with patch.object(cs_mcp.agents, "kit_dir", return_value=kit), patch.object(cs_mcp.subprocess, "Popen", FakeLand):
-        fake.land_task("policy", "ordinary")
-        expect("argv" in seen and "--allow-agent-config" not in seen["argv"], "MCP never passes owner override", seen)
+    code, out = cs_land("policy", "mcp-config")
+    expect(code == 2 and ".mcp.json" in out.get("reason", ""),
+           "cs land refuses committed protected paths without the owner override", out)
+    expect(state(main) == before, "Protected path refusal preserves main")
+    tools.land_task("policy", "ordinary", job_id="job_ordinary")
+    expect(director.posts == [("jobs/job_ordinary/land", {"requested_by": "lead"})],
+           "MCP sends no owner override in the land request", director.posts)
 
     def refuse_symlink_case(name, setup):
         main = gwt(tmp / ("symlink-" + name))

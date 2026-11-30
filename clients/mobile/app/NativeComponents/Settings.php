@@ -24,10 +24,9 @@ use Native\Mobile\Facades\Biometrics;
  * The app lock is chosen here. Turning it on or off first asks for the device unlock, so the owner proves this device
  * can unlock before it can lock them out, and someone holding an unlocked app cannot quietly turn it off.
  *
- * A member renames themselves here (`PATCH members/{id}` with `display_name` alone), without the device unlock: it
- * changes only their own name. An owner (`manage_org_settings`) also sets the Director's advertised URL, the origin its
- * invite and pairing links name (`GET`/`PUT advertised-url`); changing it asks for the device unlock, as member
- * changes do.
+ * A member renames themselves here (`PATCH members/{id}` with `display_name` alone). An owner
+ * (`manage_org_settings`) also sets the Director's advertised URL, the origin its invite and pairing links name
+ * (`GET`/`PUT advertised-url`). Both go to the Director straight away: past the app lock, actions need no unlock.
  */
 class Settings extends DirectorScreen
 {
@@ -38,6 +37,9 @@ class Settings extends DirectorScreen
     public string $credentialId = '';
 
     public bool $lockEnabled = false;
+
+    /** Whether this device's own row in `GET members/directory` carries `actions.rename: true`. */
+    public bool $renameAllowed = false;
 
     public int $lockAfter = AppLock::DefaultAfter;
 
@@ -55,13 +57,6 @@ class Settings extends DirectorScreen
     public string $advertisedInput = '';
 
     public string $advertisedProblem = '';
-
-    /**
-     * The advertised-URL change waiting on the device unlock: the URL to set, or null to clear it.
-     *
-     * @var array{url: string|null}|array{}
-     */
-    public array $pendingAdvertised = [];
 
     public function mount(): void
     {
@@ -82,17 +77,40 @@ class Settings extends DirectorScreen
         $this->credentialId = (string) $connection->credentialId;
         $this->readLock();
         $this->myName = (string) $this->identity()?->memberName;
+        $this->renameAllowed = $this->ownRowAllowsRename();
         $this->readAdvertisedUrl();
     }
 
     /**
-     * Whether this credential renames itself here: a member on a Director with teams.
+     * Read this device's own member row from `GET members/directory` (a bare list or `{members: [...]}`); renaming
+     * yourself follows that row's `actions.rename`. A refused or unreachable directory offers no rename.
+     */
+    private function ownRowAllowsRename(): bool
+    {
+        $memberId = $this->identity()?->memberId;
+        if ($memberId === null) {
+            return false;
+        }
+        try {
+            $answer = $this->director()->get('members/directory');
+        } catch (DirectorRefused|DirectorUnavailable|NotConnected|TokenUnreadable) {
+            return false;
+        }
+        foreach (Json::records(isset($answer['members']) ? $answer['members'] : array_values($answer)) as $member) {
+            if (Json::string($member['id'] ?? null) === $memberId) {
+                return self::action($member, 'rename');
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether this credential renames itself here: its own member row's `actions.rename`, read on mount.
      */
     public function mayRenameSelf(): bool
     {
-        $identity = $this->identity();
-
-        return $identity !== null && ! $identity->legacy() && $identity->memberId !== null;
+        return $this->renameAllowed && $this->identity()?->memberId !== null;
     }
 
     public function renameMe(): void
@@ -134,7 +152,7 @@ class Settings extends DirectorScreen
     {
         $this->advertisedLoaded = false;
         $identity = $this->identity();
-        if ($identity === null || $identity->legacy() || ! $identity->can('manage_org_settings')) {
+        if ($identity === null || ! $identity->can('manage_org_settings')) {
             return;
         }
 
@@ -164,26 +182,20 @@ class Settings extends DirectorScreen
 
             return;
         }
-        $this->askAdvertised($url);
+        $this->saveAdvertisedUrl($url);
     }
 
     public function clearAdvertisedUrl(): void
     {
-        $this->askAdvertised(null);
+        $this->saveAdvertisedUrl(null);
     }
 
-    private function askAdvertised(?string $url): void
+    private function saveAdvertisedUrl(?string $url): void
     {
         if (! $this->advertisedLoaded) {
             return;
         }
         $this->advertisedProblem = '';
-        $this->pendingAdvertised = ['url' => $url];
-        Biometrics::prompt()->id('advertised-url')->prompt();
-    }
-
-    private function saveAdvertisedUrl(?string $url): void
-    {
         $key = 'advertised-url:'.($url ?? '');
         try {
             $answer = $this->director()->put('advertised-url', ['url' => $url], $this->keyFor($key));
@@ -208,7 +220,7 @@ class Settings extends DirectorScreen
     }
 
     /**
-     * Who this device acts for on the Director, from `GET me`: the member's name and role, or '' before teams.
+     * Who this device acts for on the Director, from `GET me`: the member's name and role, or '' when it names no member.
      */
     public function memberLine(): string
     {
@@ -241,22 +253,6 @@ class Settings extends DirectorScreen
     #[On(Completed::class)]
     public function unlocked(bool $success, ?string $id = null): void
     {
-        if ($id === 'advertised-url') {
-            if ($this->pendingAdvertised === []) {
-                return;
-            }
-            $url = $this->pendingAdvertised['url'];
-            $this->pendingAdvertised = [];
-            if (! $success) {
-                $this->advertisedProblem = 'Not unlocked, so the advertised URL did not change.';
-
-                return;
-            }
-            $this->saveAdvertisedUrl($url);
-
-            return;
-        }
-
         if ($id !== 'lock-on' && $id !== 'lock-off') {
             return;
         }

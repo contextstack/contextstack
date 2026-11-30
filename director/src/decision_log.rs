@@ -372,7 +372,10 @@ fn update(
     op: &str,
     input: &Map<String, Value>,
 ) -> Result<(), No> {
-    let old = entry(db, project, id)?;
+    let mut old = entry(db, project, id)?;
+    if let Some(fields) = old.as_object_mut() {
+        fields.remove("actions");
+    }
     if input.get("revision").and_then(Value::as_i64) != old["revision"].as_i64() {
         return Err(conflict(
             "refresh the entry and supply its current revision",
@@ -647,10 +650,14 @@ pub fn handle(state: &State, call: &Call, client: &Client, project: &str, rest: 
                     })
                     .transpose()?;
                 let entries = list(&db, project, status, search.as_deref())?;
+                let mut entries = entries;
+                for entry in &mut entries {
+                    crate::projections::record(&db, KIND, entry).map_err(|e| No::internal(&e))?;
+                }
                 Ok(json!({"entries": entries, "markdown": render(&entries)}))
             }
             [id] => entry_answer(&db, project, id),
-            _ => Err(missing()),
+            _ => Err(No::unknown_route()),
         }
     };
     let result = match (call.method.as_str(), rest) {
@@ -660,7 +667,7 @@ pub fn handle(state: &State, call: &Call, client: &Client, project: &str, rest: 
         ("POST", [id, op @ ("revise" | "supersede" | "retire")]) => {
             write(state, call, client, project, Some(id), op)
         }
-        _ => Err(missing()),
+        _ => Err(No::unknown_route()),
     };
     result.unwrap_or_else(No::reply)
 }

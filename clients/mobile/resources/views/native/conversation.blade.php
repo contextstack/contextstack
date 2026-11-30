@@ -1,7 +1,7 @@
 @use('App\NativeComponents\Conversation')
 
 <native:top-bar title="{{ $this->title() }}" subtitle="{{ $this->subtitle() }}" back="true">
-    @if (! $this->drives('control_work'))
+    @if (! $this->drives())
     @elseif ($this->held())
         <native:top-bar-action id="resume" label="Go on" icon="play.circle" @tap="resumeConversation" />
     @else
@@ -49,7 +49,7 @@
                 </native:column>
             @endif
 
-            @if ($this->drives('start_work') && ! $this->archived())
+            @if ($this->mayPost())
                 <native:outlined-text-input label="Message" ref="message-input"
                     native:model.debounce.300ms="message" multiline="true" min-lines="2" max-lines="8" />
                 <native:row class="w-full gap-3 items-center">
@@ -63,7 +63,7 @@
             @if ($this->held())
                 <native:row class="w-full gap-3 items-center">
                     <native:text class="text-sm text-theme-on-surface-variant">Stopped: new messages wait until you tap Go on.</native:text>
-                    @if ($this->drives('control_work'))
+                    @if ($this->drives())
                         <native:button label="Go on" variant="secondary" icon="play.fill" @tap="resumeConversation" />
                     @endif
                 </native:row>
@@ -72,7 +72,7 @@
             @if ($problem !== '')
                 <native:text ref="problem" class="text-sm text-theme-destructive">{{ $problem }}</native:text>
             @endif
-            @include('native.partials.signed-out')
+            @include('native.partials.signed-out', ['screen' => $this])
 
             @if ($loaded && $turns === [])
                 <native:text class="text-base text-theme-on-surface-variant">Nothing said yet.</native:text>

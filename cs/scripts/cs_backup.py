@@ -1,8 +1,11 @@
-"""Encrypted off-machine backups of the Director database and evals."""
+"""Encrypted off-machine backups of the Director (database, objects, credential) and evals."""
 import base64
 from contextlib import closing
 from datetime import datetime, timezone
 import fcntl
+import hashlib
+import hmac
+import io
 import json
 import os
 from pathlib import Path
@@ -32,6 +35,10 @@ STAMP = "%Y%m%dT%H%M%S.%fZ"
 SUFFIX = ".tar.csenc"
 STATUS = "backup-status.json"
 DB = "director.sqlite"
+OBJECTS = "objects"
+CREDENTIAL = "local-credential"
+MANIFEST = "manifest.json"
+SHA256 = re.compile(r"[0-9a-f]{64}")
 COMPONENT = re.compile(r"[A-Za-z0-9._-]+")
 OBJECT = re.compile(r"\d{8}T\d{6}\.\d{6}Z" + re.escape(SUFFIX))
 
@@ -41,7 +48,7 @@ def add_arguments(parser):
     init = actions.add_parser("init", help="create the recovery key and install the nightly schedule")
     init.add_argument("--no-load", action="store_true", help="write the schedule without loading it")
     actions.add_parser("run", help="snapshot, encrypt, upload, and prune backups")
-    actions.add_parser("status", help="show the nightly backup result (JSON)")
+    actions.add_parser("status", help="show the nightly backup result and the newest backup's contents (JSON)")
     restore = actions.add_parser("restore", help="restore a backup into a new or empty directory")
     restore.add_argument("object", help="latest, object basename, key, or s3:// URI")
     restore.add_argument("--to", type=Path, required=True)
@@ -172,7 +179,9 @@ def prune(s3, prefix, uploaded):
 def snapshot(source, target):
     if not source.is_file():
         raise BackupError("Director database is missing")
-    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as live:
+    # SQLite may need to create WAL sidecars even for a read transaction on a stopped Director.
+    with closing(sqlite3.connect(source.as_uri() + "?mode=rw", uri=True)) as live:
+        live.execute("PRAGMA query_only=ON")
         # Pin the read view so a continuously writing WAL cannot restart the backup.
         live.execute("BEGIN")
         live.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
@@ -218,19 +227,29 @@ def directory_entry(base):
     return entry
 
 
-def crypto(root, mode, key, source, target):
+def director_binary(root):
     binary = root / "current/bin/cs-director"
     if not binary.is_file():
         binary = Path(__file__).resolve().parents[2] / "target/release/cs-director"
     if not binary.is_file():
         raise BackupError("cs-director is unavailable (build or install the current release)")
-    with target.open("wb") as output, source.open("rb") as archive:
+    return binary
+
+
+def crypto(root, mode, key, source, target):
+    """Run source (a file, or a function writing to a stream) through the cipher into a private file."""
+    binary = director_binary(root)
+    with open(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as output:
         with subprocess.Popen([binary, "backup-crypto", mode], stdin=subprocess.PIPE,
                               stdout=output, stderr=subprocess.DEVNULL) as process:
             try:
                 with process.stdin as pipe:
                     pipe.write(key)
-                    shutil.copyfileobj(archive, pipe)
+                    if callable(source):
+                        source(pipe)
+                    else:
+                        with source.open("rb") as stream:
+                            shutil.copyfileobj(stream, pipe)
             except BrokenPipeError:
                 pass
             if process.wait():
@@ -238,25 +257,118 @@ def crypto(root, mode, key, source, target):
                                   else "backup decryption failed (wrong key or damaged archive)")
 
 
+def read_local_credential(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise BackupError("local-credential must be a regular file")
+        return stream.read()
+
+
+def local_objects(directory):
+    """Yield (sha256, path) for every stored object; interrupted temporary writes are not objects."""
+    if not directory.is_symlink() and not directory.exists():
+        return
+    if directory.is_symlink() or not directory.is_dir():
+        raise BackupError("Director objects must be a local directory")
+    for shard in sorted(directory.iterdir()):
+        if shard.is_symlink():
+            raise BackupError("unsupported Director objects entry: %s" % shard.name)
+        if not shard.is_dir():
+            continue
+        for path in sorted(shard.iterdir()):
+            if SHA256.fullmatch(path.name) and path.name.startswith(shard.name):
+                if path.is_symlink() or not path.is_file():
+                    raise BackupError("unsupported Director objects entry: %s" % path.name)
+                yield path.name, path
+
+
+def object_key_for(prefix, key, sha):
+    # Keyed names hide content hashes, and a new recovery key never reuses unreadable uploads.
+    return f"{prefix}{OBJECTS}/{hmac.digest(key, sha.encode(), 'sha256').hex()}.csenc"
+
+
+def upload_objects(root, s3, prefix, key, directory, work):
+    """Upload the objects the target lacks; return {sha256: size} for all of them."""
+    found = list(local_objects(directory))
+    present = set(s3.list(f"{prefix}{OBJECTS}/")) if found else set()
+    sizes = {}
+    for sha, path in found:
+        sizes[sha] = path.stat().st_size
+        remote = object_key_for(prefix, key, sha)
+        if remote in present:
+            continue
+        digest = hashlib.sha256()
+
+        def feed(pipe):
+            with path.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+                    pipe.write(block)
+
+        cipher = work / "object.csenc"
+        crypto(root, "encrypt", key, feed, cipher)
+        if digest.hexdigest() != sha:
+            raise BackupError(f"Director object {sha} does not match its name")
+        with cipher.open("rb") as body, s3.request("PUT", remote, body=body):
+            pass
+    return sizes
+
+
+def add_bytes(tar, name, data):
+    entry = tarfile.TarInfo(name)
+    entry.size = len(data)
+    entry.mode = 0o600
+    tar.addfile(entry, io.BytesIO(data))
+
+
+def row_counts(db):
+    tables = db.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")
+    counts = {}
+    for (name,) in tables:
+        identifier = '"' + name.replace('"', '""') + '"'
+        counts[name] = db.execute(f"SELECT COUNT(*) FROM {identifier}").fetchone()[0]
+    return counts
+
+
 def run_backup(root, state, db):
     key = recovery_key(root)
     s3, prefix = destination(root)
     with tempfile.TemporaryDirectory(prefix=".backup-", dir=state) as temporary:
         work = Path(temporary)
+        taken = datetime.now(timezone.utc)
         snapshot(db, work / DB)
-        archive = work / "snapshot.tar"
-        with tarfile.open(archive, "w") as tar:
-            tar.add(work / DB, arcname=DB)
-            archive_evals(tar, root / "evals")
+        with closing(sqlite3.connect(work / DB)) as copy:
+            schema = copy.execute("PRAGMA user_version").fetchone()[0]
+            counts = row_counts(copy)
+        local = read_local_credential(db.parent / CREDENTIAL)
+        # Listed after the snapshot, and uploaded before the archive that refers to them.
+        sizes = upload_objects(root, s3, prefix, key, db.parent / OBJECTS, work)
+        manifest = {"schema_version": schema, "row_counts": counts, "objects": sizes, "credential": local is not None}
+
+        def archive(pipe):
+            # Streamed straight into the cipher: the credential is never staged in a plain-text file.
+            with tarfile.open(fileobj=pipe, mode="w|") as tar:
+                tar.add(work / DB, arcname=DB)
+                archive_evals(tar, root / "evals")
+                if local is not None:
+                    add_bytes(tar, CREDENTIAL, local)
+                add_bytes(tar, MANIFEST, json.dumps(manifest).encode())
+
         cipher = work / "snapshot.csenc"
         crypto(root, "encrypt", key, archive, cipher)
         now = datetime.now(timezone.utc)
         object_key = prefix + now.strftime(STAMP) + SUFFIX
         with cipher.open("rb") as body, s3.request("PUT", object_key, body=body):
             pass
+        contents = {"taken_at": taken.isoformat(), "database": True, "database_bytes": (work / DB).stat().st_size,
+                    "objects": len(sizes), "objects_bytes": sum(sizes.values()), "credential": local is not None}
         return {"last_success": now.isoformat(), "last_error": None, "last_error_at": None,
                 "size_bytes": cipher.stat().st_size, "object_count": prune(s3, prefix, object_key),
-                "object": f"s3://{s3.bucket}/{object_key}"}
+                "object": f"s3://{s3.bucket}/{object_key}", "contents": contents}
 
 
 def extract(archive, target):
@@ -264,8 +376,9 @@ def extract(archive, target):
         for entry in tar:
             parts = entry.name.split("/")
             if (any(part in ("", ".", "..") for part in parts)
-                    or (parts[0] != "evals" and entry.name != DB)
-                    or (entry.name in ("evals", DB) and entry.isdir() != (entry.name == "evals"))
+                    or (parts[0] != "evals" and entry.name not in (DB, CREDENTIAL, MANIFEST))
+                    or (entry.name in ("evals", DB, CREDENTIAL, MANIFEST)
+                        and entry.isdir() != (entry.name == "evals"))
                     or not (entry.isdir() or entry.isreg())):
                 raise BackupError("invalid member in backup archive")
             path = target.joinpath(*parts)
@@ -276,9 +389,81 @@ def extract(archive, target):
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "wb") as output, tar.extractfile(entry) as source:
                     shutil.copyfileobj(source, output)
-    with closing(sqlite3.connect((target / DB).as_uri() + "?mode=ro", uri=True)) as restored:
+
+
+def read_manifest(target):
+    """The contents of a complete backup; None for an older database-and-evals archive."""
+    path = target / MANIFEST
+    if not path.exists():
+        return None
+    manifest = read_json(path)
+    path.unlink()
+    counts = manifest.get("row_counts")
+    if counts is None:
+        raise BackupError("backup manifest is missing row counts; create a new backup before restoring")
+    if not isinstance(counts, dict) or any(type(count) is not int or count < 0 for count in counts.values()):
+        raise BackupError("backup manifest has invalid row counts")
+    sizes = manifest.get("objects")
+    if (not isinstance(sizes, dict) or not all(SHA256.fullmatch(sha) for sha in sizes)
+            or not isinstance(manifest.get("schema_version"), int)
+            or manifest.get("credential") is not (target / CREDENTIAL).is_file()):
+        raise BackupError("backup contents do not match its manifest")
+    return manifest
+
+
+def check_database(root, path, manifest):
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as restored:
         if restored.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise BackupError("restored database failed SQLite integrity_check")
+        if restored.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise BackupError("restored database failed SQLite foreign_key_check")
+        schema = restored.execute("PRAGMA user_version").fetchone()[0]
+        if manifest:
+            actual = row_counts(restored)
+            expected = manifest["row_counts"]
+            different = sorted(name for name in actual.keys() | expected.keys()
+                               if actual.get(name) != expected.get(name))
+            if different:
+                raise BackupError("restored database row counts differ from the backup manifest for: " + ", ".join(different))
+    if manifest and schema != manifest["schema_version"]:
+        raise BackupError("restored database schema differs from the backup manifest")
+    result = subprocess.run([director_binary(root), "--schema-version"], capture_output=True, text=True)
+    supported = result.stdout.strip()
+    if result.returncode or not supported.isdigit():
+        raise BackupError("cannot read the schema version cs-director supports")
+    if schema > int(supported):
+        raise BackupError(f"restored database schema {schema} is newer than cs-director supports ({supported})")
+    return schema
+
+
+def renew_owner_credential(root, target):
+    # Older archives may predate the credentials table.
+    with closing(sqlite3.connect(target / DB)) as restored, restored:
+        if not restored.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'credentials'").fetchone():
+            return False
+        restored.execute("UPDATE credentials SET revoked_at = ? WHERE kind = 'local' AND revoked_at IS NULL",
+                         (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),))
+    (target / CREDENTIAL).unlink(missing_ok=True)
+    # The offline Director command uses the same owner bootstrap as serve.
+    result = subprocess.run([director_binary(root), "installation", "--data-dir", target], capture_output=True)
+    if result.returncode or not (target / CREDENTIAL).is_file():
+        raise BackupError("cannot create a fresh local owner credential for the restored Director")
+    return True
+
+
+def download_objects(root, s3, prefix, key, sizes, target, work):
+    for sha in sorted(sizes):
+        shard = target / OBJECTS / sha[:2]
+        shard.mkdir(mode=0o700, parents=True, exist_ok=True)
+        s3.download(object_key_for(prefix, key, sha), work / "object.csenc")
+        crypto(root, "decrypt", key, work / "object.csenc", shard / sha)
+        digest = hashlib.sha256()
+        with (shard / sha).open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest() != sha:
+            raise BackupError(f"restored object {sha} does not match its name")
 
 
 def restore(root, db, requested, target):
@@ -286,7 +471,9 @@ def restore(root, db, requested, target):
         raise BackupError("restore destination must be a new or empty directory")
     target = target.resolve()
     live = db.parent.resolve()
-    if target.is_relative_to(live) or live.is_relative_to(target):
+    # The installed data folder stays protected when CS_STATE_ROOT points elsewhere.
+    if any(target.is_relative_to(folder) or folder.is_relative_to(target)
+           for folder in (live, (root / "state/director").resolve())):
         raise BackupError("restore destination would overlap the live Director database")
     if target.exists() and (not target.is_dir() or any(target.iterdir())):
         raise BackupError("restore destination must be a new or empty directory")
@@ -309,17 +496,40 @@ def restore(root, db, requested, target):
         crypto(root, "decrypt", key, work / "snapshot.csenc", work / "snapshot.tar")
         extracted = work / "extracted"
         extracted.mkdir(mode=0o700)
-        extract(work / "snapshot.tar", extracted)
+        # Parent directories created along the way must be private too.
+        previous = os.umask(0o077)
+        try:
+            extract(work / "snapshot.tar", extracted)
+            manifest = read_manifest(extracted)
+            schema = check_database(root, extracted / DB, manifest)
+            if manifest:
+                download_objects(root, s3, prefix, key, manifest["objects"], extracted, work)
+            renewed = renew_owner_credential(root, extracted)
+        finally:
+            os.umask(previous)
         extracted.rename(target)
     print(f"Restored to {target}")
+    checks = "integrity, foreign-key and row-count" if manifest is not None else "integrity and foreign-key"
+    print(f"Database schema {schema}; {checks} checks passed.")
+    if renewed:
+        print("Created a fresh local owner credential and revoked the previous local tokens in the restored database.")
     stop, start = "cs stop director", "cs start director"
     if services.host_platform() == "linux":
         unit = services.unit_name(services.DIRECTOR_RS_LABEL)
         stop, start = f"systemctl --user stop {unit}", f"systemctl --user start {unit}"
-    print(f"To swap in the database, run '{stop}'. Move the existing database and any")
-    print(f"{DB}-wal and {DB}-shm sidecars out of {live}, then copy")
-    print(f"{shlex.quote(str(target / DB))} to {shlex.quote(str(db))} with mode 0600.")
-    print(f"Run '{start}' and copy the restored evals into your evals directory as needed.")
+    if manifest is None:
+        print("This older backup has no object archive.")
+        print(f"To swap in the database, run '{stop}'. Move the existing database and any")
+        print(f"{DB}-wal and {DB}-shm sidecars out of {live}, then copy")
+        print(f"{shlex.quote(str(target / DB))} to {shlex.quote(str(db))} with mode 0600.")
+        if renewed:
+            print(f"Replace {shlex.quote(str(live / CREDENTIAL))} with the restored local credential (mode 0600).")
+        print(f"Run '{start}' and copy the restored evals into your evals directory as needed.")
+        return
+    print(f"Objects: {len(manifest['objects'])}.")
+    print(f"To use it, run '{stop}'. Move any restored evals/ into your evals directory,")
+    print(f"move the existing {shlex.quote(str(live))} aside, move {shlex.quote(str(target))}")
+    print(f"to that path, then run '{start}'.")
 
 
 def report_error(error):
@@ -361,7 +571,8 @@ def main(args, root):
         if args.action == "init":
             initialize(root, args.no_load)
         elif args.action == "status":
-            status = dict.fromkeys(("last_success", "last_error", "last_error_at", "size_bytes", "object_count", "object"))
+            status = dict.fromkeys(("last_success", "last_error", "last_error_at", "size_bytes", "object_count", "object",
+                                    "contents"))
             status.update(read_json(status_path))
             print(json.dumps(status, indent=2))
         elif args.action == "restore":

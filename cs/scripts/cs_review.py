@@ -137,7 +137,7 @@ def build_parser():
         help="Print the weekly launchd plist template and exit (installs nothing)",
     )
     parser.add_argument("--director", default=None, help="Director base URL")
-    parser.add_argument("--credential-file", default=None, help="Path to owner credential file")
+    parser.add_argument("--credential-file", default=None, help="Path to a credential bound to this Director")
     parser.add_argument("--node", default=None, help="Default node name")
     return parser
 

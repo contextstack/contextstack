@@ -101,6 +101,7 @@ pub async fn work(state: &Arc<State>, call: &Call, node_id: i64) -> Reply {
         },
     };
     let after = call.query("after").map(String::from);
+    let token_hash = sha256_hex(call.bearer().unwrap_or_default().as_bytes());
     let deadline = tokio::time::Instant::now() + wait;
     listening_change(node_id, true);
     let _held = Held(node_id);
@@ -108,7 +109,24 @@ pub async fn work(state: &Arc<State>, call: &Call, node_id: i64) -> Reply {
         let notified = state.hub.changed.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let now = snapshot(&state.store.db(), node_id);
+        let now = {
+            let db = state.store.db();
+            let live = db.prepare_cached(
+                "SELECT 1 FROM nodes WHERE +org_id = :org_id AND (id = ?1 AND token_hash = ?2 AND revoked_at IS NULL)",
+            ).and_then(|mut stmt| stmt.exists(params![node_id, token_hash]));
+            match live {
+                Ok(true) => snapshot(&db, node_id),
+                Ok(false) => {
+                    return refusal(
+                        401,
+                        "unauthenticated",
+                        "unknown or revoked node token",
+                        Value::Null,
+                    );
+                }
+                Err(e) => return internal(&e),
+            }
+        };
         let (jobs, control, cursor) = match now {
             Ok(s) => s,
             Err(e) => return internal(&e),
@@ -116,9 +134,12 @@ pub async fn work(state: &Arc<State>, call: &Call, node_id: i64) -> Reply {
         if after.as_deref() != Some(cursor.as_str()) {
             return work_answer(&jobs, &control, &cursor, true);
         }
+        if tokio::time::Instant::now() >= deadline {
+            return work_answer(&jobs, &control, &cursor, false);
+        }
         tokio::select! {
             () = notified => {}
-            () = tokio::time::sleep_until(deadline) => return work_answer(&jobs, &control, &cursor, false),
+            () = tokio::time::sleep_until(deadline) => {}
             () = state.hub.stop.cancelled() => return work_answer(&jobs, &control, &cursor, false),
         }
     }
@@ -238,7 +259,7 @@ fn owner(
 }
 
 /// `POST runs/{run_id}/events`: record events in order without gaps; duplicates are dropped; past a gap
-/// nothing is recorded and the answer names the next number wanted. Recorded events go to the clients.
+/// nothing is recorded and the answer names the next number wanted. An empty batch registers a silent run.
 pub fn post_events(state: &State, call: &Call, node_id: i64, node: &str, run_id: &str) -> Reply {
     let invalid = |d: &str| refusal(422, "invalid_request", d, Value::Null);
     if !util::plain_name(run_id, 200) || run_id.contains("..") {
@@ -280,7 +301,7 @@ pub fn post_events(state: &State, call: &Call, node_id: i64, node: &str, run_id:
     }
     let answer = json!({"run_id": run_id, "confirmed": confirmed, "accepted": accepted.len(), "duplicates": duplicates,
                          "gap": gap});
-    if accepted.is_empty() {
+    if accepted.is_empty() && (known.is_some() || !events.is_empty()) {
         return json(200, &answer);
     }
     let stamp = now_utc();

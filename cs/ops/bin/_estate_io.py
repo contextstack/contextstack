@@ -2,10 +2,12 @@
 import hashlib
 import json
 import os
+import platform
 import re
 import subprocess
 import time
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 
 
@@ -266,6 +268,48 @@ def pid_live(pid):
         os.kill(pid, 0)
         return True
     except OSError:
+        return False
+
+
+@lru_cache(maxsize=1)
+def worker_boot_id():
+    """Linux process start ticks are relative to the boot."""
+    if platform.system() != "Linux":
+        return None
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
+    except OSError:
+        return None
+
+
+def worker_live(row):
+    """Check whether the recorded dispatch worker may still be running."""
+    stored = row.get("pid_identity")
+    if stored is None:
+        # A worker started by a release that did not record identities: its PID is all there is. Treating it as gone
+        # would let an install switch releases under a job that is still running, so fall back to the PID check.
+        try:
+            return pid_live(int(row.get("pid") or 0))
+        except (TypeError, ValueError):
+            return False
+    # Earlier releases recorded the worker identity without the boot ID.
+    stored_boot = row.get("pid_boot_id")
+    if stored_boot is not None and platform.system() == "Linux":
+        boot = worker_boot_id()
+        if not boot or stored_boot != boot:
+            return False
+    from _job_identity import ProbeRefused, _pid_identity
+
+    try:
+        pid = int(row.get("pid") or 0)
+        if pid <= 0 or not pid_live(pid):
+            return False
+        identity = tuple(stored) if isinstance(stored, list) else stored
+        return _pid_identity(pid) == identity
+    except ProbeRefused:
+        # Keep the worker active when permission to verify its identity is denied.
+        return True
+    except (TypeError, ValueError, OverflowError):
         return False
 
 

@@ -3,31 +3,20 @@
 namespace App\Client;
 
 /**
- * What the Director says this credential may do to one record: its `actions` booleans (`control`, `cancel`,
- * `decide`, `answer`, `adopt`, `archive`, as each kind applies). When a record carries `actions`, it alone decides
- * whether a control shows. A record without it (a Director before that field) falls back to the capability and
- * assignment rules the page used until then.
+ * What the Director says this credential may do to one record: its `actions` booleans, as each kind applies
+ * (CLIENT-API.md §3): intents `control` and `run_again`; jobs `cancel`; runs `decide`; conversations `control`,
+ * `archive`, `adopt`, `post`, `brief`, `retry`, `regenerate_summary`, `delete` and `set_budget`; backlog items `edit`,
+ * `start`, `done`, `reopen`, `drop` and `answer`; decision-log entries `edit`; projects `set_budget` and `heartbeat`; schedules `reassign`;
+ * members `rename`, `reactivate`, `reissue`, `disable`, `set_role` and `recovery_codes`; credentials `revoke`;
+ * approvals and attention `decide`, `answer`, `clear` and `control`. They alone decide whether a control shows: a record without `actions`,
+ * or one that names no such action, shows none.
  */
 final class RecordActions
 {
-    /**
-     * @param  callable(): bool  $fallback  today's rule, used only when the record names no such action
-     */
-    public static function allows(mixed $record, string $action, callable $fallback): bool
+    public static function allows(mixed $record, string $action): bool
     {
         $actions = is_array($record) ? ($record['actions'] ?? null) : null;
-        if (is_array($actions) && array_key_exists($action, $actions)) {
-            return $actions[$action] === true;
-        }
 
-        return $fallback();
-    }
-
-    /**
-     * The same, with a capability as the fallback rule (the Blade `@allowed($record, 'cancel', 'control_work')`).
-     */
-    public static function allowsOr(mixed $record, string $action, string $capability): bool
-    {
-        return self::allows($record, $action, fn (): bool => app(Identity::class)->can($capability));
+        return is_array($actions) && ($actions[$action] ?? null) === true;
     }
 }

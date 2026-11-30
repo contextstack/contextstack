@@ -27,6 +27,20 @@ binary and launchd label keep the name `director-rs`.
     target/release/cs-director node revoke laptop
     target/release/cs-director installation
 
+After moving an installation, run `cs director set-url URL` on each node or lead host. It checks the
+Director API and updates the node receiver and install record. Paired CLI, hosted-lead and client-web
+credentials move with their recorded installation ID. Pairings with a missing or different installation
+ID need a new pairing code. The command restarts the installed node listener. Restart any running
+hosted-lead process so it reconnects with the new address.
+
+On the former Director host, run
+`~/.contextstack/current/cs/scripts/node-release activate RELEASE_ID --no-serve-director-rs`
+with the installed release ID to stop serving. The installer removes its Director service definition and
+keeps `~/.contextstack/state/director/` for rollback.
+Run `cs director retire-local-owner` there to remove its local owner credential file.
+`cs backup restore` revokes the old local owner token in the restored database and
+creates a fresh local owner credential for the replacement Director.
+
 Every command takes `--data-dir DIR` (or `DIRECTOR_DATA_DIR`). The administrative commands work on the data
 directory directly, with the service running or stopped. `serve` also takes `--listen ADDR` (repeatable;
 `DIRECTOR_LISTEN`), `--tls-cert PEM --tls-key PEM`, `--allow-origin ORIGIN` (repeatable;
@@ -44,17 +58,12 @@ A hand-made job is a bundle directory: `spec.yaml` at its root, one `tasks/<name
 offered as mode 0755, everything else 0644. The node gets it on its next `job-pull`, configured with the token
 and installation that `node register` printed (`policy/spool.json` receiver `url`, `token_env`, `installation`).
 
-## Open the built-in UI
+## Pair a client
 
-Run `cs-director ui-link` on the Director host and open the printed URL within five minutes.
-On an installed host, `cs ui` opens it (`cs ui --print` prints the URL).
-The embedded UI at `/ui/` shows nodes, recent jobs, conversations and their turns, and can send
-messages. It needs no PHP, frontend build, or external assets. client-web remains the richer client.
-
-Use the same `--data-dir DIR` as the service, and `--listen 127.0.0.1:PORT` when using a custom
-loopback port (`DIRECTOR_LISTEN` also works). The browser stays paired for eight hours. The owner
-credential stays inside the Director. UI access requires an explicitly loopback-bound listener;
-remote API listeners do not serve the UI. See [ADR 0022](../docs/adr/0022-director-embedded-loopback-ui.md).
+The Director has no browser UI ([ADR 0023](../docs/adr/0023-retire-director-builtin-ui.md)). Use the desktop or
+phone app, or the command line. On an installed machine `cs pair NAME` prints a one-time code and app link from
+the configured Director, local or remote; from a checkout, `cs-director pair NAME` on the Director host prints a
+code.
 
 ## Install it as a service
 

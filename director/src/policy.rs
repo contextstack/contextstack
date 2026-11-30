@@ -75,7 +75,7 @@ const CAPABILITIES: &[(Capability, &str, Role, bool)] = &[
     (ManageSchedules, "manage_schedules", Role::Admin, false),
     (ManageOrgSettings, "manage_org_settings", Role::Owner, false),
     (SponsorLead, "sponsor_lead", Role::Member, false),
-    (Land, "land", Role::Owner, false),
+    (Land, "land", Role::Member, true),
 ];
 
 #[derive(Clone, Copy)]
@@ -101,12 +101,10 @@ pub fn allows(client: &Client, cap: Capability, target: Target<'_>) -> bool {
     if role < *minimum || (client.kind == Kind::Lead && !delegated) {
         return false;
     }
-    if cap == Land {
-        return client.kind == Kind::Local;
-    }
     if let Some(member) = member {
         match cap {
             ManageOwnDevices => return member == client.member_id() || role == Role::Owner,
+            Land => return role == Role::Owner || member == client.member_id(),
             ApproveAction | StartWork | ControlWork | DecideRun | SponsorLead => {
                 let unrestricted = if cap == ApproveAction {
                     Role::Owner
@@ -163,8 +161,12 @@ fn route<'a>(method: &str, path: &[&'a str]) -> Option<Operation<'a>> {
             | ["conversations", _, "thread"]
             | ["schedules", _, _]
             | ["runs", _, "decision" | "events"]
-            | ["projects", _, "heartbeat" | "backlog.md"]
-            | ["projects", _, "backlog" | "decision_log", ..]
+            | [
+                "projects",
+                _,
+                "heartbeat" | "backlog.md" | "backlog" | "decision_log",
+            ]
+            | ["projects", _, "backlog" | "decision_log", _]
             | ["jobs" | "runs", _, "files", _, ..],
         ) => Operation(ReadWork, None),
         ("POST", ["intents" | "conversations"]) | ("PUT", ["objects", _]) => {
@@ -186,6 +188,8 @@ fn route<'a>(method: &str, path: &[&'a str]) -> Option<Operation<'a>> {
             | ["conversations", id, "summaries", _, "redo"],
         ) => Operation(StartWork, Some((Conversation, id))),
         ("GET", ["conversations", id, "smoke"]) => Operation(ReadWork, Some((Conversation, id))),
+        ("POST", ["jobs", id, "land"]) => Operation(Land, Some((Job, id))),
+        ("GET", ["land-requests", _]) => Operation(Land, None),
         ("POST", ["jobs", id, "cancel"]) => Operation(ControlWork, Some((Job, id))),
         ("PUT", ["intents", id, "owner-messages", _, "mark"]) => {
             Operation(ControlWork, Some((Intent, id)))
@@ -239,6 +243,7 @@ fn route<'a>(method: &str, path: &[&'a str]) -> Option<Operation<'a>> {
             Operation(ManageSchedules, Some((Record::Project, project)))
         }
         ("GET" | "PUT", ["peer-message-allowlist" | "advertised-url"])
+        | ("POST", ["nodes", _, "rotate-token"])
         | ("PUT", ["lead-node" | "chief-of-staff"]) => Operation(ManageOrgSettings, None),
         ("POST", ["credentials", "lead"]) => Operation(SponsorLead, None),
         ("GET", ["members", "directory"]) => Operation(ReadMemberDirectory, None),
@@ -294,7 +299,7 @@ fn scoped(
             && resource.is_some_and(|(kind, _)| kind == Record::Project)
             && allows(client, StartWork, Target::Org(org)));
     }
-    if client.member.scope.role != Some(Role::Member) {
+    if cap != Land && client.member.scope.role != Some(Role::Member) {
         return Ok(true);
     }
     let Some((kind, id)) = resource else {
@@ -348,12 +353,7 @@ fn check_links(
         if let Some(job) = body["from_job"].as_str()
             && !(matches!(parts, ["conversations"]) && body.get("model").is_some())
         {
-            if client.kind == Kind::Lead
-                && !crate::lead::visible(db, client, Job, job).map_err(|e| internal(&e))?
-            {
-                return Err(crate::lead::denied());
-            }
-            require_responsible(db, Job, job)?;
+            check_source_job(db, client, job)?;
         }
         if matches!(parts, ["conversations"] | ["credentials", "lead"])
             && let Some(intent) = body["intent_id"].as_str()
@@ -399,6 +399,90 @@ fn check_links(
         }
     }
     Ok(())
+}
+
+#[allow(clippy::result_large_err)]
+fn check_source_job(db: &ScopedConnection, client: &Client, job: &str) -> Result<(), Reply> {
+    if client.kind == Kind::Lead
+        && !crate::lead::visible(db, client, Job, job).map_err(|e| internal(&e))?
+    {
+        return Err(crate::lead::denied());
+    }
+    require_responsible(db, Job, job)?;
+    Ok(())
+}
+
+fn submit_conversation(
+    db: &ScopedConnection,
+    client: &Client,
+    from_job: Option<&str>,
+) -> Result<Option<String>, String> {
+    if client.kind == crate::access::Kind::Lead {
+        return Ok(client.conversation_id.clone());
+    }
+    let Some(job) = from_job else {
+        return Ok(None);
+    };
+    let conversation: Option<String> = db.query_row(
+        "SELECT COALESCE((SELECT conversation_id FROM turns WHERE +org_id = :org_id AND job_id = ?1),
+                         (SELECT i.conversation_id FROM (SELECT * FROM jobs WHERE +org_id = :org_id) j JOIN (SELECT * FROM intents WHERE +org_id = :org_id) i
+                          ON i.intent_id = j.intent_id WHERE j.job_id = ?1))",
+        params![job],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(conversation)
+}
+
+pub(crate) fn authorized_submit_conversation(
+    db: &ScopedConnection,
+    client: &Client,
+    from_job: Option<&str>,
+) -> Result<Option<String>, Box<Reply>> {
+    let conversation =
+        submit_conversation(db, client, from_job).map_err(|error| Box::new(internal(&error)))?;
+    if let Some(id) = &conversation {
+        let allowed = client.reload_member(db).and_then(|fresh| {
+            fresh.map_or(Ok(false), |fresh| can_control_conversation(db, &fresh, id))
+        });
+        match allowed {
+            Ok(true) => {}
+            Ok(false) => return Err(Box::new(denied())),
+            Err(error) => return Err(Box::new(internal(&error))),
+        }
+    }
+    Ok(conversation)
+}
+
+pub(crate) fn projected_run_again(db: &ScopedConnection, intent: &Value) -> bool {
+    READ_CLIENT.with_borrow(|current| {
+        let Some(client) = current.as_ref() else {
+            return false;
+        };
+        intent["job_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|job| {
+                let body = serde_json::json!({
+                    "from_job": job, "node": intent["node"], "project_id": intent["project_id"],
+                });
+                let call = projection_call("POST", &body);
+                authorize(db, &call, client, &["intents"], &body).is_ok()
+                    && check_source_job(db, client, job).is_ok()
+                    && authorized_submit_conversation(db, client, Some(job)).is_ok()
+            })
+    })
+}
+
+pub(crate) fn projected_backlog_status(item: &Value, status: &str) -> bool {
+    READ_CLIENT.with_borrow(|current| {
+        current.as_ref().is_some_and(|client| {
+            let update = Map::from_iter([("status".into(), Value::String(status.into()))]);
+            check_backlog_update(client, item, &update).is_ok()
+        })
+    })
 }
 
 pub(crate) fn check_backlog_update(
@@ -480,12 +564,12 @@ fn authorize(
     parts: &[&str],
     body: &Value,
 ) -> Result<(), Reply> {
+    let Some(mut operation) = route(&call.method, parts) else {
+        return Err(crate::server::unknown_route());
+    };
     if let Some(no) = crate::lead::guard(db, call, client, parts) {
         return Err(no);
     }
-    let Some(mut operation) = route(&call.method, parts) else {
-        return Err(crate::client_api::not_found());
-    };
     let approval = operation.0 == ApproveAction;
     if approval && call.method == "GET" && client.kind == Kind::Lead {
         operation.0 = ReadWork;
@@ -653,7 +737,7 @@ pub fn approval_visible(
         }
         let target = db
             .query_row(
-                "SELECT job_id, conversation_id FROM action_approvals WHERE +org_id = :org_id AND id = ?1",
+                "SELECT job_id, conversation_id FROM action_approvals WHERE +org_id = :org_id AND id = ?1 AND (conversation_id IS NOT NULL OR COALESCE(json_extract(request,'$.kind'),'action')!='land')",
                 params![id],
                 |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)),
             )
@@ -777,6 +861,16 @@ pub fn enter_read_context(client: &Client) -> ReadContext {
     ReadContext(READ_CLIENT.with(|current| current.replace(Some(client.clone()))))
 }
 
+fn projection_call(method: &str, body: &Value) -> Call {
+    Call {
+        method: method.into(),
+        path: String::new(),
+        query: String::new(),
+        headers: hyper::HeaderMap::new(),
+        body: bytes::Bytes::from(body.to_string()),
+    }
+}
+
 pub fn projected_action(
     db: &ScopedConnection,
     method: &str,
@@ -790,18 +884,22 @@ pub fn projected_action(
         } else {
             Value::Null
         };
-        let call = Call {
-            method: method.into(),
-            path: String::new(),
-            query: String::new(),
-            headers: hyper::HeaderMap::new(),
-            body: bytes::Bytes::new(),
-        };
+        let call = projection_call(method, &body);
         authorize(db, &call, client, parts, &body).is_ok()
             && match (method, parts) {
                 ("POST", ["action-approvals", id, "clear"]) => {
                     crate::lead_install::can_clear(db, id).unwrap_or(false)
                         || crate::action_approvals::browser::can_clear(db, id).unwrap_or(false)
+                }
+                ("PATCH", ["schedules", node, id]) => {
+                    crate::sponsorship::can_reassign_schedule(db, client, &format!("{node}/{id}"))
+                }
+                ("DELETE", ["conversations", id]) => {
+                    crate::chief_of_staff::protect(db, id).is_ok()
+                        && crate::conversations::check_delete_idle(db, id).is_ok()
+                }
+                ("PUT", ["projects", id, "heartbeat"]) => {
+                    crate::heartbeat::check_target(db, client, id, None).is_ok()
                 }
                 _ => true,
             }
@@ -810,6 +908,16 @@ pub fn projected_action(
             && (!matches!(parts, ["conversations", _, "archive"])
                 || matches!(parts, ["conversations", id, "archive"] if crate::chief_of_staff::protect(db, id).is_ok()))
     })
+}
+
+pub(crate) fn record_action(
+    db: &ScopedConnection,
+    client: &Client,
+    method: &str,
+    parts: &[&str],
+    body: &Value,
+) -> bool {
+    authorize(db, &projection_call(method, body), client, parts, body).is_ok()
 }
 
 pub fn approval_read_scope(db: &ScopedConnection) -> (bool, Option<String>) {
@@ -879,7 +987,7 @@ pub fn node_land_route(method: &str, path: &str) -> bool {
                 [
                     "land-requests",
                     _,
-                    "inspect" | "unavailable" | "claim" | "outcome"
+                    "inspect" | "unavailable" | "claim" | "progress" | "outcome"
                 ]
             )
     )
@@ -905,31 +1013,11 @@ pub fn node_release_route(method: &str, path: &str) -> bool {
     )
 }
 
-pub fn ui_route(method: &str, path: &str) -> bool {
-    let parts: Vec<_> = path.split('/').collect();
-    matches!(
-        (method, parts.as_slice()),
-        (
-            "GET",
-            ["nodes" | "jobs" | "conversations" | "models" | "events"]
-                | ["conversations", _, "thread"]
-        ) | ("POST", ["conversations"] | ["conversations", _, "turns"])
-    )
-}
-
-pub fn ui_session_route(method: &str, path: &str) -> Option<Capability> {
-    match (method, path) {
-        ("GET", "/ui/session") => Some(ReadWork),
-        ("POST", "/ui/logout") => Some(ManageOwnDevices),
-        _ => None,
-    }
-}
-
 pub fn local_route(path: &[&str]) -> Option<Capability> {
     match path {
-        ["node", "register" | "revoke", _] => Some(ManageOrgSettings),
+        ["node", "register" | "revoke" | "rotate", _] => Some(ManageOrgSettings),
         ["job", "create"] => Some(StartWork),
-        ["pair", _] | ["credential", "list"] | ["credential", "revoke", _] | ["ui-link"] => {
+        ["pair", _] | ["credential", "list"] | ["credential", "revoke", _] => {
             Some(ManageOwnDevices)
         }
         ["installation"] => Some(ReadWork),
@@ -952,7 +1040,7 @@ pub fn eligible_sponsor(db: &ScopedConnection, id: &str) -> rusqlite::Result<boo
 #[test]
 fn disabled_after_authorization_cannot_start_work()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let (_temp, state, owner, _) = crate::events::tests::fixture()?;
+    let (_temp, state, owner) = crate::events::tests::fixture()?;
     let member_id = "race-member";
     let (_, token) = {
         let db = state.store.db();
@@ -1027,6 +1115,7 @@ mod tests {
             EditBacklog,
             EditDecisionLog,
             SponsorLead,
+            Land,
         ];
         let admin = [
             ApproveAction,
@@ -1044,16 +1133,10 @@ mod tests {
             DecideRun,
             EditBacklog,
             EditDecisionLog,
+            Land,
         ];
         for role in [Role::Viewer, Role::Member, Role::Admin, Role::Owner] {
-            for kind in [
-                Kind::Local,
-                Kind::Device,
-                Kind::Browser {
-                    session_id: "session".into(),
-                },
-                Kind::Lead,
-            ] {
+            for kind in [Kind::Local, Kind::Device, Kind::Lead] {
                 let client = Client {
                     id: "actor".into(),
                     kind,
@@ -1079,7 +1162,6 @@ mod tests {
                             || (role >= Role::Member && member.contains(&cap))
                             || (role >= Role::Admin && admin.contains(&cap))
                             || (role == Role::Owner && owner.contains(&cap))
-                            || (role == Role::Owner && cap == Land && client.kind == Kind::Local)
                     };
                     let actual = allows(&client, cap, Target::Org("org"));
                     assert_eq!(actual, expected, "{name}, {role:?}, {:?}", client.kind);
@@ -1091,7 +1173,7 @@ mod tests {
                     assert!(!allows(&client, cap, Target::Org("foreign")));
                     let other = expected
                         && match cap {
-                            ApproveAction | ManageOwnDevices => role == Role::Owner,
+                            ApproveAction | ManageOwnDevices | Land => role == Role::Owner,
                             StartWork | ControlWork | DecideRun | SponsorLead => {
                                 role >= Role::Admin
                             }

@@ -43,13 +43,13 @@ class LandTmpdirTests(unittest.TestCase):
             return b""
 
         with patch.object(_land_check, "detached_checkout", checkout), \
-                patch.object(_land_check, "prepare_dependencies", return_value=((), False, {"links": []})), \
+                patch.object(_land_check, "prepare_dependencies", return_value=((), ([], {}), {"links": []}, [])), \
                 patch.object(_land_check, "render_land_check_request", capture), \
                 patch.object(_land_check, "linux_gate_command", capture):
             try:
                 with _land_check.sandbox_gate(
                         self.root / "main", self.root / "common", "before", "tree", self.root / "scratch",
-                        self.root / "estate", None, None, None, []) as (_, _, env, _, _):
+                        self.root / "estate", None, None, None, [], build_record=[]) as (_, _, env, _, _):
                     seen["env"] = env["TMPDIR"]
                     (Path(env["TMPDIR"]) / "leftover").write_text("x")
                     if fail:

@@ -346,6 +346,9 @@
           "deadline": {
             "type": "number"
           },
+          "writer_reply": {
+            "type": "string"
+          },
           "memory_cap_mb": {
             "type": [
               "integer",

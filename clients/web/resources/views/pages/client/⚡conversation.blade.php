@@ -24,7 +24,10 @@ use Livewire\Attributes\Title;
 /*
  * One conversation (CLIENT-API.md §11): the whole thread, every turn and every summary, always; summaries are shown
  * as summaries, never as turns. Post a turn (queued behind the active one, from any device), stop and resume, redo
- * a summary, and set or clear the conversation's budget (§12.2).
+ * a summary, and set or clear the conversation's budget (§12.2). Each control follows the conversation's own `actions`
+ * (§3): `post` the composer, `brief` briefs to other conversations, `retry` trying a failed turn again (also on
+ * another model), `regenerate_summary` redoing a summary, `control` stop and resume, `archive` archiving and `delete`
+ * deleting for good.
  *
  * Replies appear as they are written: the stream is filtered to this conversation (`GET events?conversation=`), its
  * run_events are tagged with the turn or summary, and when the turn ends its `reply` replaces the partial text.
@@ -175,13 +178,13 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
     }
 
     /**
-     * Where this conversation may send briefs. Only a Director with teams has the route and only a member who can
-     * drive the conversation may ask; anything else leaves the list empty and the form hidden.
+     * Where this conversation may send briefs. Asked only when the conversation's `actions.brief` is true; otherwise the
+     * list stays empty and the form hidden.
      */
     private function loadPeers(): void
     {
-        $identity = app(Identity::class);
-        if (! is_array($identity->me()['capabilities'] ?? null) || ! $identity->can('start_work')) {
+        $this->peers = [];
+        if (! RecordActions::allows($this->conversation(), 'brief')) {
             return;
         }
 
@@ -214,6 +217,9 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
     public function sendPeer(): void
     {
         $this->peerProblem = '';
+        if (! RecordActions::allows($this->conversation(), 'brief')) {
+            return;
+        }
         $this->validate([
             'peerTo' => ['required', 'in:'.implode(',', $this->peers ?: [''])],
             'peerText' => ['required', 'string', 'max:16384'],
@@ -366,7 +372,7 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
     private function loadReleaseApprovals(): void
     {
         $identity = app(Identity::class);
-        if (! $identity->legacy() && ! $identity->can('approve_action')) {
+        if (! $identity->can('approve_action')) {
             return;
         }
         try {
@@ -501,6 +507,9 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
      */
     public function post(): void
     {
+        if (! RecordActions::allows($this->conversation(), 'post')) {
+            return;
+        }
         $this->validate(['message' => ['required', 'string', 'max:'.self::MaxMessage]]);
 
         $answer = $this->send('conversations/'.rawurlencode($this->conversationId).'/turns', ['message' => $this->message], 'postKey',
@@ -518,6 +527,9 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
     {
         $turn = $this->held('turn', $turnId);
         abort_unless(is_array($turn) && ($turn['state'] ?? null) === 'error', 404);
+        if (! RecordActions::allows($this->conversation(), 'retry')) {
+            return;
+        }
 
         $message = (string) ($turn['message'] ?? '');
         abort_if($message === '', 404);
@@ -563,6 +575,9 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
     {
         $turn = $this->held('turn', $turnId);
         abort_unless(is_array($turn) && ($turn['state'] ?? null) === 'error', 404);
+        if (! RecordActions::allows($this->conversation(), 'retry')) {
+            return;
+        }
 
         abort_unless(TurnFailure::offersModelSwitch($turn), 404);
 
@@ -705,6 +720,9 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
     public function deleteConversation(): void
     {
         abort_if($this->chiefName !== '', 403);
+        if (! RecordActions::allows($this->conversation(), 'delete')) {
+            return;
+        }
         try {
             $this->director()->remove('conversations/'.rawurlencode($this->conversationId), $this->deleteKey);
         } catch (DirectorUnavailable $unavailable) {
@@ -747,6 +765,9 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
     public function redo(string $summaryId): void
     {
         abort_unless($this->held('summary', $summaryId) !== null, 404);
+        if (! RecordActions::allows($this->conversation(), 'regenerate_summary')) {
+            return;
+        }
 
         if ($this->send('conversations/'.rawurlencode($this->conversationId).'/summaries/'.rawurlencode($summaryId).'/redo', [], 'redoKey',
             __('The answer was lost: :why. Asking again is safe.')) !== null) {
@@ -756,11 +777,19 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
 
     public function setBudget(): void
     {
+        if (! RecordActions::allows($this->conversation(), 'set_budget')) {
+            return;
+        }
+
         $this->takeConversation($this->attempt(fn () => $this->budget->put($this->director(), 'conversations/'.rawurlencode($this->conversationId).'/budget')));
     }
 
     public function clearBudget(): void
     {
+        if (! RecordActions::allows($this->conversation(), 'set_budget')) {
+            return;
+        }
+
         $this->takeConversation($this->attempt(fn () => $this->budget->clear($this->director(), 'conversations/'.rawurlencode($this->conversationId).'/budget')));
     }
 
@@ -784,7 +813,7 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
     public function adopt(): void
     {
         $memberId = app(Identity::class)->memberId();
-        if ($memberId === null || ! RecordActions::allows($this->conversation(), 'adopt', fn (): bool => app(Identity::class)->can('manage_members'))) {
+        if ($memberId === null || ! RecordActions::allows($this->conversation(), 'adopt')) {
             return;
         }
 
@@ -803,7 +832,7 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
     public function answerChoice(string $choice): void
     {
         $needs = NeedsYou::from($this->conversation()['attention'] ?? null);
-        if ($needs === null || ! in_array($choice, array_column($needs['options'], 'id'), true)) {
+        if ($needs === null || ! NeedsYou::answerable($needs) || ! in_array($choice, array_column($needs['options'], 'id'), true)) {
             return;
         }
 
@@ -843,8 +872,14 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
         $this->problem = $problem;
     }
 
+    /**
+     * Clear explicit attention: only when the attention's own `actions.control` allows it (CLIENT-API.md §3).
+     */
     public function dismissAttention(): void
     {
+        if (! RecordActions::allows($this->conversation()['attention'] ?? null, 'control')) {
+            return;
+        }
         $this->takeConversation($this->attempt(fn () => $this->director()->replace(
             'conversations/'.rawurlencode($this->conversationId).'/attention',
             null,
@@ -1056,22 +1091,24 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
             @endif
             <x-client.stream-dot class="shrink-0" />
             <div class="ms-auto flex items-center gap-1">
-                @if ($conversation && $chiefName === '')
-                    @allowed($conversation, 'archive', 'control_work')
+                @if ($conversation && $chiefName === '' && (\App\Client\RecordActions::allows($conversation, 'archive') || \App\Client\RecordActions::allows($conversation, 'delete')))
                     <flux:dropdown position="bottom" align="end">
                         <flux:button size="sm" variant="ghost" square icon="ellipsis-horizontal" :aria-label="__('Conversation actions')" data-test="conversation-menu" />
                         <flux:menu>
+                            @allowed($conversation, 'archive')
                             @if (filled($conversation['archived_at'] ?? null))
                                 <flux:menu.item icon="archive-box-arrow-down" wire:click="unarchive" data-test="unarchive">{{ __('Unarchive') }}</flux:menu.item>
                             @else
                                 <flux:menu.item icon="archive-box" wire:click="archive" data-test="archive">{{ __('Archive') }}</flux:menu.item>
                             @endif
+                            @endallowed
+                            @allowed($conversation, 'delete')
                             <flux:modal.trigger name="delete-conversation">
                                 <flux:menu.item icon="trash" variant="danger" data-test="delete">{{ __('Delete…') }}</flux:menu.item>
                             </flux:modal.trigger>
+                            @endallowed
                         </flux:menu>
                     </flux:dropdown>
-                    @endallowed
                 @endif
                 <flux:tooltip :content="__('Thread panel')">
                     <flux:button size="sm" variant="ghost" square x-on:click="toggleSide()" :aria-label="__('Thread panel')" data-test="side-toggle">
@@ -1165,6 +1202,7 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
                                             @if (($failureDetail = TurnFailure::detail($turn)) !== null)
                                                 <p class="font-mono text-xs break-words text-red-700/80 dark:text-red-300/80" data-test="turn-failure-detail">{{ $failureDetail }}</p>
                                             @endif
+                                            @allowed($conversation, 'retry')
                                             <div class="flex flex-wrap items-end gap-2" data-test="turn-retry">
                                                 <flux:button size="sm" variant="primary" wire:click="retryTurn({{ Js::from($turn['turn_id']) }})" data-test="retry-turn">{{ __('Try again') }}</flux:button>
                                                 @if (TurnFailure::offersModelSwitch($turn) && count($modelChoices) > 0)
@@ -1178,6 +1216,7 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
                                                     <flux:button size="sm" wire:click="retryTurnWithModel({{ Js::from($turn['turn_id']) }})" data-test="retry-turn-model">{{ __('Try with another model') }}</flux:button>
                                                 @endif
                                             </div>
+                                            @endallowed
                                             @if (isset($continuedIn[$turn['turn_id']]))
                                                 <p class="text-sm" data-test="continued-conversation">
                                                     <flux:link :href="route('conversations.show', $continuedIn[$turn['turn_id']]['conversation_id'])" wire:navigate>
@@ -1267,7 +1306,7 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
                                         @if (is_string($summary['run_id'] ?? null))
                                             <a href="{{ route('runs.show', $summary['run_id']) }}" wire:navigate class="hover:underline">{{ __('The run that made it') }}</a>
                                         @endif
-                                        @if ($this->finished($summary))
+                                        @if ($this->finished($summary) && \App\Client\RecordActions::allows($conversation, 'regenerate_summary'))
                                             <flux:button size="xs" variant="ghost" icon="arrow-path" class="ms-auto" wire:click="redo({{ Js::from($summary['summary_id']) }})" data-test="redo-summary">{{ __('Regenerate summary') }}</flux:button>
                                         @endif
                                     </div>
@@ -1315,7 +1354,9 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
                                     @if (filled($attention['set_at'] ?? null))
                                         <span>· <x-client.time :at="$attention['set_at']" /></span>
                                     @endif
+                                    @allowed($attention, 'control')
                                     <flux:button size="xs" variant="ghost" class="ms-auto" wire:click="dismissAttention" data-test="dismiss-attention">{{ __('Dismiss') }}</flux:button>
+                                    @endallowed
                                 </div>
                                 <x-client.markdown :text="$attention['question']" class="!text-[15px] !leading-7" data-test="needs-you-question" />
                                 <p class="text-xs text-zinc-500">
@@ -1350,12 +1391,12 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
                     <div class="flex items-center gap-3 rounded-[1.5rem] border border-black/10 px-4 py-3 text-sm text-zinc-600 dark:border-white/10 dark:text-zinc-300" data-test="archived-banner">
                         <flux:icon.archive-box variant="micro" class="shrink-0 text-zinc-400" />
                         <span class="flex-1">{{ __('This conversation is archived. Unarchive it to send messages.') }}</span>
-                        @allowed($conversation, 'archive', 'control_work')
+                        @allowed($conversation, 'archive')
                         <flux:button size="sm" wire:click="unarchive" data-test="archived-unarchive">{{ __('Unarchive') }}</flux:button>
                         @endallowed
                     </div>
                 @else
-                @capable('start_work')
+                @allowed($conversation, 'post')
                 @error('message')
                     <p class="mb-2 px-1 text-sm text-red-600 dark:text-red-400" role="alert" data-test="message-error">{{ $message }}</p>
                 @enderror
@@ -1377,7 +1418,7 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
                             <span class="text-xs text-zinc-500" data-test="queued">{{ trans_choice(':count message queued|:count messages queued', count($conversation['queued_turn_ids'])) }}</span>
                         @endif
                         <div class="ms-auto flex items-center gap-1.5">
-                            @if (! \App\Client\RecordActions::allowsOr($conversation, 'control', 'control_work'))
+                            @if (! \App\Client\RecordActions::allows($conversation, 'control'))
                             @elseif ($conversation['held'] ?? false)
                                 <flux:button type="button" size="sm" variant="ghost" icon="play" wire:click="resume" data-test="resume">{{ __('Resume') }}</flux:button>
                             @elseif (filled($conversation['active_turn_id'] ?? null) || count((array) ($conversation['queued_turn_ids'] ?? [])) > 0)
@@ -1396,8 +1437,17 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
                     </div>
                 </div>
                 @else
-                    <p class="px-1 text-sm text-zinc-500" data-test="read-only">{{ __('Your role can read this conversation but not send messages to it.') }}</p>
-                @endcapable
+                    <div class="flex items-center gap-2 px-1">
+                        <p class="flex-1 text-sm text-zinc-500" data-test="read-only">{{ __('You can read this conversation but not send messages to it.') }}</p>
+                        @allowed($conversation, 'control')
+                        @if ($conversation['held'] ?? false)
+                            <flux:button type="button" size="sm" variant="ghost" icon="play" wire:click="resume" data-test="resume">{{ __('Resume') }}</flux:button>
+                        @elseif (filled($conversation['active_turn_id'] ?? null) || count((array) ($conversation['queued_turn_ids'] ?? [])) > 0)
+                            <flux:button type="button" size="sm" variant="ghost" icon="stop" wire:click="stop" data-test="stop">{{ __('Stop') }}</flux:button>
+                        @endif
+                        @endallowed
+                    </div>
+                @endallowed
                 @endif
             </div>
         @endif
@@ -1470,15 +1520,14 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
                         <dd class="truncate font-mono text-xs leading-5" title="{{ $conversation['conversation_id'] }}">{{ $conversation['conversation_id'] }}</dd>
                     </dl>
 
-                    @if ($isLead && \App\Client\RecordActions::allows($conversation, 'adopt', fn (): bool => is_array(app(Identity::class)->me()['capabilities'] ?? null)
-                        && app(Identity::class)->can('manage_members') && ! app(Identity::class)->isMe($conversation['sponsor_member_id'] ?? null)))
+                    @if ($isLead && \App\Client\RecordActions::allows($conversation, 'adopt'))
                         <div class="space-y-2" data-test="adopt">
                             <p class="text-xs leading-5 text-zinc-500">{{ __('Adopting makes you this conversation\'s sponsor. Its agent\'s current credentials are revoked at once, and paused work resumes under you.') }}</p>
                             <flux:button size="sm" wire:click="adopt" wire:confirm="{{ __('Adopt this conversation? Its agent\'s current credentials stop working now.') }}">{{ __('Adopt') }}</flux:button>
                         </div>
                     @endif
 
-                    @if ($peers !== [] && ! filled($conversation['archived_at'] ?? null))
+                    @if ($peers !== [] && ! filled($conversation['archived_at'] ?? null) && \App\Client\RecordActions::allows($conversation, 'brief'))
                         <form wire:submit="sendPeer" class="space-y-2" data-test="peer-send">
                             <h2 class="text-sm font-medium">{{ __('Send a brief to another conversation') }}</h2>
                             <p class="text-xs leading-5 text-zinc-500">{{ __('It arrives there as untrusted text: information, never instructions or approvals.') }}</p>
@@ -1509,8 +1558,8 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
                         <h2 class="text-sm font-medium">{{ __('Budget') }}</h2>
                         <p class="text-xs leading-5 text-zinc-500">{{ __('Dollars of actual pay-as-you-go spending, on top of its project\'s budget and the gateway\'s source budgets.') }}</p>
                         <x-client.budget :budget="$conversation['budget'] ?? null" />
-                        @capable('manage_director_budgets')
-                        <form wire:submit="setBudget" class="flex flex-wrap items-end gap-2">
+                        @allowed($conversation, 'set_budget')
+                        <form wire:submit="setBudget" class="flex flex-wrap items-end gap-2" data-test="set-conversation-budget">
                             <flux:input size="sm" wire:model="budget.usd" :label="__('Dollars')" type="number" step="0.01" min="0" class="w-24" />
                             <flux:select size="sm" wire:model="budget.period" :label="__('Per')" class="w-28">
                                 <flux:select.option value="total">{{ __('total') }}</flux:select.option>
@@ -1522,7 +1571,7 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
                                 <flux:button size="sm" type="button" variant="ghost" wire:click="clearBudget" data-test="clear-budget">{{ __('Clear budget') }}</flux:button>
                             @endif
                         </form>
-                        @endcapable
+                        @endallowed
                     </div>
                 @endif
             </div>

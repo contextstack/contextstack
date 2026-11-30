@@ -220,7 +220,7 @@ new #[Layout('layouts::client')] #[Title('Settings')] class extends Component
             return;
         }
 
-        $connections->saveDevice($this->url, $paired['token'], $paired['credential_id'], $paired['name']);
+        $connections->saveDevice($this->url, $paired['token'], $paired['credential_id'], $paired['name'], $paired['installation']);
         $this->code = '';
         $this->check();
     }
@@ -261,7 +261,7 @@ new #[Layout('layouts::client')] #[Title('Settings')] class extends Component
             return;
         }
 
-        $connections->saveDevice($this->url, $joined['token'], $joined['credential_id'], $joined['name']);
+        $connections->saveDevice($this->url, $joined['token'], $joined['credential_id'], $joined['name'], $joined['installation']);
         $this->inviteCode = '';
         $this->inviteDevice = '';
         $this->check();
@@ -293,13 +293,13 @@ new #[Layout('layouts::client')] #[Title('Settings')] class extends Component
     }
 
     /**
-     * Whether `me` advertises a capability; a Director from before teams answers with `owner` only.
+     * Whether `me` advertises a capability; a `me` without `capabilities` advertises none.
      */
     public function meCan(string $capability): bool
     {
         $capabilities = $this->me['capabilities'] ?? null;
 
-        return is_array($capabilities) ? in_array($capability, $capabilities, true) : (bool) ($this->me['owner'] ?? false);
+        return is_array($capabilities) && in_array($capability, $capabilities, true);
     }
 
     private function check(): void
@@ -331,7 +331,7 @@ new #[Layout('layouts::client')] #[Title('Settings')] class extends Component
         $this->advertised = '';
         $this->advertisedSuggestion = '';
         $this->advertisedProblem = '';
-        if ($this->me === [] || ! is_array($this->me['capabilities'] ?? null) || ! $this->meCan('manage_org_settings')) {
+        if (! $this->meCan('manage_org_settings')) {
             return;
         }
 
@@ -426,11 +426,8 @@ new #[Layout('layouts::client')] #[Title('Settings')] class extends Component
                 @endif
                 <flux:text data-test="device-identity">
                     {{ __('This device') }}: <span class="font-mono">{{ $me['credential_id'] ?? '?' }}</span>
-                    @if (! is_array($me['capabilities'] ?? null))
-                        {{ ($me['owner'] ?? false) ? __('(owner: may pair and revoke devices)') : __('(not the owner)') }}
-                    @endif
                 </flux:text>
-                <flux:badge color="green" data-test="connected">{{ is_string($me['role'] ?? null) ? __('Connected as :role', ['role' => __($me['role'])]) : (($me['owner'] ?? false) ? __('Connected as owner') : __('Connected')) }}</flux:badge>
+                <flux:badge color="green" data-test="connected">{{ is_string($me['role'] ?? null) ? __('Connected as :role', ['role' => __($me['role'])]) : __('Connected') }}</flux:badge>
             @endif
             <div>
                 <flux:button size="sm" variant="ghost" wire:click="forget">{{ $connection->mode === \App\Client\Connection::Device ? __('Forget this device') : __('Forget this connection') }}</flux:button>
@@ -464,7 +461,7 @@ new #[Layout('layouts::client')] #[Title('Settings')] class extends Component
         </flux:card>
     @endif
 
-    @if (! is_array($me['capabilities'] ?? null) || $this->meCan('manage_org_settings'))
+    @if ($this->meCan('manage_org_settings'))
     <flux:card class="space-y-3" data-test="chief-of-staff">
         <div>
             <flux:heading size="lg">{{ __('Chief of staff') }}</flux:heading>
@@ -516,7 +513,7 @@ new #[Layout('layouts::client')] #[Title('Settings')] class extends Component
         </flux:card>
     @endif
 
-    @if ($me !== [] && $this->meCan('manage_org_settings') && is_array($me['capabilities'] ?? null))
+    @if ($this->meCan('manage_org_settings'))
         <flux:card class="flex items-center justify-between gap-3" data-test="peer-messages-link">
             <div>
                 <flux:heading size="lg">{{ __('Messages between conversations') }}</flux:heading>

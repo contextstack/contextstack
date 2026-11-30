@@ -27,7 +27,7 @@
         "nativephp/mobile-browser": "^1.0",
         "nativephp/mobile-scanner": "^1.1",
         "nativephp/mobile-secure-storage": "^1.1",
-        "nativephp/mobile-ui": "^0.10"
+        "nativephp/mobile-ui": "^0.11"
     },
     "require-dev": {
         "fakerphp/faker": "^1.23",

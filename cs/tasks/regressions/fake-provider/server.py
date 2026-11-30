@@ -2,10 +2,14 @@
 """Loopback-only OpenAI wire fixture. Logs requests, never auth headers."""
 import argparse
 import json
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "_lib"))
+from http_fixture import read_request_body
 
 
 def main():
@@ -34,13 +38,14 @@ def main():
             self.respond(200, {'object': 'list', 'data': [{'id': 'fake-paid', 'object': 'model', 'owned_by': 'fixture'}]})
 
         def do_POST(self):
+            raw = read_request_body(self)
             if self.path != '/v1/chat/completions':
                 return self.respond(404, {'error': 'unknown path'})
-            size = int(self.headers.get('Content-Length', '0'))
+            size = len(raw)
             if size < 1 or size > 65536:
                 return self.respond(413, {'error': 'bounded fixture request required'})
             try:
-                body = json.loads(self.rfile.read(size))
+                body = json.loads(raw)
             except ValueError:
                 return self.respond(400, {'error': 'invalid JSON'})
             with lock, args.log.open('a') as out:

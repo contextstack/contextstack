@@ -1,0 +1,662 @@
+{
+  "backlog": {
+    "properties": {
+      "action": {
+        "enum": [
+          "list",
+          "next"
+        ],
+        "type": "string"
+      },
+      "project_id": {
+        "type": "string"
+      },
+      "status": {
+        "enum": [
+          "next",
+          "now",
+          "blocked",
+          "done",
+          "dropped"
+        ],
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "type": "object"
+  },
+  "backlog_update": {
+    "properties": {
+      "blocked_on": {
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "owner",
+                "job",
+                "item",
+                "external"
+              ]
+            },
+            "ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "ref"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "blocked_reason": {
+        "type": "string"
+      },
+      "body": {
+        "type": "string"
+      },
+      "decision_log_entry_ids": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "intent_ids": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "item_id": {
+        "type": "string"
+      },
+      "job_ids": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "key": {
+        "type": "string"
+      },
+      "needs_you": {
+        "properties": {
+          "default": {
+            "type": "string"
+          },
+          "links": {
+            "type": "object"
+          },
+          "options": {
+            "items": {
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "label"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "options"
+        ],
+        "type": "object"
+      },
+      "priority": {
+        "type": "integer"
+      },
+      "project_id": {
+        "type": "string"
+      },
+      "revision": {
+        "type": "integer"
+      },
+      "status": {
+        "enum": [
+          "next",
+          "now",
+          "blocked",
+          "done",
+          "dropped"
+        ],
+        "type": "string"
+      },
+      "stop": {
+        "type": "boolean"
+      },
+      "title": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "type": "object"
+  },
+  "cancel_task": {
+    "properties": {
+      "job_id": {
+        "type": "string"
+      },
+      "reason": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "job_id"
+    ],
+    "type": "object"
+  },
+  "clear_needs_you": {
+    "properties": {},
+    "required": [],
+    "type": "object"
+  },
+  "decide": {
+    "properties": {
+      "decision": {
+        "enum": [
+          "approve",
+          "reject"
+        ],
+        "type": "string"
+      },
+      "job_id": {
+        "type": "string"
+      },
+      "note": {
+        "type": "string"
+      },
+      "run_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "decision"
+    ],
+    "type": "object"
+  },
+  "decision_log": {
+    "properties": {
+      "project_id": {
+        "type": "string"
+      },
+      "search": {
+        "type": "string"
+      },
+      "status": {
+        "enum": [
+          "active",
+          "superseded",
+          "retired"
+        ],
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "type": "object"
+  },
+  "find_task": {
+    "properties": {
+      "dispatch_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "dispatch_id"
+    ],
+    "type": "object"
+  },
+  "heartbeat": {
+    "properties": {
+      "action": {
+        "enum": [
+          "get",
+          "set"
+        ],
+        "type": "string"
+      },
+      "interval_seconds": {
+        "maximum": 4294967295,
+        "minimum": 1,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "project_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "type": "object"
+  },
+  "install_release": {
+    "properties": {
+      "bundle": {
+        "type": "string"
+      }
+    },
+    "required": [],
+    "type": "object"
+  },
+  "land_task": {
+    "description": "Lead: green sandbox gate, cross-vendor review, safe paths.",
+    "properties": {
+      "job_id": {
+        "type": "string"
+      },
+      "lane": {
+        "type": "string"
+      },
+      "repo": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo",
+      "lane"
+    ],
+    "type": "object"
+  },
+  "lane_diff": {
+    "properties": {
+      "limit": {
+        "default": 4000,
+        "maximum": 50000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "offset": {
+        "default": 0,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "run_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "run_id"
+    ],
+    "type": "object"
+  },
+  "list_agents": {
+    "properties": {},
+    "required": [],
+    "type": "object"
+  },
+  "list_repos": {
+    "properties": {},
+    "required": [],
+    "type": "object"
+  },
+  "list_tasks": {
+    "properties": {
+      "active_only": {
+        "type": "boolean"
+      },
+      "limit": {
+        "type": "integer"
+      },
+      "node": {
+        "type": "string"
+      }
+    },
+    "required": [],
+    "type": "object"
+  },
+  "machines": {
+    "properties": {},
+    "required": [],
+    "type": "object"
+  },
+  "message_conversation": {
+    "properties": {
+      "idempotency_key": {
+        "type": "string"
+      },
+      "text": {
+        "type": "string"
+      },
+      "to": {
+        "enum": [
+          "fixture-peer"
+        ],
+        "type": "string"
+      }
+    },
+    "required": [
+      "to",
+      "text"
+    ],
+    "type": "object"
+  },
+  "needs_you": {
+    "properties": {
+      "job_id": {
+        "type": "string"
+      },
+      "question": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "question"
+    ],
+    "type": "object"
+  },
+  "procedure": {
+    "properties": {
+      "action": {
+        "enum": [
+          "list",
+          "read"
+        ],
+        "type": "string"
+      },
+      "name": {
+        "pattern": "^[a-z0-9-]+$",
+        "type": "string"
+      }
+    },
+    "required": [],
+    "type": "object"
+  },
+  "record_decision": {
+    "properties": {
+      "action": {
+        "enum": [
+          "create",
+          "revise",
+          "supersede",
+          "retire"
+        ],
+        "type": "string"
+      },
+      "alternatives": {
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "option": {
+              "type": "string"
+            },
+            "why_not": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "option",
+            "why_not"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "decision": {
+        "type": "string"
+      },
+      "entry_id": {
+        "type": "string"
+      },
+      "key": {
+        "type": "string"
+      },
+      "kind": {
+        "enum": [
+          "decision",
+          "lesson"
+        ],
+        "type": "string"
+      },
+      "project_id": {
+        "type": "string"
+      },
+      "reopen_when": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "revision": {
+        "type": "integer"
+      },
+      "sources": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "superseded_by": {
+        "type": "string"
+      },
+      "why": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id",
+      "action"
+    ],
+    "type": "object"
+  },
+  "retry_task": {
+    "properties": {
+      "allow_fallback": {
+        "type": "boolean"
+      },
+      "job_id": {
+        "type": "string"
+      },
+      "model": {
+        "type": "string"
+      },
+      "note": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "job_id"
+    ],
+    "type": "object"
+  },
+  "rollback": {
+    "properties": {},
+    "required": [],
+    "type": "object"
+  },
+  "run_file": {
+    "properties": {
+      "limit": {
+        "default": 4000,
+        "maximum": 50000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "offset": {
+        "default": 0,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "path": {
+        "enum": [
+          "check.json",
+          "execution-check.json",
+          "cli.log",
+          "transcript.md",
+          "evidence/candidate.diff"
+        ],
+        "type": "string"
+      },
+      "run_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "run_id",
+      "path"
+    ],
+    "type": "object"
+  },
+  "smoke": {
+    "properties": {},
+    "required": [],
+    "type": "object"
+  },
+  "start_task": {
+    "properties": {
+      "agent": {
+        "type": "string"
+      },
+      "budget": {
+        "type": "object"
+      },
+      "check": {
+        "type": "string"
+      },
+      "check_window": {
+        "maximum": 3600,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "context": {
+        "items": {
+          "enum": [
+            "decision_log"
+          ],
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "dispatch_id": {
+        "type": "string"
+      },
+      "goal": {
+        "type": "string"
+      },
+      "lane": {
+        "type": "string"
+      },
+      "model": {
+        "type": "string"
+      },
+      "node": {
+        "type": "string"
+      },
+      "plan_with": {
+        "type": "string"
+      },
+      "project_id": {
+        "type": "string"
+      },
+      "repo": {
+        "type": "string"
+      },
+      "system": {
+        "type": "string"
+      },
+      "task_type": {
+        "type": "string"
+      },
+      "title": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "title",
+      "goal"
+    ],
+    "type": "object"
+  },
+  "steer_task": {
+    "properties": {
+      "intent_id": {
+        "type": "string"
+      },
+      "message": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "intent_id",
+      "message"
+    ],
+    "type": "object"
+  },
+  "task_output": {
+    "properties": {
+      "job_id": {
+        "type": "string"
+      },
+      "tail_chars": {
+        "type": "integer"
+      }
+    },
+    "required": [
+      "job_id"
+    ],
+    "type": "object"
+  },
+  "task_status": {
+    "description": "Read job or land request status.",
+    "properties": {
+      "job_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "job_id"
+    ],
+    "type": "object"
+  },
+  "usage": {
+    "properties": {
+      "by": {
+        "type": "string"
+      },
+      "date": {
+        "type": "string"
+      },
+      "period": {
+        "type": "string"
+      }
+    },
+    "required": [],
+    "type": "object"
+  },
+  "wait_tasks": {
+    "description": "Wait for any job or land request to end.",
+    "properties": {
+      "job_ids": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "timeout_seconds": {
+        "type": "integer"
+      }
+    },
+    "required": [
+      "job_ids"
+    ],
+    "type": "object"
+  }
+}

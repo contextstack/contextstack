@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "cf7ba663458ca877a913abb4c9074de5",
+    "content-hash": "271558ada0f7c10351c543f191e8d95d",
     "packages": [
         {
             "name": "bacon/bacon-qr-code",
@@ -3008,20 +3008,20 @@
         },
         {
             "name": "nativephp/mobile-ui",
-            "version": "0.10.0",
+            "version": "0.11.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/NativePHP/mobile-ui.git",
-                "reference": "5e78dad3e3597c258b3ca2f82a4068fd45fd3383"
+                "reference": "6ecd8473630b6f503ac03ed9105a17d9e34fccec"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/NativePHP/mobile-ui/zipball/5e78dad3e3597c258b3ca2f82a4068fd45fd3383",
-                "reference": "5e78dad3e3597c258b3ca2f82a4068fd45fd3383",
+                "url": "https://api.github.com/repos/NativePHP/mobile-ui/zipball/6ecd8473630b6f503ac03ed9105a17d9e34fccec",
+                "reference": "6ecd8473630b6f503ac03ed9105a17d9e34fccec",
                 "shasum": ""
             },
             "require": {
-                "nativephp/mobile": "^4.8",
+                "nativephp/mobile": "^4.9",
                 "php": "^8.3"
             },
             "require-dev": {
@@ -3058,7 +3058,7 @@
             "description": "Native SwiftUI and Jetpack Composer components for NativePHP",
             "support": {
                 "issues": "https://github.com/NativePHP/mobile-ui/issues",
-                "source": "https://github.com/NativePHP/mobile-ui/tree/0.10.0"
+                "source": "https://github.com/NativePHP/mobile-ui/tree/0.11.0"
             },
             "funding": [
                 {
@@ -3066,8 +3066,8 @@
                     "type": "other"
                 }
             ],
-            "time": "2026-11-14T16:47:08+00:00",
-            "published-time": "2026-11-14T17:11:37+00:00"
+            "time": "2026-11-26T23:08:44+00:00",
+            "published-time": "2026-11-26T23:09:47+00:00"
         },
         {
             "name": "nesbot/carbon",

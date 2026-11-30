@@ -49,8 +49,20 @@ fn intent_route(
 
 pub(crate) const PREFIX: &str = "/api/v1/client/";
 
+pub(crate) fn auth_error(error: access::ClientAuthError) -> Reply {
+    match error {
+        access::ClientAuthError::LocalCredentialRequiresLoopback => refusal(
+            401,
+            "unauthenticated",
+            access::LOCAL_CREDENTIAL_DETAIL,
+            Value::Null,
+        ),
+        access::ClientAuthError::Store(detail) => internal(&detail),
+    }
+}
+
 /// Serve a non-node call.
-pub fn handle(state: &Arc<State>, call: &Call) -> Reply {
+pub fn handle(state: &Arc<State>, call: &Call, peer: std::net::IpAddr) -> Reply {
     let _mutation = if call.method == "GET" {
         None
     } else {
@@ -59,9 +71,12 @@ pub fn handle(state: &Arc<State>, call: &Call) -> Reply {
             Err(error) => return internal(&error),
         }
     };
-    let client = match call.bearer().map(|t| access::client(&state.store, t)) {
+    let client = match call
+        .bearer()
+        .map(|t| access::client_from_peer(&state.store, t, peer))
+    {
         Some(Ok(Some(c))) => c,
-        Some(Err(e)) => return internal(&e),
+        Some(Err(e)) => return auth_error(e),
         _ => {
             return refusal(
                 401,
@@ -74,10 +89,10 @@ pub fn handle(state: &Arc<State>, call: &Call) -> Reply {
     handle_as(state, call, &client)
 }
 
-/// Dispatch for an already authenticated local UI session; never exposes a bearer to the browser.
+/// Dispatch for an authenticated client.
 pub(crate) fn handle_as(state: &Arc<State>, call: &Call, client: &access::Client) -> Reply {
     let Some(rest) = call.path.strip_prefix(PREFIX) else {
-        return not_found();
+        return crate::server::unknown_route();
     };
     let parts: Vec<&str> = rest.split('/').collect();
     if let Err(no) = crate::policy::guard(state, call, client, &parts) {
@@ -101,7 +116,7 @@ fn org_setting(state: &Arc<State>, call: &Call, client: &access::Client, parts: 
         }
         ("GET" | "PUT", ["advertised-url"]) => crate::enrollment_origin::settings(state, call),
         ("PUT", ["lead-node"]) => crate::lead_node::put(state, call),
-        _ => not_found(),
+        _ => crate::server::unknown_route(),
     }
 }
 
@@ -117,6 +132,10 @@ fn dispatch_as(state: &Arc<State>, call: &Call, client: &access::Client, parts: 
         (_, ["action-approvals" | "browser-action-screenshots", ..]) => {
             return crate::action_approvals::client(state, call, client, parts);
         }
+        ("GET", ["land-requests", id]) => return crate::lead_land::detail(state, client, id),
+        ("POST", ["jobs", id, "land"]) => {
+            return crate::lead_land::request_job(state, call, client, id);
+        }
         ("POST", ["conversations", id, "land"]) => {
             return crate::lead_land::request(state, call, client, id);
         }
@@ -129,6 +148,7 @@ fn dispatch_as(state: &Arc<State>, call: &Call, client: &access::Client, parts: 
         ("GET", ["nodes"]) => list(state, Record::Node, None)
             .map(|n| json!({"nodes": n, "stale_after_seconds": records::stale_after()})),
         ("GET", ["nodes", name]) => one(state, Record::Node, name),
+        ("POST", ["nodes", name, "rotate-token"]) => return rotate_node_token(state, name, call),
         ("GET", ["agents"] | ["agents", _]) => {
             return match crate::lane::agents(parts.get(1).copied()) {
                 Ok(body) => json(200, &body),
@@ -167,7 +187,8 @@ fn dispatch_as(state: &Arc<State>, call: &Call, client: &access::Client, parts: 
             return crate::conversations::handle(state, call, client, parts);
         }
         ("GET" | "PUT", ["intents", id, ..]) if parts.len() > 2 => {
-            return intent_route(state, call, client, id, &parts[2..]).unwrap_or_else(not_found);
+            return intent_route(state, call, client, id, &parts[2..])
+                .unwrap_or_else(crate::server::unknown_route);
         }
         ("POST", ["intents", id, "jobs"]) => {
             return crate::work::add_job(state, call, client, id);
@@ -177,14 +198,22 @@ fn dispatch_as(state: &Arc<State>, call: &Call, client: &access::Client, parts: 
         ("GET", ["intents", id]) if parts.get(2).is_none() => records::intent_bundle(&db(), id)
             .map(Option::unwrap_or_default)
             .map_err(|e| e.to_string()),
-        ("GET", ["jobs"]) => records::list_work(&db(), Record::Job, node, client)
+        ("GET", ["jobs"]) => records::list_work(&db(), Record::Job, node, client, None)
             .map_err(|e| e.to_string())
             .map(|j| json!({"jobs": j})),
         ("GET", ["jobs", id]) => one(state, Record::Job, id),
         ("POST", ["jobs", id, "cancel"]) => return crate::work::cancel(state, call, client, id),
-        ("GET", ["runs"]) => records::list_work(&db(), Record::Run, node, client)
-            .map_err(|e| e.to_string())
-            .map(|r| json!({"runs": r})),
+        ("GET", ["runs"]) => {
+            let ids = call.query("ids").map(|raw| {
+                raw.split(',')
+                    .filter(|id| !id.is_empty())
+                    .filter_map(util::percent_decode)
+                    .collect::<Vec<_>>()
+            });
+            records::list_work(&db(), Record::Run, node, client, ids.as_deref())
+                .map_err(|e| e.to_string())
+                .map(|r| json!({"runs": r}))
+        }
         ("GET", ["runs", id]) => one(state, Record::Run, id),
         ("POST", ["runs", id, "decision"]) => {
             return crate::work::decide(state, call, client, id);
@@ -201,9 +230,12 @@ fn dispatch_as(state: &Arc<State>, call: &Call, client: &access::Client, parts: 
         ("POST", ["credentials", "lead"]) => return mint_lead(state, call, client),
         ("POST", ["pairings"]) => return crate::members::pairing(state, call, client),
         ("DELETE", ["credentials", id]) => return crate::members::revoke(state, client, id),
-        _ => return not_found(),
+        _ => return crate::server::unknown_route(),
     };
     match found {
+        Ok(Value::Null) if matches!(parts, ["jobs", _]) => {
+            refusal(404, "not_found", "no such job", Value::Null)
+        }
         Ok(Value::Null) => not_found(),
         Ok(v) => json(200, &v),
         Err(e) => internal(&e),
@@ -243,6 +275,7 @@ fn decision_of(state: &State, run_id: &str) -> Result<Value, String> {
 /// `GET intents`: the work, newest first, with the jobs of the intents listed.
 /// `conversation=ID` keeps one lead's intents, `project=ID` keeps one project, `lanes=1` only task lanes
 /// (same rule as each intent's derived `lane` field),
+/// `active=1` requires an active job, `order=latest_job` sorts by the newest job,
 /// `limit=N` (1..=500) caps the count. `dispatch_id=ID` recovers one submission by its key.
 fn work_list(state: &State, node: Option<&str>, call: &Call, client: &access::Client) -> Reply {
     let db = state.store.db();
@@ -296,7 +329,7 @@ fn work_list(state: &State, node: Option<&str>, call: &Call, client: &access::Cl
             Err(no) => return no.reply(),
         },
     };
-    let intents = match records::list_intents(
+    let intents = match records::list_intents_for_jobs(
         &db,
         node,
         call.query("conversation"),
@@ -304,6 +337,8 @@ fn work_list(state: &State, node: Option<&str>, call: &Call, client: &access::Cl
         project,
         limit,
         Some(client),
+        call.query("active") == Some("1"),
+        call.query("order") == Some("latest_job"),
     ) {
         Ok(rows) => rows,
         Err(e) => return internal(&e),
@@ -436,8 +471,39 @@ fn upload(state: &State, call: &Call, sha: &str, client: &access::Client) -> Rep
     }
 }
 
+fn rotate_node_token(state: &State, name: &str, call: &Call) -> Reply {
+    let immediate = if call.body.is_empty() {
+        Some(false)
+    } else {
+        serde_json::from_slice::<serde_json::Map<String, Value>>(&call.body)
+            .ok()
+            .and_then(|body| body.get("immediate").map_or(Some(false), Value::as_bool))
+    };
+    let Some(immediate) = immediate else {
+        return refusal(
+            400,
+            "bad_request",
+            "expected a JSON object with an optional boolean immediate field",
+            Value::Null,
+        );
+    };
+    match access::rotate_node(&state.store, name, immediate) {
+        Ok(Some(token)) => crate::members::enrollment_reply(
+            200,
+            &json!({"node": name, "token": token, "installation": state.store.installation}),
+        ),
+        Ok(None) => refusal(
+            404,
+            "not_found",
+            &format!("no live node named {name}"),
+            Value::Null,
+        ),
+        Err(error) => internal(&error),
+    }
+}
+
 pub(crate) fn not_found() -> Reply {
-    refusal(404, "not_found", "no such route or record", Value::Null)
+    refusal(404, "not_found", "no such record", Value::Null)
 }
 
 fn me_answer(client: &access::Client) -> Value {
@@ -466,10 +532,15 @@ fn me_answer(client: &access::Client) -> Value {
 }
 
 pub(crate) fn pair_request(state: &State, call: &Call, source: std::net::IpAddr) -> Reply {
-    if let Some(Ok(Some(client))) = call.bearer().map(|t| access::client(&state.store, t))
-        && client.kind == Kind::Lead
+    match call
+        .bearer()
+        .map(|t| access::client_from_peer(&state.store, t, source))
     {
-        return crate::lead::denied();
+        Some(Ok(Some(client))) if client.kind == Kind::Lead => return crate::lead::denied(),
+        Some(Err(error @ access::ClientAuthError::LocalCredentialRequiresLoopback)) => {
+            return auth_error(error);
+        }
+        _ => {}
     }
 
     let body: Value = serde_json::from_slice(&call.body).unwrap_or(Value::Null);
@@ -480,6 +551,7 @@ pub(crate) fn pair_request(state: &State, call: &Call, source: std::net::IpAddr)
             crate::members::enrollment_reply(
                 200,
                 &json!({"credential_id": id, "name": name, "token": token,
+                    "installation": state.store.installation,
                     "member":{"id":member.scope.member_id,"display_name":member.display_name},
                     "role":member.scope.role}),
             )
@@ -536,7 +608,7 @@ fn step5(
                 .map(Option::unwrap_or_default)
                 .map_err(|e| e.to_string())
         }
-        _ => return not_found(),
+        _ => return crate::server::unknown_route(),
     };
     match found {
         Ok(Value::Null) => not_found(),

@@ -32,7 +32,7 @@ class DirectorClient
      * POST /api/v1/pair: exchange a one-time code for this device's token. Needs no credential. A Director with teams
      * also names the member and role; `me` is read after saving the token either way.
      *
-     * @return array{credential_id: string, name: string, token: string}
+     * @return array{credential_id: string, name: string, token: string, installation: string}
      */
     public static function pair(string $url, string $code, int $timeout = 15): array
     {
@@ -44,7 +44,7 @@ class DirectorClient
      * device's token (the same shape as pairing). Needs no credential. A used, expired or revoked code is 403
      * `invite_refused`; too many tries are 429 with Retry-After.
      *
-     * @return array{credential_id: string, name: string, token: string}
+     * @return array{credential_id: string, name: string, token: string, installation: string}
      */
     public static function acceptInvite(string $url, string $code, string $name, int $timeout = 15): array
     {
@@ -55,7 +55,7 @@ class DirectorClient
      * An anonymous exchange of a one-time code for a device token. The code travels only in the body.
      *
      * @param  array<string, string>  $body
-     * @return array{credential_id: string, name: string, token: string}
+     * @return array{credential_id: string, name: string, token: string, installation: string}
      */
     private static function enroll(string $url, string $path, array $body, int $status, int $timeout): array
     {
@@ -67,11 +67,13 @@ class DirectorClient
 
         $decoded = self::decode($response);
 
-        if ($response->status() !== $status || ! is_string($decoded['token'] ?? null) || ! is_string($decoded['credential_id'] ?? null)) {
+        if ($response->status() !== $status || ! is_string($decoded['token'] ?? null) || ! is_string($decoded['credential_id'] ?? null)
+            || ! is_string($decoded['installation'] ?? null)) {
             throw self::refusal($response, $decoded);
         }
 
-        return ['credential_id' => $decoded['credential_id'], 'name' => Json::string($decoded['name'] ?? null), 'token' => $decoded['token']];
+        return ['credential_id' => $decoded['credential_id'], 'name' => Json::string($decoded['name'] ?? null), 'token' => $decoded['token'],
+            'installation' => $decoded['installation']];
     }
 
     /**

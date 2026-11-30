@@ -282,13 +282,45 @@ def committed_effect(run_dir, head, message, recover):
     raise ValueError("workspace HEAD changed while finishing the receipt")
 
 
+def lane_unchanged(ws, lane, base):
+    """Compare the tree commit_lane would record, without staging into the lane's index."""
+    git = partial(_lanes.lane_git, lane["main"], lane["lane"], ws)
+    try:
+        base_tree = git("rev-parse", "--verify", base + "^{tree}")
+        current_index = git("write-tree")
+        if base_tree.returncode or current_index.returncode:
+            return False
+        with tempfile.TemporaryDirectory(prefix="cs-lane-tree-") as tmp:
+            index = Path(tmp) / "index"
+            if git("read-tree", current_index.stdout.strip(), index=index).returncode:
+                return False
+            if git(*_lanes.LANE_ADD, index=index).returncode:
+                return False
+            tree = git("write-tree", index=index)
+            return tree.returncode == 0 and tree.stdout.strip() == base_tree.stdout.strip()
+    except _lanes.LaneError:
+        return False
+
+
+def last_words(reply):
+    """The reply's last lines on one line, short enough that the Director's 300-character detail keeps its end."""
+    text = " / ".join([line.strip() for line in redact(reply).splitlines() if line.strip()][-3:])
+    if not text:
+        return "the agent left no final message"
+    return "agent's last message: " + (text if len(text) <= 260 else "…" + text[-259:])
+
+
 def task(run_dir, ws, row, check, emit, run_op, code_root, native_stop,
-         lane, repo_view, paths, grant_paths, task_name, cleanup, *, recover=False):
+         lane, repo_view, paths, grant_paths, task_name, cleanup, *, recover=False, writes=False, writer_reply=None):
     run_id = run_dir.name
     chk = check()
     if chk.interruption and native_stop == "done":
         native_stop = chk.interruption
     cleanup()
+    # A writing agent that changed nothing did not do the work, whatever the check says of the untouched tree.
+    if native_stop == "done" and writes and lane and lane_unchanged(ws, lane, row["base_sha"]):
+        native_stop = "no_changes"
+        row["reason"] = last_words(writer_reply)
     publish_verdict = "pass" if chk.returncode == 0 and native_stop == "done" else "fail"
     evidence = publish(run_dir, ws, row, chk, publish_verdict, native_stop, run_op, code_root,
                        emit, lane=lane, recover=recover)
@@ -358,7 +390,8 @@ WORK_ORDER_ENV = (
 
 def execution_receipt(run_dir, ws, row, spec_id, task_ref, task_name, started, check_window,
                       mode, stop, verdict, extra, trace, lane, read_only, grant_paths,
-                      policy, caller, read_roots, protected, env_drop, memory_cap_mb, child_env, *, execution_id=None, deadline=None):
+                      policy, caller, read_roots, protected, env_drop, memory_cap_mb, child_env, *, execution_id=None, deadline=None,
+                      writes=False, writer_reply=None):
     row.update(extra or {})
     usage = {key: row[key] for key in (
         "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens",
@@ -372,8 +405,9 @@ def execution_receipt(run_dir, ws, row, spec_id, task_ref, task_name, started, c
         "stimulus": {"manifest": "stimulus/manifest.json", "sha256": row["stimulus_sha"]},
         "workspace": str(ws), "usage": usage, "row": row,
         "finish": {"mode": mode, "verdict": verdict, "lane": lane, "read_only": read_only,
-                   "grant_paths": grant_paths, "check_window": check_window, "memory_cap_mb": memory_cap_mb,
-                   **({"deadline": deadline} if deadline is not None else {})},
+                   "grant_paths": grant_paths, "check_window": check_window, "memory_cap_mb": memory_cap_mb, "writes": writes,
+                   **({"deadline": deadline} if deadline is not None else {}),
+                   **({"writer_reply": writer_reply} if writer_reply is not None else {})},
         "sandbox": {"policy": "policy/sandbox.json",
                     "policy_sha256": sha256(policy) if policy.is_file() else None,
                     "caller": caller, "read_roots": [str(path) for path in read_roots],
@@ -552,7 +586,9 @@ def finish_receipt(code_root, run_dir, receipt):
                          settings["grant_paths"], receipt["task_name"])
             else:
                 task(run_dir, ws, row, check, conclude, run_op, code_root, stop, lane,
-                     settings["read_only"], paths, settings["grant_paths"], receipt["task_name"], lambda: None, recover=True)
+                     settings["read_only"], paths, settings["grant_paths"], receipt["task_name"], lambda: None, recover=True,
+                     writes=settings.get("writes", settings.get("writer_reply") is not None),
+                     writer_reply=settings.get("writer_reply"))
         except Finished as done:
             if settings["read_only"]:
                 for root in map(Path, sandbox["read_roots"]):

@@ -7,8 +7,8 @@ use Livewire\Livewire;
 
 /*
  * Fields the Director is adding (per-record actions, approval kind on attention, display names and the member
- * directory, role lists on me, paused_reason, a pairing link): each is read when present, and the page falls back
- * to its own rules when absent (the other tests cover that).
+ * directory, role lists on me, paused_reason, a pairing link): each is read when present. A record without its
+ * `actions` shows no control (the other tests cover that).
  */
 
 beforeEach(fn () => connectClientWeb());
@@ -25,17 +25,19 @@ it('lets an approval\'s own decide action show or hide Approve and Deny', functi
     $decide ? $page->assertSeeHtml('data-test="approve-action"') : $page->assertDontSeeHtml('data-test="approve-action"');
 })->with([['member', true], ['owner', false]]);
 
-it('offers the roles me says this device can invite and assign', function () {
+it('offers the roles me says this device can invite, and the roles each member row says it can be given', function () {
     meOnDirector([...meAs('admin'), 'invitable_roles' => ['viewer'], 'assignable_roles' => ['member', 'viewer', 'admin']]);
     Http::fake([
-        director('members') => Http::response(['members' => []]),
+        director('members') => Http::response(['members' => [
+            ['id' => 'mem_sam', 'display_name' => 'Sam', 'role' => 'member', 'status' => 'active', 'actions' => ['set_role' => true], 'assignable_roles' => ['member', 'viewer']],
+        ]]),
         director('invites') => Http::response(['invites' => []]),
     ]);
 
     $page = Livewire::test('pages::client.members');
 
-    expect($page->instance()->roles(true))->toBe(['viewer'])
-        ->and($page->instance()->roles())->toBe(['member', 'viewer', 'admin']);
+    expect($page->instance()->roles())->toBe(['viewer'])
+        ->and($page->instance()->rolesFor('mem_sam'))->toBe(['viewer']);
 });
 
 it('shows a schedule\'s paused_reason without guessing from the member list', function () {
@@ -63,7 +65,7 @@ it('shows the recovery pairing link the Director writes from the address this de
     Http::fake([
         'http://127.0.0.1:8780/api/v1/client/pairings' => Http::response(['code' => 'PAIR-1', 'name' => 'ipad', 'expires_at' => '2026-11-27T10:10:00Z', 'member_id' => 'mem_sam',
             'link' => 'contextstack://pair?url=http%3A%2F%2F192.0.2.7%3A8780&code=PAIR-1']),
-        'http://127.0.0.1:8780/api/v1/client/members' => Http::response(['members' => [['id' => 'mem_sam', 'display_name' => 'Sam', 'role' => 'member', 'status' => 'active']]]),
+        'http://127.0.0.1:8780/api/v1/client/members' => Http::response(['members' => [['id' => 'mem_sam', 'display_name' => 'Sam', 'role' => 'member', 'status' => 'active', 'actions' => ['recovery_codes' => true]]]]),
         'http://127.0.0.1:8780/api/v1/client/invites' => Http::response(['invites' => []]),
     ]);
 

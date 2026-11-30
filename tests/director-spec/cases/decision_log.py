@@ -23,6 +23,10 @@ CONTENT = {
 }
 
 
+
+def snapshot(entry):
+    return {key: value for key, value in entry.items() if key != "actions"}
+
 def post(client, path, body, key=None):
     return client.call("POST", path, body=body, key=key or new_key())
 
@@ -59,7 +63,7 @@ def _(ctx):
                "paired device reads shared ownership record", read)
     rev = post(paired, route + "/revise", {"revision": first["revision"], "why": "Revise the wording."})
     current = rev.json["entry"]
-    ctx.expect(rev.status == 200 and rev.json["revisions"] == [first] and current["why"] == "Revise the wording."
+    ctx.expect(rev.status == 200 and rev.json["revisions"] == [snapshot(first)] and current["why"] == "Revise the wording."
                and current["alternatives"] == first["alternatives"] and current["updated_by"] != first["created_by"],
                "partial revision preserves original fields and previous version", rev)
     refused(ctx, post(o, route + "/revise", {"revision": first["revision"], "why": "stale"}),
@@ -79,14 +83,14 @@ def _(ctx):
             404, "not_found", "replacement belongs to the same project")
     sup = post(o, route + "/supersede", {"revision": current["revision"], "superseded_by": replacement_id})
     ctx.expect(sup.status == 200 and sup.json["entry"]["superseded_by"] == replacement_id
-               and sup.json["entry"]["status"] == "superseded" and sup.json["revisions"] == [first, current],
+               and sup.json["entry"]["status"] == "superseded" and sup.json["revisions"] == [snapshot(first), snapshot(current)],
                "supersession retains history and links the replacement", sup)
     retired = post(o, path + "/" + replacement_id + "/retire", {"revision": replacement["revision"]})
     ctx.expect(retired.status == 200 and retired.json["entry"]["status"] == "retired", "retire an obsolete entry", retired)
     for status, num in (("superseded", "D1"), ("retired", "D2")):
         filtered = o.call("GET", path + "?status=" + status)
         ctx.expect([e["number"] for e in filtered.json["entries"]] == [num], "filter by " + status, filtered)
-    refused(ctx, o.call("DELETE", route), 404, "not_found", "no hard delete")
+    refused(ctx, o.call("DELETE", route), 404, "unknown_route", "no hard delete")
     ctx.expect(o.call("GET", route).json == sup.json, "terminal entry is still readable")
 
 

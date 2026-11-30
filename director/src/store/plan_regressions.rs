@@ -67,20 +67,6 @@ const CASES: &[PlanCase<'_>] = &[
         &["sqlite_autoindex_credentials_2 (token_hash=?)"],
     ),
     (
-        include_str!("../ui_auth.rs"),
-        "SELECT id FROM credentials",
-        "kind = 'local'",
-        "",
-        &["credentials_org_member (org_id=? AND member_id=?)"],
-    ),
-    (
-        include_str!("../ui_auth.rs"),
-        "SELECT id, member_id FROM ui_sessions",
-        "token_hash = ?1",
-        "",
-        &["sqlite_autoindex_ui_sessions_1 (token_hash=?)"],
-    ),
-    (
         include_str!("../access.rs"),
         "SELECT display_name, role, status FROM members",
         "id = ?1",

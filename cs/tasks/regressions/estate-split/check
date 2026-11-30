@@ -9,7 +9,7 @@ state under its own root) runs director jobs through the real tick, the configur
   hold      director down at send: envelope and job_terminal stay in the outbox, workspace kept
   deliver   director back: acked, run restored, the node's row appended byte for byte, workspace pruned
   again     a re-sent acked envelope gets the same ack and no second row
-  restart   tick killed mid-run: the next tick closes it node_restart, spools it, never re-runs it
+  restart   worker killed mid-run: the next tick closes it node_restart, spools it, never re-runs it
   accepted  a job accepted by job-pull alone survives to the next tick and runs exactly once
   tamper    an object that does not hash to its name: the job is neither materialised nor accepted
   grant     a job carrying a grant for this node runs with that copy frozen; an expired one is closed
@@ -36,6 +36,7 @@ from _fake_director import FakeDirector  # noqa: E402
 from _fake_gateway import FakeGateway  # noqa: E402
 sys.path.append(str(CODE_ROOT / "ops/bin"))
 from _runner import built_runner  # noqa: E402 the default Rust runner unless $CS_RUNNER_BIN
+from _estate_io import pid_live  # noqa: E402
 
 FAILED = []
 TOKEN = "fixture-node-token-" + "x" * 24
@@ -159,8 +160,8 @@ def main():
                "CSGATEWAY_ENDPOINT": gateway.endpoint, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
                "CS_RUNNER_BIN": str(built_runner(CODE_ROOT))}
 
-        def op(name, payload=None, **kw):
-            r = subprocess.run([sys.executable, str(node / "ops/bin" / name)], input=json.dumps(payload or {}),
+        def op(name, payload=None, args=(), **kw):
+            r = subprocess.run([sys.executable, str(node / "ops/bin" / name), *args], input=json.dumps(payload or {}),
                                text=True, capture_output=True, cwd=str(node), env=env, timeout=180, **kw)
             try:
                 return r.returncode, json.loads(r.stdout.strip().splitlines()[-1]), r.stderr
@@ -176,9 +177,24 @@ def main():
         expect(director.jobs["jobA"]["state"] == "offered" and not (state / "jobs").exists(), "offline: the job is still offered")
 
         director.down = False
-        real_receive = director.receive
-        director.receive = lambda env_, row: {"status": "rejected", "error": "held"}  # reachable, but no ack yet
-        rc, out, err = op("tick")
+        real_handle = director.handle
+
+        def hold_envelopes(method, path, raw):
+            if method == "POST" and path == "envelopes":
+                return 503, {"error": "held"}, "application/json"
+            return real_handle(method, path, raw)
+
+        director.handle = hold_envelopes
+        rc, out, err = op("tick", args=("--dispatch",))
+        log = state / "jobs/jobA/node.log"
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if log.is_file() and any('"id": "jobA"' in line and '"spool":' in line
+                                     for line in log.read_text().splitlines()):
+                break
+            time.sleep(0.05)
+        else:
+            raise TimeoutError("jobA worker did not finish")
         rows = [r for r in shelf(dispatch) if r.get("director_job") == "jobA"]
         term = [r for r in rows if r.get("state") in ("done", "error")]
         expect(rc == 0 and term and term[-1]["state"] == "done" and term[-1].get("verdict") == "pass",
@@ -199,7 +215,7 @@ def main():
         expect(pending == sorted([run_id + ".json", "job_jobA.json"]) and ws.is_dir(),
                "hold: no ack, so the run envelope and job_terminal wait in the outbox and the workspace stays", pending)
 
-        director.receive = real_receive
+        director.handle = real_handle
         director.down = True
         rc, out, _ = op("spool-send")
         expect(rc == 0 and out.get("sent") == 0 and out.get("pending") == 2, "hold: director down at send, still pending", out)
@@ -224,11 +240,14 @@ def main():
                "again: the same ack, no second row", out)
 
         director.offer("jobB", job_files("bravo"))
-        proc = subprocess.Popen([sys.executable, str(node / "ops/bin/tick")], cwd=str(node), env=env, text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        rc, out, err = op("tick", args=("--dispatch",))
+        running = next(r for r in shelf(dispatch) if r.get("director_job") == "jobB" and r.get("state") == "running")
+        pid = running["pid"]
         arrived = gateway.wait_requests(2, 60)
-        os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait()
+        os.killpg(pid, signal.SIGKILL)
+        deadline = time.monotonic() + 5
+        while pid_live(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
         expect(arrived, "restart: job B reached the gateway before the kill")
         rc, out, err = op("tick")
         b_rows = [r for r in shelf(dispatch) if r.get("director_job") == "jobB"]

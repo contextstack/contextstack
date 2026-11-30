@@ -27,7 +27,7 @@ CS_SRC = HERE.parents[2]
 OPS = CS_SRC / "ops/bin"
 USAGE = CS_SRC / "tasks/regressions/agent-usage/fixtures"
 TOKENS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "reasoning_tokens")
-COPY = ("_dispatch.py", "_muse_adapter.py", "_lifecycle_evidence.py", "_estate_io.py", "_roots.py", "_executor.py", "_machine_finish.py", "_check_grader.py", "_toolchains.py", "_lanes.py", "_lane_policy.py", "_job_memory.py", "_proc.py", "_job_identity.py", "_job_darwin.py", "_job_linux.py", "_vitals.py", "_muse.py", "_est.py", "_yaml.py",
+COPY = ("_dispatch.py", "_muse_adapter.py", "_lifecycle_evidence.py", "_estate_io.py", "_roots.py", "_executor.py", "_machine_finish.py", "_check_grader.py", "_toolchains.py", "_lanes.py", "_lane_policy.py", "_land_prefetch.py", "_job_memory.py", "_proc.py", "_job_identity.py", "_job_darwin.py", "_job_linux.py", "_vitals.py", "_muse.py", "_est.py", "_yaml.py",
         "_grant.py", "_workspace_setup.py", "_frozen_inputs.py", "_harvest_git.py", "_setup_workspace.py", "_agent_stream.py", "_job_reason.py", "_cli_native.py", "_harness_usage.py", "_provider_limits.py", "_stuck.py",
         "_run_record.py", "_env_policy.py", "_errors.py", "capture-stimulus", "publish-evidence", "harvest",
         "finalize-run")
@@ -35,6 +35,9 @@ FAKE = """#!/usr/bin/env python3
 import os, sys, time
 open("agent.pid", "w").write(str(os.getpid()))
 lines = open(%(fixture)r, encoding="utf-8").read().splitlines()
+if %(silent)s:
+    while not os.path.exists(%(gate)r):
+        time.sleep(0.05)
 for i, line in enumerate(lines):
     print(line, flush=True)
     if i == %(gate_at)d:
@@ -65,7 +68,7 @@ def ev(seq, delta=None, discard=False, turn=1):
 
 
 class ContextStack:
-    def __init__(self, root, name, binary, args, fixture_lines, gate_at=0, code=0, state=False):
+    def __init__(self, root, name, binary, args, fixture_lines, gate_at=0, code=0, state=False, *, silent=False):
         self.root, self.code_root = root, root / name
         self.state = root / (name + "-state") if state else self.code_root / "ledger"
         self.state.mkdir(parents=True, exist_ok=True)
@@ -80,7 +83,8 @@ class ContextStack:
         fixture = root / (name + ".fixture")
         fixture.write_text("\n".join(fixture_lines) + "\n", encoding="utf-8")
         exe = fake / binary
-        exe.write_text(FAKE % {"fixture": str(fixture), "gate": str(self.gate), "gate_at": gate_at, "code": code})
+        exe.write_text(FAKE % {"fixture": str(fixture), "gate": str(self.gate), "gate_at": gate_at,
+                               "code": code, "silent": silent})
         exe.chmod(0o755)
         (ops / "executor-templates.json").write_text(json.dumps({"fake": {
             "binary": str(exe), "args": args, "cost_class": "subscription", "cost_usd": 0, "cost_per_1k": 0.01,
@@ -109,9 +113,11 @@ class ContextStack:
         return [re.sub(r'"at":"[^"]+",|,"timestamp_source":"[^"]+"', "", line)
                 for line in (d / "events.jsonl").read_text(encoding="utf-8").splitlines()]
 
-    def owned(self):
+    def owned(self, *, announce_at_reservation=False):
         """Hold stdin open while the execution-only gateway child runs."""
-        _, env = reserve(self.code_root, self.env, json.loads(self.order))
+        run, env = reserve(self.code_root, self.env, json.loads(self.order))
+        if announce_at_reservation:
+            (run / ".dispatch-job").write_text(env["CS_JOB_ID"], encoding="utf-8")
         proc = subprocess.Popen([sys.executable, str(self.code_root / "ops/bin/_executor.py"),
                                  "--gateway-owned", "--execution-only"],
                                 cwd=self.code_root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -208,21 +214,67 @@ with scratch_dir(prefix="executor-streaming-") as raw:
     from _node_events import live_runs, send as send_events
 
     class Director:
-        protocol, calls = 2, []
+        protocol = 2
+
+        def __init__(self):
+            self.calls = []
+            self.jobs = {}
+            self.confirmed = {}
 
         def call(self, method, path, body):
             self.calls.append((method, path, body))
-            return {"confirmed": max(e["seq"] for e in body["events"])}
+            run_id = path.split("/")[1]
+            self.jobs[body["job_id"]] = {"live_run_id": run_id}
+            confirmed = max([self.confirmed.get(run_id, 0), *(e["seq"] for e in body["events"])])
+            self.confirmed[run_id] = confirmed
+            return {"confirmed": confirmed}
+
+    silent = ContextStack(root, "silent", "claude",
+                          ["--print", "--output-format", "stream-json", "--verbose", "{{prompt}}"],
+                          claude, gate_at=-1, state=True, silent=True)
+    silent.env["CS_JOB_ID"] = "job-silent"
+    (silent.state / "dispatch.jsonl").write_text(json.dumps({
+        "id": "job-silent", "director_job": "job-silent", "state": "running",
+    }) + "\n")
+    silent_director = Director()
+    started_silent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    claimed = time.monotonic()
+    silent_proc, silent_reader = silent.owned(announce_at_reservation=True)
+
+    def announce_silent():
+        active = [{"job_id": "job-silent", "state": "running", "started_at": started_silent}]
+        for run, job in live_runs(silent.state, active).values():
+            send_events(silent_director, silent.state, run, job)
+        return silent_director.jobs.get("job-silent")
+
+    wait(announce_silent, "silent run registration", limit=2)
+    assert time.monotonic() - claimed < 2, "registration took too long after claim"
+    live_id = silent_director.jobs["job-silent"]["live_run_id"]
+    assert live_id == silent.run_dir().name
+    announce_silent()
+    assert silent_director.calls == [("POST", f"runs/{live_id}/events",
+                                      {"job_id": "job-silent", "events": []})]
+    wait(lambda: (silent.run_dir() / "workspace/agent.pid").is_file(), "the silent agent to start")
+    assert silent_proc.poll() is None and not silent.events() and not silent.lines
+    silent.gate.touch()
+    assert silent_proc.wait(timeout(60)) == 0, silent_proc.stderr.read().decode()
+    silent_proc.stdin.close()
+    silent_reader.join(timeout(10))
+    result = silent.finish()
+    assert result.returncode == 0, result.stderr
+    assert silent.row()["transcript"] == f"ledger/runs/{live_id}"
+
     found = live_runs(code_root.state, [{"job_id": "job-live", "state": "running", "started_at": started}])
     assert found == {code_root.run_dir().name: (code_root.run_dir(), "job-live")}, (started, sorted(found), code_root.run_dir())
-    assert send_events(Director(), code_root.state, code_root.run_dir(), "job-live") is False  # still running: not done
+    director = Director()
+    assert send_events(director, code_root.state, code_root.run_dir(), "job-live") is False  # still running: not done
     at = jsonl(code_root.run_dir() / "events.jsonl")[0]["at"]
     first_trace = jsonl(code_root.run_dir() / "trace.jsonl")
     assert len(first_trace) == 2 and all(span["kind"] == "cli_event" for span in first_trace)
     assert first_trace[1]["start"] == at
-    assert Director.calls == [("POST", "runs/%s/events" % code_root.run_dir().name, {"job_id": "job-live", "events": [
+    assert director.calls == [("POST", "runs/%s/events" % code_root.run_dir().name, {"job_id": "job-live", "events": [
         {"seq": 1, "kind": "delta", "partial": True, "at": at, "timestamp_source": "adapter_receive",
-         "payload": {"text": "Hello ", "turn": 1}}]})], Director.calls
+         "payload": {"text": "Hello ", "turn": 1}}]})], director.calls
     assert [json.loads(x) for x in code_root.lines] == [json.loads(x) for x in claude[:2]], code_root.lines
     code_root.gate.touch()
     proc.wait(timeout(60))  # stdin stays open until the child exits, as the gateway holds it; EOF would mean cancel

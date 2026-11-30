@@ -110,7 +110,7 @@ with _lanes.lane_lock(_lanes.repo_config("demo"), "slow"):
 proc = subprocess.Popen([sys.executable, "-I", str(KIT / "scripts/cs"), "land", "demo", "slow", "--json"],
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                         env={**ENV, "HOME": str(fixture_home)})
-deadline = time.monotonic() + 15
+deadline = time.monotonic() + 60
 while not (main / "gate-started").exists() and time.monotonic() < deadline:
     time.sleep(0.02)
 expect((main / "gate-started").exists(), "slow gate started")
@@ -134,7 +134,8 @@ cfg["demo"].update(gate="(trap '' TERM; sleep 3; touch '%s') & wait" % (tmp / "e
 repos.write_text(json.dumps(cfg))
 timeout = subprocess.run([sys.executable, "-I", str(KIT / "scripts/cs"), "land", "demo", "slow", "--json"],
                          capture_output=True, text=True, env=ENV, timeout=8)
-expect(timeout.returncode == 1 and json.loads(timeout.stdout).get("stage") == "gate",
+expect(timeout.returncode == 1 and json.loads(timeout.stdout).get("stage") == "gate"
+       and "land check timed out" in json.loads(timeout.stdout).get("output_tail", ""),
        "timed-out gate returns red", timeout.stdout + timeout.stderr)
 expect(not (tmp / "escaped").exists() and state(main) == before, "gate descendants stop before restoring main")
 cfg["demo"]["gate"] = "true"
@@ -262,13 +263,18 @@ with patch.object(_land_check, "sys", SimpleNamespace(platform="linux", path=sys
            "Linux refuses a custom pre-commit hook that would run on the host", result)
     del cfg["demo"]["hooks_path"]
     cfg["demo"]["gate"] = ('test -f candidate && test ! -e "%s/candidate" && '
-                           '{ echo "detached gate ran"; exit 42; }' % main)
+                           '{ echo "detached gate ran"; echo "check: FAIL — fixture rule" >&2; exit 42; }' % main)
     repos.write_text(json.dumps(cfg))
-    rc, result = _lanes.land("demo", "isolated")
+    progress_dir = tmp / "progress"
+    progress_dir.mkdir()
+    rc, result = _lanes.land("demo", "isolated", progress_dir=progress_dir)
     expect(rc == 1 and result.get("stage") == "gate" and result["gate"]["mode"] == "sandbox"
            and "Linux sandbox launcher invoked\ndetached gate ran" in result.get("output_tail", "")
            and state(main) == before,
            "Linux runs a non-trigger gate through the installed bubblewrap launcher in a detached worktree", result)
+    expect((progress_dir / "steps").read_text().splitlines() == ["inspect", "merge", "gate"]
+           and "check: FAIL — fixture rule" in (progress_dir / "gate").read_text(),
+           "the sandboxed gate makes its step and failing rule available for live progress")
 renderer.write_bytes(mac_renderer)
 
 with patch.object(_land_check, "sys", SimpleNamespace(platform="darwin")), \

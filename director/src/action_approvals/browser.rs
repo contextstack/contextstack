@@ -247,7 +247,7 @@ pub(super) fn clear(
                     params![job, now],
                 )?;
                 touch(&tx, Record::Job, job)?;
-                crate::control::settle_on_terminal(&tx, job)?;
+                crate::control::settle_on_terminal(&tx, job, false)?;
             }
             touch(&tx, Record::ActionApproval, id)?;
             super::touch_conversations(&tx, id)?;
@@ -327,7 +327,7 @@ pub(super) fn expire_jobs(db: &ScopedConnection) -> rusqlite::Result<()> {
     .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in ids {
         touch(&tx, Record::Job, &id)?;
-        crate::control::settle_on_terminal(&tx, &id)?;
+        crate::control::settle_on_terminal(&tx, &id, false)?;
     }
     tx.commit()
 }
@@ -352,7 +352,7 @@ pub(super) fn finish_job(db: &ScopedConnection, id: &str, outcome: &str) -> rusq
             params![job, state, crate::util::now_utc(), stop],
         )?;
         touch(db, Record::Job, &job)?;
-        crate::control::settle_on_terminal(db, &job)?;
+        crate::control::settle_on_terminal(db, &job, false)?;
     }
     Ok(())
 }

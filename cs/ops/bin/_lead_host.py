@@ -61,10 +61,6 @@ def session_credential_path(state: Path, conversation_id: str) -> Path:
     return session_dir(state, conversation_id) / CRED_NAME
 
 
-def owner_credential_path(state: Path) -> Path:
-    return state / "director" / "local-credential"
-
-
 def migrate_legacy_lead_config(config_root: Path, state: Path) -> None:
     """Move config/hosted-lead.json and config/lead-credential into per-conversation storage."""
     meta_path = config_root / "hosted-lead.json"
@@ -116,6 +112,8 @@ def conversation_meta(config_root: Path, state: Path, conversation_id: str) -> d
             legacy_meta = {}
         if legacy_meta.get("conversation_id") == conversation_id and legacy_meta.get("director"):
             return legacy_meta
+    if session_credential_path(state, conversation_id).is_file():
+        return {}
     for path in (config_root / "policy/spool.json", config_root / "install.json"):
         try:
             config = json.loads(path.read_text(encoding="utf-8"))
@@ -150,13 +148,14 @@ def _director_receiver(config_root: Path, meta: dict) -> dict:
             continue
         if path.name == "spool.json":
             receiver = config.get("receiver")
+            if isinstance(receiver, dict) and receiver.get("kind") == "director":
+                break
         elif config.get("director"):
             receiver = {"kind": "director", "url": config["director"], "node": config.get("node"), "token_env": "CONTEXTSTACK_NODE_TOKEN"}
     if not isinstance(receiver, dict) or receiver.get("kind") != "director":
         return {}
-    if meta.get("director"):
-        receiver = dict(receiver)
-        receiver["url"] = meta["director"]
+    if meta.get("director") and meta["director"].rstrip("/") != str(receiver.get("url") or "").rstrip("/"):
+        return {}
     if meta.get("node"):
         receiver = dict(receiver)
         receiver["node"] = meta["node"]
@@ -227,7 +226,7 @@ def director_client_for_host(host: "ConversationHost") -> "DirectorClient":
     from _lead_wake import DirectorClient
 
     meta = host.conversation_meta()
-    url = str(meta.get("director") or os.environ.get("LEAD_WAKE_DIRECTOR_URL", "")).strip()
+    url = str(meta.get("director") or "").strip()
     if not url:
         fail("no Director URL for this conversation")
 
@@ -252,16 +251,16 @@ def ensure_lead_ready(conversation_id: str, config_root: Path, state: Path, mode
     director = str(meta.get("director") or "").strip()
     if not director:
         fail("no Director URL for conversation %s" % conversation_id)
-    owner_path = owner_credential_path(state)
     cred_path = session_credential_path(state, conversation_id)
     scripts = HERE.parents[1] / "scripts"
     if str(scripts) not in sys.path:
         sys.path.insert(0, str(scripts))
     import cs_lead
     if not cred_path.is_file():
-        if not owner_path.is_file():
-            fail("cannot host a new lead without the owner credential on this machine")
-        owner = cs_lead.OwnerClient(director, owner_path)
+        try:
+            owner = cs_lead.configured_owner(config_root.parent, director, config=config_root, state=state)
+        except cs_lead.LeadError as error:
+            fail(str(error))
         # Mint only for a conversation the Director marks as a hosted lead (or the legacy single lead,
         # which predates the marker); a turn job's spec id alone is not enough.
         from urllib.parse import quote

@@ -36,16 +36,21 @@ Run by scripts/node-install under a release's own interpreter; a person types `n
   written (--skip-link NAME).
 
   activate ID [--estate NAME] [--node NAME] [--director URL] [--token-env VAR] [--runner go|rust]
-              [--serve-director-rs [--director-rs-listen ADDR]...] [--installation ID] [--director-token-from FILE|-]
+              [--serve-director-rs [--director-rs-listen ADDR]... | --no-serve-director-rs] [--installation ID] [--director-token-from FILE|-]
               [--serve-client-web HOST:PORT [--php PATH]]
               [--gateway go|rust] [--link-dir DIR] [--skip-link NAME]... [--adopt LABEL]...
               [--wait SECONDS] [--no-wait|--force] [--keep N] [--no-load]
       --estate writes config/ESTATE once (a director host: no receiver, no node plist); --node NAME is a fleet
       node of --director URL, its ESTATE NAME by convention. A Director host may be a node of its own Director.
-      --installation ID goes into the receiver (recorded). --director-token-from FILE (or - for stdin) takes the
-      token `director-rs node register NAME` printed: that JSON line as is (its installation and node are used and
-      checked), or the bare token; it is written to config/node.env (0600) as `export <token-env>=...`, never
-      recorded, printed or put on a command line.
+      --installation ID goes into the receiver (recorded). --director-token-from FILE (or - for stdin) takes
+      the JSON line from `cs-director node register NAME` or `cs-director node rotate NAME` and checks its
+      installation and node. It also accepts a bare token. The installer verifies it with the Director before writing to
+      config/node.env (0600) as `export <token-env>=...`.
+      If the Director and node share a host, rotate and feed the token directly to activation:
+        ~/.contextstack/current/bin/cs-director node rotate m4 |
+          ~/.contextstack/current/cs/scripts/node-release activate RELEASE_ID --node NODE --director URL --director-token-from -
+      Activation with a supplied token restarts the node listener, including on the same release.
+      The old token stays active until the node uses the replacement.
       --credentials off|file|keychain: the gateway's provider credential store, always written explicitly to
       CSGATEWAY_CREDENTIALS. Default off on a node, file on a director host; recorded.
       Lay out ROOT, point current at releases/ID, write links and agents, prune releases beyond the newest N
@@ -83,6 +88,9 @@ from pathlib import Path
 _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
+
+from cs_director import probe  # noqa: E402
+from cs_pair import _origin  # noqa: E402
 
 from _node_layout import (  # noqa: E402
     DEFAULTS, DIRECTOR_ENV, DrainRefused, INSTALLATION, KEPT_STATE, LARAVEL_KEYS, LINKS, RECORD, RELEASES, RETIRED_LINKS,
@@ -171,7 +179,8 @@ def rollback_failed_activation(before, rid, original, trial, load, snapshot, err
                                restart_held=False, hosted=False):
     """Restore the previous release and record a failed trial."""
     record = {"history": [], "failed_releases": [], "previous": None, **original}
-    if isinstance(error, SmokeFailed):
+    restore_service = before == rid and original.get("serve_director_rs") and trial.get("serve_director_rs") is False
+    if isinstance(error, SmokeFailed) and not restore_service:
         failed = sorted(set(record.get("failed_releases", [])) | {rid})
         record.update(failed_releases=failed, history=[h for h in record.get("history", []) if h not in failed])
         if record.get("previous") in failed:
@@ -183,10 +192,10 @@ def rollback_failed_activation(before, rid, original, trial, load, snapshot, err
         CURRENT.unlink(missing_ok=True)
         save_record(record)
         raise Refused(str(error)) from error
-    if before == rid:
+    if before == rid and not restore_service:
         save_record(record)
         raise Refused(str(error)) from error
-    if hosted and isinstance(error, SmokeFailed):
+    if hosted and isinstance(error, SmokeFailed) and before != rid:
         write_atomic(rollback_hold(), (rid + "\n").encode(), 0o600)
         save_record({**trial, "failed_releases": record["failed_releases"], "previous": before})
     try:
@@ -201,12 +210,13 @@ def restore_failed_trial(before, rid, trial, load, snapshot, error, restart_held
         try:
             if not complete(before):
                 raise Refused(f"previous release {before} is no longer complete")
-            if before in record.get("failed_releases", []):
+            if before != rid and before in record.get("failed_releases", []):
                 raise Refused(f"release {before} previously failed smoke")
             if current_id() != rid:
                 raise Refused("current changed since the trial started")
             if snapshot is None or (hosted and director_db_schema() == director_db_schema(snapshot)):
-                check_director_schema(before)
+                if record.get("serve_director_rs"):
+                    check_director_schema(before)
             else:
                 supported = director_supported_schema(before)
                 saved = director_db_schema(snapshot)
@@ -224,6 +234,8 @@ def restore_failed_trial(before, rid, trial, load, snapshot, error, restart_held
                 save_record({**trial, **{key: record.get(key) for key in ("failed_releases", "history", "previous")}})
             raise Refused(f"{error}; automatic rollback refused: {rollback_error}; "
                           f"current is {current_id()}") from error
+    if before == rid:
+        raise Refused(f"{error}; previous Director service restored") from error
     if hosted and isinstance(error, SmokeFailed):
         rollback_hold().unlink(missing_ok=True)
     raise Refused("%s; old release %s is back (failed release %s retained%s)"
@@ -239,7 +251,7 @@ def recheck_current(expected, rid):
     return before
 
 
-def smoke_warnings(smoke, record):
+def smoke_warnings(smoke, record, disabling_director=False):
     from cs_smoke import agent_for, default_agents
 
     ops = str(Path(_SCRIPTS).parent / "ops/bin")
@@ -262,6 +274,11 @@ def smoke_warnings(smoke, record):
     defaults = default_agents(record, AGENTS)
     failures = [{"name": c["name"], "reason": c.get("reason") or "failed"}
                 for c in result["checks"] if not c["ok"]]
+    if disabling_director:
+        # Turning off this machine's Director while the Director this node points at does not answer would
+        # leave no Director at all: that warning is a failure here, and the previous service is restored.
+        failures += [{"name": "services", "reason": c["warning"]} for c in result["checks"]
+                     if c["name"] == "services" and c.get("warning")]
     critical = [c for c in failures if c["name"] in ("services", "hosted-lead", record.get("default_model"))
                 or c["name"] in defaults or agent_for(c["name"], AGENTS) in defaults]
     if critical:
@@ -348,18 +365,12 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
     if rec.get("installation") and not INSTALLATION.fullmatch(str(rec["installation"])):
         raise Refused("--installation %r is not an installation ID (director-rs installation prints it)" % rec["installation"])
     token = None
-    if opts.get("director_token_from"):
+    token_source = opts.get("director_token_from")
+    if token_source:
         if not node:
             raise Refused("--director-token-from is for a node of a Director (--node NAME --director URL)")
-        token, inst, named = read_node_token(opts["director_token_from"])
-        if inst and opts.get("installation") and inst != opts["installation"]:
-            raise Refused("--installation %r differs from the installation the token was issued by (%r)" % (opts["installation"], inst))
-        here = rec.get("node") or ((CONFIG / "ESTATE").read_text(encoding="utf-8").strip() if (CONFIG / "ESTATE").is_file() else None)
-        if named and named != here:
-            raise Refused("the token was registered for node %r; this install is node %r" % (named, here))
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", rec["token_env"]):
             raise Refused("--token-env %r is not a variable name" % rec["token_env"])
-        rec["installation"] = inst or rec.get("installation")
     specs = agent_specs(rec, code, node=node, serve_rs=serve_rs, serve_cw=serve_cw)
     adopted = plan_agents([s.label for s in specs], opts.get("adopt") or [])
     backend = service_backend()
@@ -370,19 +381,70 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
         opts = {**opts, "bounded": True}
     activated = False
     snapshot = None
+    token_path = CONFIG / "node.env"
+    previous_token_file = None
+    previous_token = None
+    token_changed = False
+    listener_started = False
+
+    def restore_token_file(error):
+        nonlocal token_changed
+        if not token_changed:
+            return error
+        token_changed = False
+        if previous_token:
+            try:
+                old_url = _origin(original.get("director") or url, "--director")
+                installation = original.get("installation") or rec.get("installation")
+                check = probe(old_url, previous_token, installation)
+                if "last_seen_at" in check and listener_started:
+                    # The listener could promote the new token between the probe and rollback.
+                    unload_agent(LISTEN_LABEL, require_stopped=True)
+                    check = probe(old_url, previous_token, installation)
+            except (OSError, Refused, ValueError):
+                check = {}
+            if "last_seen_at" not in check:
+                reason = f"{error}; node credential stayed on the new token (previous token could not be verified)"
+                return SmokeFailed(reason, error.report) if isinstance(error, SmokeFailed) else Refused(reason)
+        if previous_token_file is None:
+            token_path.unlink(missing_ok=True)
+        else:
+            write_atomic(token_path, previous_token_file, 0o600)
+        return error
+
     try:
         with (nullcontext() if restart_held else restart_window(load, opts)) as drain:
             director_stopped = False
             try:
                 recheck_current(expected_before, rid)
-                check_director_schema(rid)
-                rec["link_dir"] = str(link_dir)
-                seed_config(rid, rec)
-                if serve_rs and not DIRECTOR_RS_DATA.exists():
-                    DIRECTOR_RS_DATA.mkdir(mode=0o700)
-                    DIRECTOR_RS_DATA.chmod(0o700)
-                env_seeded = seed_client_web(rid, rec) if serve_cw else None
-                token_changed = write_node_token(rec["token_env"], token) if token else None
+                if serve_rs:
+                    check_director_schema(rid)
+                if token_source:
+                    token, inst, named = read_node_token(token_source)
+                    if inst and opts.get("installation") and inst != opts["installation"]:
+                        raise Refused("--installation %r differs from the installation the token was issued by (%r)"
+                                      % (opts["installation"], inst))
+                    estate = CONFIG / "ESTATE"
+                    here = rec.get("node") or (estate.read_text(encoding="utf-8").strip() if estate.is_file() else None)
+                    if named and named != here:
+                        raise Refused("the token was registered for node %r; this install is node %r" % (named, here))
+                    rec["installation"] = inst or rec.get("installation")
+                    try:
+                        url = _origin(rec.get("director") or "", "--director")
+                    except ValueError as error:
+                        raise Refused(str(error)) from None
+                    # Only a replacement can strand a working node; a first registration has no current token to keep
+                    # (and its Director may not be answering yet during setup).
+                    existing = token_path.is_file() and re.search(
+                        r"(?m)^\s*(?:export\s+)?%s=" % re.escape(rec["token_env"]), token_path.read_text(encoding="utf-8"))
+                    if existing:
+                        check = probe(url, token, rec.get("installation"))
+                        # A Director that answers and does not accept the token: never replace a working one with it.
+                        # An unreachable Director only blocks a loaded switch; with --no-load nothing runs on the new
+                        # token until a later load (an offline install).
+                        if ((check.get("reachable") and "last_seen_at" not in check)
+                                or (not check.get("reachable") and load)):
+                            raise Refused("Director could not verify the replacement node token; current credential kept")
                 switched = rollback_record is not None or (expected_before is not None and expected_before != rid)
                 if load and serve_rs and expected_before != rid and rollback_record is None and DIRECTOR_DB.is_file():
                     if hosted and (CONFIG / "backup.json").is_file():
@@ -404,6 +466,22 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
                 before = recheck_current(expected_before, rid)
                 if deadline is not None and time.monotonic() >= float(deadline):
                     raise SwitchTimedOut("Release switch timed out before activation.")
+                rec["link_dir"] = str(link_dir)
+                seed_config(rid, rec)
+                if serve_rs and not DIRECTOR_RS_DATA.exists():
+                    DIRECTOR_RS_DATA.mkdir(mode=0o700)
+                    DIRECTOR_RS_DATA.chmod(0o700)
+                env_seeded = seed_client_web(rid, rec) if serve_cw else None
+                if token:
+                    previous_token_file = token_path.read_bytes() if token_path.is_file() else None
+                    if previous_token_file is not None:
+                        ops = str(Path(_SCRIPTS).parent / "ops/bin")
+                        if ops not in sys.path:
+                            sys.path.insert(0, ops)
+                        from _node_env import node_env
+
+                        previous_token = node_env(token_path).get(original.get("token_env") or rec["token_env"])
+                    token_changed = write_node_token(rec["token_env"], token)
                 switch_current(rid)
                 activated = True
                 models_changed = derive_models(rid)
@@ -417,11 +495,11 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
                         os.symlink(target, tmp)
                         os.replace(tmp, path)
                 wanted = {s.label: s for s in agent_specs(rec, code, node=is_node(), serve_rs=serve_rs, serve_cw=serve_cw)}
-                for label in (NODE_LABEL, LISTEN_LABEL):
+                for label in (NODE_LABEL, LISTEN_LABEL, DIRECTOR_RS_LABEL):
                     path = agent_path(label)
                     if label not in wanted and our_agent(path):
                         if load:
-                            unload_agent(label)
+                            unload_agent(label, require_stopped=label == DIRECTOR_RS_LABEL)
                         path.unlink()
                 report = {}
                 for label in adopted:
@@ -433,7 +511,8 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
                     path = agent_path(label)
                     changed = write_atomic(path, render_agent(svc))
                     restart = (switched or models_changed) if label == GATEWAY_LABEL else \
-                        switched and label in (DIRECTOR_RS_LABEL, LISTEN_LABEL, CLIENT_WEB_LABEL)
+                        (switched and label in (DIRECTOR_RS_LABEL, LISTEN_LABEL, CLIENT_WEB_LABEL)) or \
+                        (token is not None and label == LISTEN_LABEL)
                     report[label] = {"path": str(path), "changed": changed, "restart": restart}
                 if not load:
                     for label in report:
@@ -441,14 +520,17 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
                 else:
                     reload_units()
                     for label, info in report.items():
+                        if label == LISTEN_LABEL:
+                            listener_started = True
                         info["launchd"] = load_agent(label, Path(info["path"]), info["changed"], info["restart"])
             except Exception as error:
+                error = restore_token_file(error)
                 if not activated:
                     if director_stopped:
                         load_agent(DIRECTOR_RS_LABEL, agent_path(DIRECTOR_RS_LABEL), False, True)
-                    raise
+                    raise error
                 if rollback_record is not None:
-                    raise
+                    raise error
                 activated = False
                 rollback_failed_activation(before, rid, original, rec, load, snapshot, error,
                                            restart_held=True, hosted=hosted)
@@ -489,7 +571,9 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
                     raise SmokeFailed(reason + ": " + "; ".join(failures), result)
                 warnings = []
             else:
-                result, warnings = smoke_warnings(smoke, rec)
+                result, warnings = smoke_warnings(
+                    smoke, rec, disabling_director=bool(original.get("serve_director_rs"))
+                    and rec.get("serve_director_rs") is False)
             rec["failed_releases"] = [h for h in rec.get("failed_releases", []) if h != rid]
         failed = rec.get("failed_releases", [])
         history = [h for h in rec.get("history", []) if h != rid and h not in failed]
@@ -511,8 +595,9 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
             shutil.rmtree(RELEASES / h, ignore_errors=True)
         pruned_bundles = prune_bundles(opts.get("from_bundle"), bundle_dir)
     except Exception as error:
+        error = restore_token_file(error)
         if not activated or rollback_record is not None:
-            raise
+            raise error
         rollback_failed_activation(before, rid, original, rec, load, snapshot, error,
                                    hosted=hosted)
     if switched and rollback_hold().is_file() and rollback_hold().read_text().strip() != rid:
@@ -535,6 +620,9 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
     if warning:
         out["linger"] = warning
         print("node-install: %s" % warning, file=sys.stderr)
+    if load and opts.get("serve_director_rs") is False and (DIRECTOR_RS_DATA / "local-credential").is_file():
+        print("On this old host run cs director retire-local-owner, then revoke its credential on the new Director.",
+              file=sys.stderr)
     return out
 
 
@@ -618,15 +706,18 @@ def main():
     a.add_argument("--skip-link", action="append", default=[], choices=sorted(LINKS))
     a.add_argument("--adopt", action="append", default=[], choices=[GATEWAY_LABEL, NODE_LABEL, LISTEN_LABEL, DIRECTOR_RS_LABEL, CLIENT_WEB_LABEL])
     a.add_argument("--serve-director", nargs="?", const="", default=None, help=argparse.SUPPRESS)
-    a.add_argument("--serve-director-rs", action="store_const", const=True, default=None,
-                   help="serve the Rust Director (bin/director-rs) as a launchd or systemd user agent; recorded")
+    director_service = a.add_mutually_exclusive_group()
+    director_service.add_argument("--serve-director-rs", action="store_const", const=True, default=None,
+                                  help="serve the Rust Director (bin/cs-director) as a launchd or systemd user agent; recorded")
+    director_service.add_argument("--no-serve-director-rs", dest="serve_director_rs", action="store_const", const=False,
+                                  help="remove the Rust Director agent and keep its data; recorded")
     a.add_argument("--director-rs-listen", metavar="ADDR", action="append", default=[],
                    help="its listen address (repeatable; default 127.0.0.1:8780): loopback or Tailscale")
     a.add_argument("--serve-client-web", metavar="HOST:PORT",
                    help="serve client-web (php -S) as a launchd or systemd user agent: loopback or Tailscale only; recorded")
     a.add_argument("--php", metavar="PATH", help="the php client-web runs on (default: the login-shell PATH's); recorded")
     a.add_argument("--installation", metavar="ID", help="the Director's installation ID, for the node's receiver")
-    a.add_argument("--director-token-from", metavar="FILE", help="the node token (node register's JSON line, or bare; - for stdin)")
+    a.add_argument("--director-token-from", metavar="FILE", help="the node token (node register or rotate JSON line, or bare; - for stdin)")
     a.add_argument("--wait", type=int, metavar="SECONDS", help="drain active jobs for at most SECONDS before restart (default 1800)")
     a.add_argument("--no-wait", action="store_true", help="refuse with exit 2 when active jobs are present")
     a.add_argument("--force", action="store_true", help="restart even when active jobs are present")

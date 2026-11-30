@@ -1,6 +1,5 @@
 //! HTTP: listeners (plain or TLS), the transport and origin rules, and routing to the node API and
-//! the client API. Credentials are checked from the headers before the body is read; the loopback UI
-//! uses paired browser sessions.
+//! the client API. Credentials are checked from the headers before the body is read.
 
 use crate::access;
 use crate::settings::Settings;
@@ -22,8 +21,6 @@ use tokio_util::sync::CancellationToken;
 const MAX_BODY: usize = 256 * 1024 * 1024;
 /// Every route that is not an object upload or an envelope post.
 const NORMAL_BODY: usize = 1024 * 1024;
-/// The loopback UI sends small JSON. Kept tighter than [`NORMAL_BODY`].
-const UI_BODY: usize = 256 * 1024;
 /// How much of a refused request to read so a client that already sent a small body still gets the refusal.
 /// A declared length above this is not read: an unauthenticated multi-megabyte post must not be buffered.
 const REFUSED_BODY_MAX: usize = 256 * 1024;
@@ -50,7 +47,7 @@ pub struct Peer {
     pub ip: IpAddr,
     /// Whether the listener serves TLS.
     pub tls: bool,
-    /// The actual bound listener address (UI is confined to loopback listeners).
+    /// The actual bound listener address.
     pub local: std::net::SocketAddr,
 }
 
@@ -105,6 +102,10 @@ pub fn bytes(status: u16, content_type: &str, body: Bytes) -> Reply {
     r
 }
 
+pub(crate) fn unknown_route() -> Reply {
+    refusal(404, "unknown_route", "no such route", Value::Null)
+}
+
 /// A refusal: `{error, code, detail}` plus any extra fields (NODE-PROTOCOL.md §3).
 pub fn refusal(status: u16, code: &str, detail: &str, extra: Value) -> Reply {
     let reason = StatusCode::from_u16(status)
@@ -139,38 +140,28 @@ async fn handle(
     let (parts, body) = req.into_parts();
     let method = parts.method.as_str().to_string();
     let path = parts.uri.path().to_string();
-    let is_ui = crate::ui::is_path(&path);
-    let mut reply = if is_ui && !crate::ui::admit(peer, &parts.headers) {
-        refusal(
-            403,
-            "ui_origin_refused",
-            "the UI requires its loopback origin",
-            Value::Null,
-        )
-    } else if !access::admit(peer.ip, peer.tls) {
+    let mut reply = if !access::admit(peer.ip, peer.tls) {
         refusal(
             403,
             "transport_refused",
             "plain HTTP from another machine is refused: connect over Tailscale or configure TLS",
             Value::Null,
         )
-    } else if !is_ui
-        && access::foreign_origin(
-            parts.headers.get("origin").and_then(|v| v.to_str().ok()),
-            parts
-                .headers
-                .get("sec-fetch-site")
-                .and_then(|v| v.to_str().ok()),
-            &state.settings.allowed_origins,
-        )
-    {
+    } else if access::foreign_origin(
+        parts.headers.get("origin").and_then(|v| v.to_str().ok()),
+        parts
+            .headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok()),
+        &state.settings.allowed_origins,
+    ) {
         refusal(
             403,
             "origin_refused",
             "browser requests from this origin are not accepted",
             Value::Null,
         )
-    } else if let Some(denied) = unauthenticated(&state, &method, &path, &parts.headers) {
+    } else if let Some(denied) = unauthenticated(&state, &method, &path, &parts.headers, peer.ip) {
         discard_small(body, &parts.headers).await;
         denied
     } else {
@@ -194,7 +185,7 @@ async fn handle(
                 {
                     set_invite_origin(&mut call, &parts.uri, peer);
                 }
-                let reply = route(&state, &call, peer, is_ui).await;
+                let reply = route(&state, &call, peer).await;
                 state.hub.publish(&state.store);
                 reply
             }
@@ -212,9 +203,6 @@ async fn handle(
             ),
         }
     };
-    if is_ui {
-        crate::ui::stamp(&mut reply);
-    }
     if path.starts_with(crate::node_api::PREFIX) {
         crate::node_api::stamp(&mut reply, &state.store.installation);
     }
@@ -246,21 +234,19 @@ fn set_invite_origin(call: &mut Call, uri: &hyper::Uri, peer: Peer) {
     }
 }
 
-async fn route(state: &Arc<State>, call: &Call, peer: Peer, ui: bool) -> Reply {
+async fn route(state: &Arc<State>, call: &Call, peer: Peer) -> Reply {
     if let Some(rest) = call.path.strip_prefix(crate::node_api::PREFIX) {
         return crate::node_api::handle(state, call, rest).await;
     }
     let state = Arc::clone(state);
     let call = call.clone();
     let handler = move || {
-        if ui {
-            crate::ui::handle(&state, &call, peer)
-        } else if call.method == "POST" && call.path == "/api/v1/pair" {
+        if call.method == "POST" && call.path == "/api/v1/pair" {
             crate::client_api::pair_request(&state, &call, peer.ip)
         } else if call.method == "POST" && call.path == "/api/v1/invites/accept" {
             crate::members::accept(&state, &call, peer)
         } else {
-            crate::client_api::handle(&state, &call)
+            crate::client_api::handle(&state, &call, peer.ip)
         }
     };
     match tokio::task::spawn_blocking(handler).await {
@@ -270,21 +256,15 @@ async fn route(state: &Arc<State>, call: &Call, peer: Peer, ui: bool) -> Reply {
 }
 
 /// `Some` when this route requires a credential and the headers do not carry a live one.
-fn unauthenticated(state: &State, method: &str, path: &str, headers: &HeaderMap) -> Option<Reply> {
-    if crate::ui::is_path(path) {
-        if crate::ui::open(method, path) {
-            return None;
-        }
-        return match crate::ui::session_live(&state.store, headers) {
-            Ok(true) => None,
-            Ok(false) => Some(refusal(
-                401,
-                "ui_login_required",
-                "ui_login_required",
-                Value::Null,
-            )),
-            Err(e) => Some(internal(&e)),
-        };
+fn unauthenticated(
+    state: &State,
+    method: &str,
+    path: &str,
+    headers: &HeaderMap,
+    peer: IpAddr,
+) -> Option<Reply> {
+    if method == "GET" && path == crate::node_api::STATUS_PATH {
+        return None;
     }
     if method == "POST" && matches!(path, "/api/v1/pair" | "/api/v1/invites/accept") {
         return None;
@@ -292,7 +272,7 @@ fn unauthenticated(state: &State, method: &str, path: &str, headers: &HeaderMap)
     if path.starts_with(crate::node_api::PREFIX) {
         return node_token(state, headers);
     }
-    client_token(state, headers)
+    client_token(state, headers, peer)
 }
 
 fn authorization(headers: &HeaderMap) -> Option<&str> {
@@ -308,7 +288,7 @@ fn node_token(state: &State, headers: &HeaderMap) -> Option<Reply> {
             Value::Null,
         ));
     };
-    match access::node(&state.store, token) {
+    match access::authenticate_node(&state.store, token, false) {
         Ok(Some(_)) => None,
         Ok(None) => Some(refusal(
             401,
@@ -320,7 +300,7 @@ fn node_token(state: &State, headers: &HeaderMap) -> Option<Reply> {
     }
 }
 
-fn client_token(state: &State, headers: &HeaderMap) -> Option<Reply> {
+fn client_token(state: &State, headers: &HeaderMap, peer: IpAddr) -> Option<Reply> {
     let Some(token) = authorization(headers) else {
         return Some(refusal(
             401,
@@ -329,7 +309,7 @@ fn client_token(state: &State, headers: &HeaderMap) -> Option<Reply> {
             Value::Null,
         ));
     };
-    match access::client(&state.store, token) {
+    match access::client_from_peer(&state.store, token, peer) {
         Ok(Some(_)) => None,
         Ok(None) => Some(refusal(
             401,
@@ -337,15 +317,13 @@ fn client_token(state: &State, headers: &HeaderMap) -> Option<Reply> {
             "a client credential is required",
             Value::Null,
         )),
-        Err(e) => Some(internal(&e)),
+        Err(e) => Some(crate::client_api::auth_error(e)),
     }
 }
 
-/// 256 MiB for `PUT …/objects/{sha}` and `POST …/envelopes`; 256 KiB for the UI; 1 MiB otherwise.
+/// 256 MiB for `PUT …/objects/{sha}` and `POST …/envelopes`; 1 MiB otherwise.
 fn body_limit(method: &str, path: &str) -> usize {
-    if crate::ui::is_path(path) {
-        UI_BODY
-    } else if object_upload(method, path) || envelope_post(method, path) {
+    if object_upload(method, path) || envelope_post(method, path) {
         MAX_BODY
     } else if method == "POST"
         && path

@@ -49,9 +49,8 @@ class IdentityStore
     }
 
     /**
-     * Whether the current identity allows the capability. A Director that answered `me` without capabilities predates
-     * teams and allows everything; while `me` is unknown the screens are read-only. The Director still decides each
-     * request.
+     * Whether the current identity allows the capability. A `me` without capabilities allows nothing, and while `me`
+     * is unknown the screens are read-only. The Director still decides each request.
      */
     public function can(string $capability): bool
     {
@@ -85,7 +84,7 @@ class IdentityStore
         if ($identity?->memberId !== null) {
             $this->names[$identity->memberId] = $identity->memberName;
         }
-        if ($identity === null || $identity->legacy()) {
+        if ($identity === null) {
             return $this->names;
         }
         $path = $identity->can('manage_members') ? 'members' : 'members/directory';

@@ -314,10 +314,10 @@ fn land_summary(r: &Row, base: usize, attempts_at: usize) -> rusqlite::Result<Va
 }
 
 fn with_land_attempts(mut land: Value, raw: &str) -> Value {
-    let (attempts, coverage) = crate::land::decode_attempts(raw);
+    let (attempts, metadata) = crate::land::decode_attempts(raw);
     land["attempts"] = attempts;
-    if let Some(coverage) = coverage {
-        land["host_probe_coverage"] = coverage;
+    for (key, value) in metadata {
+        land[key] = value;
     }
     land
 }
@@ -727,6 +727,7 @@ pub fn list_work(
     kind: Record,
     node: Option<&str>,
     client: &crate::access::Client,
+    run_ids: Option<&[String]>,
 ) -> rusqlite::Result<Vec<Value>> {
     let v = view(kind);
     let mut sql = format!("{} WHERE (?1 IS NULL OR n.name = ?1)", v.select);
@@ -735,6 +736,10 @@ pub fn list_work(
         Record::Job => crate::lead::push_job_scope(client, "j.job_id", &mut sql, &mut bind),
         Record::Run => crate::lead::push_run_scope(client, &mut sql, &mut bind),
         _ => unreachable!("work list requires jobs or runs"),
+    }
+    if let Some(ids) = run_ids {
+        sql.push_str(" AND r.run_id IN (SELECT value FROM json_each(?))");
+        bind.push(json!(ids).to_string().into());
     }
     let _ = write!(sql, " ORDER BY {} LIMIT {MAX_INTENTS}", v.order);
     db.prepare(&sql)?
@@ -755,6 +760,7 @@ pub const MAX_INTENTS: u32 = 500;
 
 /// Intents, optionally filtered by node, lead conversation, and/or project, newest first, at most `limit`
 /// (clamped to 1..=[`MAX_INTENTS`]). With `lanes`, only task lanes ([`is_lane_meta`] / [`INTENT_IS_LANE_SQL`]).
+#[cfg(test)]
 pub fn list_intents(
     db: &ScopedConnection,
     node: Option<&str>,
@@ -764,9 +770,47 @@ pub fn list_intents(
     limit: u32,
     client: Option<&crate::access::Client>,
 ) -> rusqlite::Result<Vec<Value>> {
+    list_intents_for_jobs(
+        db,
+        node,
+        conversation,
+        lanes,
+        project,
+        limit,
+        client,
+        false,
+        false,
+    )
+}
+
+/// Lists intents, optionally requiring an active job or ordering by the newest job.
+#[allow(clippy::too_many_arguments)]
+pub fn list_intents_for_jobs(
+    db: &ScopedConnection,
+    node: Option<&str>,
+    conversation: Option<&str>,
+    lanes: bool,
+    project: Option<&str>,
+    limit: u32,
+    client: Option<&crate::access::Client>,
+    active: bool,
+    newest_job_first: bool,
+) -> rusqlite::Result<Vec<Value>> {
+    // Each query below names `+org_id = :org_id` itself, in a form the scope guard can check.
+    const MATCH_JOB: &str = "j.intent_id = i.intent_id
+        AND (?1 IS NULL OR j.node_id IN (SELECT id FROM nodes WHERE +org_id = :org_id AND name = ?1))";
     let v = view(Record::Intent);
+    let latest_job = if newest_job_first {
+        format!(
+            " JOIN (SELECT job_id, created_at FROM jobs WHERE +org_id = :org_id) latest
+                 ON latest.job_id = (SELECT j.job_id FROM jobs j WHERE +org_id = :org_id AND {MATCH_JOB}
+                 ORDER BY j.created_at DESC, j.rowid DESC LIMIT 1)"
+        )
+    } else {
+        String::new()
+    };
     let mut sql = format!(
-        "{} WHERE (?1 IS NULL OR i.node = ?1) AND (?2 IS NULL OR i.lead_conversation_id = ?2)
+        "{}{latest_job} WHERE (?1 IS NULL OR i.node = ?1) AND (?2 IS NULL OR i.lead_conversation_id = ?2)
         AND (?3 = 0 OR {}) AND (?4 IS NULL OR i.project_id = ?4)",
         v.select, INTENT_IS_LANE_SQL
     );
@@ -779,7 +823,19 @@ pub fn list_intents(
     if let Some(client) = client {
         crate::lead::push_intent_scope(client, &mut sql, &mut bind);
     }
-    let _ = write!(sql, " ORDER BY {} LIMIT ?", v.order);
+    if active {
+        let _ = write!(
+            sql,
+            " AND EXISTS (SELECT 1 FROM jobs j WHERE +org_id = :org_id AND {MATCH_JOB}
+            AND j.state NOT IN ('done', 'error'))"
+        );
+    }
+    let order = if newest_job_first {
+        "latest.created_at DESC, latest.job_id DESC"
+    } else {
+        v.order
+    };
+    let _ = write!(sql, " ORDER BY {order} LIMIT ?");
     bind.push(limit.clamp(1, MAX_INTENTS).into());
     db.prepare(&sql)?
         .query_map(bind, |r| project_row(db, Record::Intent, v, r))?

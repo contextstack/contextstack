@@ -17,13 +17,12 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts'))
 import cs_lead
-import cs_ui
 
 check_model = cs_lead.check_model
 
 
 class FakeOwner:
-    def __init__(self, url, credential):
+    def __init__(self, url, credential=None, *, token=None):
         self.credential = credential
 
     def upload_files(self, files):
@@ -71,7 +70,7 @@ class FakeOwner:
 
 def run(root, **flags):
     args = SimpleNamespace(config_root=str(root), director='http://fixture', credential_file=str(root / 'owner'),
-                           node='workstation', model=None, title=None, name=None, new=False, no_open=False,
+                           node='workstation', model=None, title=None, name=None, new=False,
                            json=False, verbose=False, welcome_timeout=0)
     vars(args).update(flags)
     output = io.StringIO()
@@ -83,15 +82,14 @@ def run(root, **flags):
 with scratch_dir(prefix='cs-lead-create-') as tmp:
     root = Path(tmp)
     (root / 'config').mkdir()
-    (root / 'owner').write_text('owner')
+    (root / 'owner').write_text(json.dumps({'director': 'http://fixture', 'token': 'owner'}))
     (root / 'config/install.json').write_text(json.dumps({'default_model': 'codex'}))
     cs = cs_lead.types_shim()
     cs.ROOT, cs.CONFIG, cs.PLATFORM = root, root / 'config', 'macos'
     models = [{'name': 'claude-code-sonnet', 'available': True, 'cost_class': 'subscription'}]
     conversations, credentials, turns, calls, fail = {}, [], {}, [], [None]
     with patch.object(cs_lead, 'OwnerClient', FakeOwner), patch.object(cs_lead, 'check_model') as probe, \
-         patch.object(cs_ui, 'issue_url', return_value='http://fixture/ui/#code=private'), \
-         patch.object(cs_ui, 'open_browser', return_value=True) as opener, patch('sys.stdin.isatty', return_value=True):
+         patch('sys.stdin.isatty', return_value=True):
         for available, expected in [
             (['claude-code-opus', 'claude-code-sonnet'], 'claude-code-sonnet'),
             (['codex', 'claude-code-sonnet-planner', 'claude-code-opus-judge',
@@ -123,7 +121,6 @@ with scratch_dir(prefix='cs-lead-create-') as tmp:
         assert not any(path == 'models' for _, path, _ in calls), '--model bypasses selection'
         assert 'lead: using codex (requested with --model)' in output
         # Reset the fake estate before recovery cases.
-        opener.reset_mock()
         conversations.clear()
         credentials.clear()
         turns.clear()
@@ -139,15 +136,12 @@ with scratch_dir(prefix='cs-lead-create-') as tmp:
         assert len(conversations) == 1, 'credential failure must resume the same conversation'
         assert len(turns) == 1 and 'Your lead says: Hello!' in output
         assert 'Hosted lead ready on workstation (Claude Sonnet).' in output
-        assert opener.call_count == 1 and '&conversation=con_0' in opener.call_args.args[0]
+        assert 'open Hosted lead in the ContextStack desktop app' in output and 'cs pair <name>' in output
+        assert 'http://' not in output and '/ui/' not in output, 'no browser link'
         assert probe.call_args.args[1] == 'claude-code-sonnet', 'prefer ready Sonnet over init default'
         output = run(root)
         assert 'Your hosted lead is already set up' in output
         assert len(conversations) == 1 and len(turns) == 1
-        opener.reset_mock()
-        output = run(root, no_open=True)
-        assert not opener.called and 'http://fixture/ui/#code=' in output
-        assert 'Open this link' in output
         (root / 'config/hosted-lead.json').unlink()
         fail[0] = 'lost-create'
         try:
@@ -195,11 +189,4 @@ with scratch_dir(prefix='cs-lead-create-') as tmp:
                 raise AssertionError('unsigned model must fail')
             except cs_lead.LeadError as error:
                 assert 'codex login' in str(error)
-    # Exercise the real cs ui opener with a stub executable, never a real browser.
-    stub = root / 'open'
-    stub.write_text('#!/bin/sh\nprintf invoked > "$OPEN_MARKER"\n')
-    stub.chmod(0o755)
-    with patch.dict(os.environ, PATH=str(root) + os.pathsep + os.defpath, OPEN_MARKER=str(root / 'opened')):
-        assert cs_ui.open_browser('http://fixture/ui/#code=test', 'macos')
-    assert (root / 'opened').read_text() == 'invoked'
-print('cs-lead-create: ok (offline recovery, reuse, welcome, open, no-open, auth, JSON)')
+print('cs-lead-create: ok (offline recovery, reuse, welcome, desktop ending, auth, JSON)')

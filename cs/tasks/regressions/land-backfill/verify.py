@@ -183,7 +183,8 @@ def write_machine(home, client_url, node_url):
     config = root / "config"
     (config / "policy").mkdir(parents=True)
     (root / "state/director").mkdir(parents=True)
-    (config / "install.json").write_text(json.dumps({"director": client_url, "node": "n1"}) + "\n")
+    (config / "install.json").write_text(json.dumps({"director": client_url, "node": "n1",
+        "serve_director_rs": True, "director_rs_listen": [client_url.split("://", 1)[1]]}) + "\n")
     (config / "policy/spool.json").write_text(json.dumps({"receiver": {
         "kind": "director", "url": node_url, "node": "n1", "token_env": "CONTEXTSTACK_NODE_TOKEN",
         "installation": "inst-land-bf", "protocol": 2}}) + "\n")

@@ -3,7 +3,7 @@
 </native:top-bar>
 
 <native:column class="w-full h-full gap-2 p-4 bg-theme-background">
-    @include('native.partials.signed-out')
+    @include('native.partials.signed-out', ['screen' => $this])
     @if ($screenshotProblem !== '')
         <native:text ref="screenshot-problem" class="text-sm text-theme-destructive">{{ $screenshotProblem }}</native:text>
     @endif

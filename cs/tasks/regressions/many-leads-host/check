@@ -28,9 +28,8 @@ def expect(cond, msg):
 class MintOwner:
     mints = []
 
-    def __init__(self, url, cred):
-        self.url = url
-        self.cred = Path(cred)
+    def __init__(self, url, *, token):
+        assert url == "http://127.0.0.1:1" and token == "owner-token"
 
     def request(self, method, path, body=None, key=None):
         if path == "credentials/lead":
@@ -52,12 +51,15 @@ with scratch_dir(prefix="many-leads-host-") as tmp:
     owner = state / "director/local-credential"
     owner.write_text("owner-token")
     os.chmod(owner, 0o600)
+    (cfg / "install.json").write_text(json.dumps({
+        "serve_director_rs": True, "director_rs_listen": ["127.0.0.1:1"],
+    }))
     (cfg / "policy").mkdir()
     (cfg / "policy/spool.json").write_text(json.dumps({"receiver": {"kind": "director", "url": "http://127.0.0.1:1"}}))
     cid_a, cid_b = "con_lead_a", "con_lead_b"
     sess_b = state / "lead-sessions" / cid_b
     sess_b.mkdir(parents=True)
-    (sess_b / "meta.json").write_text(json.dumps({"director": "http://fixture", "model": "claude-code-sonnet", "conversation_id": cid_b}) + "\n")
+    (sess_b / "meta.json").write_text(json.dumps({"director": "http://127.0.0.1:1", "model": "claude-code-sonnet", "conversation_id": cid_b}) + "\n")
     (cfg / "hosted-lead.json").write_text(json.dumps({
         "director": "http://fixture", "conversation_id": cid_a, "node": "workstation", "model": "claude-code-sonnet",
         "credential_file": "lead-credential",
@@ -80,7 +82,7 @@ with scratch_dir(prefix="many-leads-host-") as tmp:
         meta = json.loads((state / "lead-sessions/con_client/meta.json").read_text())
         expect(meta["director"] == "http://127.0.0.1:1", "client conversation uses node Director URL and saves it")
         expect(MintOwner.mints == [cid_b, "con_client"], "first use mints once without fetching or installing bundles")
-        expect(_lead_host.conversation_meta(cfg, state, cid_b)["director"] == "http://fixture", "session URL takes precedence")
+        expect(_lead_host.conversation_meta(cfg, state, cid_a)["director"] == "http://fixture", "session URL takes precedence")
         with patch.object(cs_lead, "OwnerClient", MintOwner):
             try:
                 _lead_host.ensure_lead_ready("con_plain", cfg, state, "sonnet")
@@ -93,7 +95,7 @@ with scratch_dir(prefix="many-leads-host-") as tmp:
             _lead_host.ensure_lead_ready("con_new", cfg, state, "sonnet")
             expect(False, "missing owner must refuse")
         except SystemExit as e:
-            expect("owner credential" in str(e), "plain refusal without owner")
+            expect("pair this machine" in str(e), "plain refusal without owner")
 
 print("many-leads-host: %s" % ("FAIL (%d)" % len(problems) if problems else "ok"))
 sys.exit(1 if problems else 0)

@@ -29,8 +29,8 @@ def cancel(ctx, c, job_id):
     return a.json
 
 
-def terminal(ctx, node, job_id, state="cancelled"):
-    row = json.dumps({"state": state, "director_job": job_id, "run_id": None})
+def terminal(ctx, node, job_id, state="cancelled", **fields):
+    row = json.dumps({"state": state, "director_job": job_id, **fields})
     env = {"envelope_version": 1, "event_id": "job_terminal:" + job_id, "job_id": job_id, "files": [],
            "envelope_sha256": sha(b""), "row_sha256": sha(row)}
     a = node.call("POST", "envelopes", body={"envelope": env, "row_line": row})
@@ -64,7 +64,7 @@ def _(ctx):
     for method, path, body in (("GET", "work", None), ("GET", "control", None), ("POST", "control/ctl_x", {}),
                                ("POST", "runs/r1/events", {}), ("POST", "status", {}), ("POST", "schedules", {})):
         a = n.call(method, path, body=body)
-        refused(ctx, a, 404, "not_found", "%s %s under protocol 1" % (method, path))
+        refused(ctx, a, 404, "unknown_route", "%s %s under protocol 1" % (method, path))
         ctx.expect(a.header(H_PROTOCOL) == "1", "answered in 1", a)
 
 
@@ -130,6 +130,58 @@ def _(ctx):
     ctx.expect(seen["state"] == "applied" and seen["outcome"] == "already_finished" and seen["delivered"] is False,
                "settled by the Director", seen)
     ctx.expect(n.control().json["control"] == [], "no longer listed")
+
+
+@case(D, "control", "control-error-terminal-without-cancel", RUST)
+def _(ctx):
+    """An executor failure without a run or a structured error still terminates the job."""
+    n, c = ctx.node2(), owner(ctx)
+    jid = n.offer()
+    n.accept(jid)
+    reason = "executor: gateway refused or unavailable: invalid executor or timeout"
+    terminal(ctx, n, jid, state="error", reason=reason, stop="error: no_row: " + reason)
+    job = c.call("GET", "jobs/" + jid).json
+    ctx.expect(job["state"] == "error" and job["error"] == reason, "job records the failure reason", job)
+    ctx.expect(n.control().json["control"] == [], "no cancel to settle")
+
+
+def orphan_cancel(ctx, terminal_first, received=False):
+    n, c = ctx.node2(), owner(ctx)
+    jid = n.offer()
+    n.accept(jid)
+    run_id = f"orphan-{jid}"
+    ctx.expect(n.events(run_id, jid, [delta(1, "Started")]).status == 200, "job has run evidence")
+    k = cancel(ctx, c, jid)
+    if received:
+        ctx.expect(n.report(k["control_id"], "received").status == 200, "cancel received")
+
+    def recover():
+        terminal(ctx, n, jid, state="error", error={
+            "class": "node_restart", "code": "orphaned_running", "source": "launcher",
+            "retryable": True, "detail": "scheduler orphaned_running after restart",
+        })
+        seen = c.call("GET", "cancels/" + k["cancel_id"]).json
+        ctx.expect(seen["state"] == "applied" and seen["outcome"] == "stopped"
+                   and seen["pending"] is False, "orphan recovery leaves the cancel stopped", seen)
+
+    if terminal_first:
+        recover()
+    result = n.report(k["control_id"], "applied", "stopped")
+    ctx.expect(result.status == 200 and result.json["control"]["outcome"] == "stopped",
+               "Director accepts the stopped acknowledgment", result)
+    if not terminal_first:
+        recover()
+
+
+@case(D, "control", "control-orphan-terminal-first", RUST)
+def _(ctx):
+    orphan_cancel(ctx, terminal_first=True)
+    orphan_cancel(ctx, terminal_first=True, received=True)
+
+
+@case(D, "control", "control-orphan-ack-first", RUST)
+def _(ctx):
+    orphan_cancel(ctx, terminal_first=False)
 
 
 @case(D, "control", "control-report-refusals", RUST)
@@ -228,6 +280,16 @@ def _(ctx):
     n = ctx.node2()
     jid = n.offer()
     run = "%s-run" % ctx.serial_tag()
+    c = owner(ctx)
+    a = n.events(run, jid, [])
+    ctx.expect(a.status == 200 and a.json == {"run_id": run, "confirmed": 0, "accepted": 0, "duplicates": 0, "gap": None},
+               "silent run registered", a)
+    job = c.call("GET", "jobs/" + jid).json
+    ctx.expect(job["live_run_ids"] == [run], "job exposes the run before output", job)
+    empty = c.call("GET", "runs/%s/events" % run).json
+    ctx.expect(empty["confirmed"] == 0 and empty["events"] == [], "silent run has no output", empty)
+    n.events(run, jid, [])
+    ctx.expect(c.call("GET", "jobs/" + jid).json["revision"] == job["revision"], "registration is idempotent")
     a = n.events(run, jid, [delta(1, "Hel"), delta(2, "lo"), delta(3, ",")])
     ctx.expect(a.status == 200 and a.json == {"run_id": run, "confirmed": 3, "accepted": 3, "duplicates": 0, "gap": None},
                "three recorded", a)

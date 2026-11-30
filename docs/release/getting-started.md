@@ -44,17 +44,17 @@ Run `cs init` yourself if you installed without the full pipe, or to retry after
 2. **Agents** — lists each CLI as found, signed in, or not; in a terminal it can offer to start login for Claude, Codex, Cursor, or Gemini. Otherwise it prints `To sign in later, run: …` using each tool’s real command.
 3. **Services** — registers this Mac as a machine of your Director, and starts the local Director, gateway and machine services.
 4. **First job** — sends a one-line hello through the first signed-in agent the gateway can run; on success it saves that agent as your default.
-5. **Browser** — creates a “Welcome to ContextStack” conversation and opens the built-in UI when it can.
+5. **Welcome** — creates a “Welcome to ContextStack” conversation and tells you to open the desktop app.
 
 A successful run ends with:
 
 ```text
 ContextStack is ready.
-Opened your first conversation in the browser.
-Later: cs ui opens it again · cs lead create sets up the hosted lead · cs doctor checks for problems
+Open the ContextStack desktop app. On this Mac it connects by itself; to pair another device, run: cs pair <name>
+Later: cs lead create sets up the hosted lead · cs doctor checks for problems
 ```
 
-If it can't open a browser, the middle line is instead a one-time link: `Open your first conversation: <link> (works once, expires in 5 minutes)`. Add `--verbose` to see service details, the Director's address and your release id.
+Add `--verbose` to see service details, the Director's address and your release id.
 
 No signed-in agent? Use a provider API key instead: `cs init --api-key PROVIDER` (anthropic, openai, groq, together, lambda, openrouter, gemini).
 
@@ -62,20 +62,40 @@ Register your project before starting a task lane: `cs repo add ~/path/to/projec
 
 ## Your first conversation
 
-`cs init` should leave you in the **Conversations** page of the built-in UI (loopback only). Use **New conversation**, pick a **Model**, add an optional first message, and send. Your welcome thread from init appears in the list too.
+Open the **ContextStack desktop app** (a separate download; see [desktop app](desktop-app.md)). On the Mac where you ran `cs init` it connects by itself. In **Conversations**, your “Welcome to ContextStack” thread is in the list; use **New conversation**, pick a **Model**, add an optional first message, and send.
 
-To open the UI again later:
+## Pair another device
+
+The desktop app on another computer, or the phone app, pairs with a one-time code:
 
 ```sh
-cs ui
+cs pair my-laptop
 ```
 
-That mints a fresh pairing link (five minutes, one use) and opens your browser.
+It prints the code, the Director address and a `contextstack://pair` link. In the desktop app, open **Settings** and enter the address and code. On the phone, enter the same two, or scan the QR code shown under **Devices** in the desktop app. A code works once, for 10 minutes. `cs device list` and `cs device revoke ID` (on the Director host) show and remove paired devices.
+
+Another device must be able to reach the address. The Director listens only on `127.0.0.1` by default; to serve other devices, give it a Tailscale address as well ([Director install](../../director/README.md#install-it-as-a-service)), or set an advertised URL in the desktop app's Settings. `cs pair NAME --url ADDRESS` names the address for one code.
+
+### When the Director is on another machine
+
+`cs pair` asks the Director this machine is configured for. To give this command line its own credential, run `cs pair laptop-cli` on the Director host, then on this machine:
+
+```sh
+cs pair --accept CODE --director http://director-host:8780
+cs pair my-phone --director http://director-host:8780
+```
+
+Pairing saves the credential and Director origin in `~/.contextstack/config/client-credential.json`. CLI commands use it automatically for that origin. You can leave out `--director` when this machine is a node of that Director.
+
+### Seeing machines, jobs and conversations
+
+- **Desktop app** — machines, jobs and conversations, local or remote, and sending messages.
+- **`cs status`** and **`cs doctor`** — this machine's services and problems. **`cs jobs`** — jobs this machine is running or queueing.
+- **`cs mcp`** — the Director's tasks and jobs as tools for a lead agent (`list_tasks`). For a remote Director, pair the CLI and pass `--director` if the node configuration does not already name it.
 
 ## Optional next steps
 
-- **Desktop app** — run client-web in a native window (local Director, no pairing when already initialized). See [desktop app (development)](desktop-app.md).
-- **`cs lead create`** — starts the hosted lead: a Director conversation with the shipped lead bundle, a scoped credential on disk, and usually a welcome message and reply in the browser.
+- **`cs lead create`** — starts the hosted lead: a Director conversation with the shipped lead bundle, a scoped credential on disk, and usually a welcome message and reply. Continue it in the desktop app.
 - **Task lanes** — a task together with its lane (an isolated git branch and worktree); **land** the result with `cs land REPO LANE` after the check passes.
 - **`cs doctor`** — problems seen so far, each with a one-line fix.
 - **`cs update`** — install a newer release from the same channel as `install.sh` (stable by default).

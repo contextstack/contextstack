@@ -16,12 +16,12 @@ NODE_SETTINGS = node_env()
 from _runner import running_count
 from _dispatch import executor_template, spec_value
 from _env_policy import EnvPolicyError, child_env_value, resolve
-from _estate_io import read_jsonl, state_dir, pid_live, append_jsonl, call_op
+from _estate_io import read_jsonl, state_dir, pid_live, append_jsonl, call_op, worker_boot_id, worker_live
 from _job_identity import _pid_identity
 from _dispatch import TERMINAL, first_terminal, qid
 from _void import config_void_reason, hold_schedule, is_config_void
 from _node_restart import NODE_RESTART_REASON, ORPHANED_RUNNING_STOP, orphan_error
-from _job_reason import append_job_log, job_log_path, reason_of
+from _job_reason import append_job_log, job_log_lines, job_log_path, reason_of
 from _roots import RootsError, ledger_path, outbox_dir, roots, runs_dir, sandbox_reports_dir, workspace_dir
 from _sandbox_policy import SandboxPolicyError, browser_state_value, cell_prefix, sweep_orphan_cells, tool_prefix_value
 
@@ -56,6 +56,7 @@ def node_role(config_root=None):
 
 NODE = node_role()
 JOB_PULL = {}
+WORKER_JOB = ""
 
 
 def error_object(cls, code, source, retryable, detail):
@@ -98,7 +99,8 @@ def execution_row(rel, sid, after=0):
             continue
         if (row.get("trial") is not None
                 and row.get("verdict") in {"pass", "fail", "void"}
-                and spec_key(row.get("spec")) in wanted):
+                and spec_key(row.get("spec")) in wanted
+                and run_matches_job(RUNS / Path(str(row.get("transcript") or "")).name)):
             return row
     return {}
 
@@ -154,11 +156,20 @@ def finalize_sweep(min_age=FINALIZE_GRACE_S):
     return FINALIZE_SWEEP
 
 
+def run_matches_job(run_dir):
+    if not WORKER_JOB:
+        return True
+    from _node_events import job_of
+
+    return job_of(run_dir) == WORKER_JOB
+
+
 def pending_row(rel, sid):
     """No row after a trial: retry finalize-run once on this spec's unfinished dirs;
     still none -> a terminal placeholder (stop finalization_pending), never a raise."""
     wanted = {spec_key(rel), spec_key(sid)}
-    dirs = [d for d in unfinalized_runs() if spec_key(terminal_of(d).get("spec")) in wanted]
+    dirs = [d for d in unfinalized_runs() if spec_key(terminal_of(d).get("spec")) in wanted
+            and run_matches_job(d)]
     for d in dirs:
         finalize_run(d)
     still = [d for d in dirs if not (d / "finalized.json").is_file()]
@@ -185,6 +196,11 @@ def spool_pass(run=None):
     try:
         r = run([str(op)], input="{}", text=True, capture_output=True, cwd=str(CODE_ROOT), timeout=300)
         out = json.loads((r.stdout or "").strip().splitlines()[-1])
+        rejected = out.get("rejected") or []
+        if rejected:
+            rejected_ids = {entry["event_id"] for entry in rejected}
+            out["failed"] = [entry for entry in out["failed"] if entry["event_id"] not in rejected_ids]
+            SPOOL.setdefault("rejected", []).extend(rejected)
         SPOOL.update({k: out[k] for k in ("pending", "sent", "failed") if k in out})
         if not out.get("ok"):
             SPOOL["error"] = out.get("error")
@@ -251,10 +267,11 @@ def append_q(row):
         why = reason_of(row, TRIAL_STDERR[0] if row.get("director_job") else "")
         if why:
             row["reason"] = why
+    director_terminal = NODE and bool(row.get("director_job")) and row.get("state") in TERMINAL
+    if director_terminal:
+        row = spool_job_terminal(row)
     append_jsonl(Q, row, sort_keys=False, compact=False,
-                 sync=False, encoding='utf-8')
-    if NODE and row.get("director_job") and row.get("state") in TERMINAL:
-        spool_job_terminal(row)
+                 sync=director_terminal, encoding='utf-8')
 
 
 def cancelled(job_id):
@@ -266,7 +283,7 @@ def cancelled(job_id):
 def spool_job_terminal(row):
     """a director job's terminal row goes to the outbox as job_terminal:<job> (_node_spool)."""
     from _node_spool import spool_job_terminal as spool
-    spool(outbox_dir(), Q, row)
+    return spool(outbox_dir(), Q, row)
 
 
 def job_pull_pass(run=None):
@@ -292,7 +309,7 @@ def recover_orphaned_jobs():
         for row in rows:
             jid = qid(row)
             if (row.get("state") != "running" or not jid or jid in closed or
-                    pid_live(int(row.get("pid") or 0))):
+                    worker_live(row)):
                 continue
             terminal = dict(row)
             terminal.update({
@@ -326,7 +343,7 @@ def jobs():
         elif st == "running" and j:
             if j in closed:
                 continue
-            if pid_live(int(r.get("pid") or 0)):
+            if worker_live(r):
                 live.add(j)
                 if r.get("resource"):
                     resources.add(str(r["resource"]))
@@ -392,7 +409,7 @@ def occupied():
     rows = read_jsonl(Q, strict=True)
     closed = {qid(r) for r in rows if r.get("state") in TERMINAL and qid(r)}
     live = {qid(r) for r in rows if r.get("state") == "running" and qid(r) not in closed
-            and pid_live(int(r.get("pid") or 0))}
+            and worker_live(r)}
     return max(n, len(live))
 
 
@@ -438,11 +455,16 @@ def run_teed(cmd, log_path=None, run=None, **kw):
 
     def pump():
         with os.fdopen(read_fd, "rb") as pipe:
-            for line in iter(pipe.readline, b""):
-                sys.stderr.buffer.write(line)
-                sys.stderr.flush()
-                append_job_log(log_path, line.decode("utf-8", "replace"))
-                tail.append(line)
+            def capture():
+                for line in pipe:
+                    if not WORKER_JOB or not log_path:
+                        sys.stderr.buffer.write(line)
+                        sys.stderr.flush()
+                    tail.append(line)
+                    yield line
+
+            for line in job_log_lines(capture()):
+                append_job_log(log_path, line)
     reader = threading.Thread(target=pump, daemon=True)
     reader.start()
     try:
@@ -710,14 +732,142 @@ def emit(obj, swept):
             obj["stale_locks"] = len(swept)
         if sweep:
             obj["finalize_sweep"] = dict(FINALIZE_SWEEP)
-    if SPOOL.get("pending") or SPOOL.get("sent") or SPOOL.get("failed") or SPOOL.get("error"):
+    if any(SPOOL.values()):
         obj = dict(obj, spool=dict(SPOOL))
+        SPOOL.pop("rejected", None)
     if JOB_PULL:
         obj = dict(obj, job_pull=dict(JOB_PULL))
     print(json.dumps(obj))
 
 
-def main(turn_only=False):
+def job_limit():
+    value = NODE_SETTINGS.get("CS_NODE_MAX_JOBS", os.environ.get("CS_NODE_MAX_JOBS", "3"))
+    try:
+        return max(1, int(value))
+    except ValueError:
+        raise SystemExit("CS_NODE_MAX_JOBS must be an integer")
+
+
+def launch_worker(job, rl):
+    # Keep service logs and captured tick output independent of the job lifetime.
+    log = job_log_path(STATE, job.get("director_job") or qid(job)) or STATE / "dispatch-workers.log"
+    fd = rl.fileno() if rl else None
+    # Keep the worker PID and its resource lock independent of the log reader.
+    stem = [sys.executable, str(HERE / "tick")]
+    reader = subprocess.Popen(
+        [*stem, "--worker-log", str(log)], stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+    with reader.stdin as output:
+        proc = subprocess.Popen(
+            [*stem, "--worker", qid(job), str(fd if fd is not None else -1)],
+            stdin=subprocess.DEVNULL, stdout=output, stderr=output, cwd=str(CODE_ROOT),
+            start_new_session=True, pass_fds=() if fd is None else (fd,),
+        )
+    return proc.pid
+
+
+def worker(jid, resource_fd):
+    global WORKER_JOB
+    WORKER_JOB = jid
+    # Admission publishes our PID before releasing this lock. If the tick
+    # died before publishing, exit without running an untracked job.
+    with lockf(True):
+        job = next((row for row in read_jsonl(Q, strict=True) if qid(row) == jid
+                    and row.get("state") == "running" and row.get("pid") == os.getpid()), None)
+        if job is None or first_terminal(Q, jid) is not None:
+            return
+    rl = os.fdopen(resource_fd, "a") if resource_fd >= 0 else None
+    execute_job(job, rl, [])
+
+
+def claim_job(turn_only, background, limit, swept):
+    pending = jobs()
+    if not pending:
+        emit({"ok": True, "skip": "empty"}, swept)
+        return
+    state_disk = state_root_disk_free() if NODE else None
+    low = spool_low(state_disk)
+    if low:  # S3: evidence is never dropped; nothing new is admitted until space returns
+        append_q({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": "yield",
+                  "reason": "spool_full", "free_bytes": low[0], "min_free_bytes": low[1],
+                  "error": error_object("spool_full", "min_free_bytes", "launcher", True,
+                                        "free %d < min_free_bytes %d on %s" % (low[0], low[1], RUNS.parent))})
+        emit({"ok": True, "skip": "spool_full", "pending": len(pending)}, swept)
+        return
+    held = resource_low(state_disk)
+    if held:
+        append_q({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": "yield",
+                  "reason": held.get("reason"), "event_class": "resource_held"})
+        emit({"ok": True, "skip": "resource_held", "held": held, "pending": len(pending)}, swept)
+        return
+    # Eligibility and the seat claim share dispatch.lock.
+    rows = read_jsonl(Q, strict=True)
+    closed = {qid(r) for r in rows if r.get("state") in TERMINAL}
+    running = [r for r in rows if r.get("state") == "running" and qid(r) not in closed
+               and worker_live(r)]
+    if not turn_only and sum(r.get("dispatch_seat") != "reserved" for r in running) >= limit:
+        emit({"ok": True, "skip": "capacity", "pending": len(pending)}, swept)
+        return
+    eligible = _seat_candidates(pending, running, turn_only)
+    if not eligible:
+        emit({"ok": True, "skip": "turn_seat_busy" if turn_only else "conversation_busy"}, swept)
+        return
+    selected = admit(eligible)
+    if turn_only:
+        selected = dict(selected, dispatch_seat="reserved")
+    # Director offers must reach a terminal row with the runner's reason.
+    if not selected.get("director_job") and (model := local_model(selected)) and not local_model_ready(model):
+        emit({"ok": True, "skip": "local_coder_unavailable",
+              "pending": qid(selected)}, swept)
+        return
+    try:
+        job = refresh_job(selected)
+    except Exception as error:  # any refresh failure closes this one job; the rest of the queue moves on
+        jid = qid(selected)
+        terminal = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "id": jid, "job": jid, "spec": selected["spec"],
+                    "state": "error", "pid": 0, "code": 1,
+                    "origin": "dispatch", "verdict": "void",
+                    "stop": "preflight: preflight_refused",
+                    "failure_class": "machinery_preflight",
+                    "turns": 0, "tool_calls": 0, "seconds": 0,
+                    "cost_usd": 0, "est_usd": 0,
+                    "note": str(error) or type(error).__name__}
+        for key in JOB_META:
+            if selected.get(key):
+                terminal[key] = selected[key]
+        append_q(terminal)
+        if selected.get("schedule_id"):
+            hold_schedule(selected["schedule_id"], "preflight_refused")
+        emit({"ok": False, "id": jid, "spec": selected["spec"], "code": 1,
+              "refusal": "preflight_refused"}, swept)
+        return
+    jid = qid(job)
+    rl = lock_resource(job.get("resource"))
+    if rl is False:
+        rl = None
+        emit({"ok": True, "skip": "resource", "pending": jid}, swept)
+        return
+    running = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "id": jid, "job": jid, "spec": job["spec"],
+              "state": "running", "pid": os.getpid(), "pid_identity": _pid_identity(os.getpid()),
+              "origin": "dispatch", "pid_boot_id": worker_boot_id()}
+    for key in JOB_META:
+        if job.get(key):
+            running[key] = job[key]
+    try:
+        if background:
+            pid = launch_worker(job, rl)
+            running.update(pid=pid, pid_identity=_pid_identity(pid))
+        append_q(running)
+    except BaseException:
+        unlock_resource(rl)
+        raise
+    return job, rl
+
+
+def main(turn_only=False, background=False):
     # A reserved tick consumes an already materialised listener offer. Do not
     # put network delivery or unrelated finalization ahead of interactive work.
     swept = [] if turn_only else sweep_stale_locks()
@@ -728,91 +878,36 @@ def main(turn_only=False):
         job_pull_pass()  # _node_intake gates acceptance during a restart.
         spool_pass()
     write_heartbeat()
-    rl = None
     lf = lockf(False)
-    append_q({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-              "event": "seat_snapshot", "admission_locked": lf is not None,
-              "occupied": occupied(), "pool": "job_processes"})
     if lf is None:
         emit({"ok": True, "skip": "dispatch_lock"}, swept)
         return
     try:
-        pending = jobs()
-        if not pending:
-            emit({"ok": True, "skip": "empty"}, swept)
+        append_q({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                  "event": "seat_snapshot", "admission_locked": True,
+                  "occupied": occupied(), "pool": "job_processes"})
+        limit = job_limit()
+        for _ in range(limit if background and not turn_only else 1):
+            claimed = claim_job(turn_only, background, limit, swept)
+            if claimed is None:
+                return
+            job, rl = claimed
+            if not background:
+                break
+            if rl:
+                rl.close()  # the worker retains the flock through its inherited descriptor
+            emit({"ok": True, "launched": qid(job), "spec": job["spec"]}, swept)
+            swept = []
+        else:
             return
-        state_disk = state_root_disk_free() if NODE else None
-        low = spool_low(state_disk)
-        if low:  # S3: evidence is never dropped; nothing new is admitted until space returns
-            append_q({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": "yield",
-                      "reason": "spool_full", "free_bytes": low[0], "min_free_bytes": low[1],
-                      "error": error_object("spool_full", "min_free_bytes", "launcher", True,
-                                            "free %d < min_free_bytes %d on %s" % (low[0], low[1], RUNS.parent))})
-            emit({"ok": True, "skip": "spool_full", "pending": len(pending)}, swept)
-            return
-        held = resource_low(state_disk)
-        if held:
-            append_q({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": "yield",
-                      "reason": held.get("reason"), "event_class": "resource_held"})
-            emit({"ok": True, "skip": "resource_held", "held": held, "pending": len(pending)}, swept)
-            return
-        # The listener can invoke a separate tick while ordinary tick processes
-        # execute lanes. Eligibility and the seat claim share dispatch.lock.
-        rows = read_jsonl(Q, strict=True)
-        closed = {qid(r) for r in rows if r.get("state") in TERMINAL}
-        running = [r for r in rows if r.get("state") == "running" and qid(r) not in closed
-                   and pid_live(int(r.get("pid") or 0))]
-        eligible = _seat_candidates(pending, running, turn_only)
-        if not eligible:
-            emit({"ok": True, "skip": "turn_seat_busy" if turn_only else "conversation_busy"}, swept)
-            return
-        selected = admit(eligible)
-        if turn_only:
-            selected = dict(selected, dispatch_seat="reserved")
-        # Director offers must reach a terminal row with the runner's reason.
-        if not selected.get("director_job") and (model := local_model(selected)) and not local_model_ready(model):
-            emit({"ok": True, "skip": "local_coder_unavailable",
-                  "pending": qid(selected)}, swept)
-            return
-        try:
-            job = refresh_job(selected)
-        except Exception as error:  # any refresh failure closes this one job; the rest of the queue moves on
-            jid = qid(selected)
-            terminal = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                        "id": jid, "job": jid, "spec": selected["spec"],
-                        "state": "error", "pid": 0, "code": 1,
-                        "origin": "dispatch", "verdict": "void",
-                        "stop": "preflight: preflight_refused",
-                        "failure_class": "machinery_preflight",
-                        "turns": 0, "tool_calls": 0, "seconds": 0,
-                        "cost_usd": 0, "est_usd": 0,
-                        "note": str(error) or type(error).__name__}
-            for key in JOB_META:
-                if selected.get(key):
-                    terminal[key] = selected[key]
-            append_q(terminal)
-            if selected.get("schedule_id"):
-                hold_schedule(selected["schedule_id"], "preflight_refused")
-            emit({"ok": False, "id": jid, "spec": selected["spec"], "code": 1,
-                  "refusal": "preflight_refused"}, swept)
-            return
-        jid = qid(job)
-        rl = lock_resource(job.get("resource"))
-        if rl is False:
-            rl = None
-            emit({"ok": True, "skip": "resource", "pending": jid}, swept)
-            return
-        running = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                  "id": jid, "job": jid, "spec": job["spec"],
-                  "state": "running", "pid": os.getpid(), "pid_identity": _pid_identity(os.getpid()),
-                  "origin": "dispatch"}
-        for key in JOB_META:
-            if job.get(key):
-                running[key] = job[key]
-        append_q(running)
     finally:
         fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
         lf.close()
+    execute_job(job, rl, swept)
+
+
+def execute_job(job, rl, swept):
+    jid = qid(job)
     try:
         try:
             rc, trial_row = run_spec(job["spec"], job.get("schedule_id"),
@@ -879,4 +974,10 @@ def main(turn_only=False):
 
 
 if __name__ == "__main__":
-    main(turn_only="--turn-seat" in sys.argv[1:])
+    if sys.argv[1:2] == ["--worker-log"]:
+        for line in job_log_lines(sys.stdin.buffer):
+            append_job_log(sys.argv[2], line)
+    elif sys.argv[1:2] == ["--worker"]:
+        worker(sys.argv[2], int(sys.argv[3]))
+    else:
+        main(turn_only="--turn-seat" in sys.argv[1:], background="--dispatch" in sys.argv[1:])

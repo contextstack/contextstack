@@ -9,15 +9,16 @@ durable queue and the node keeps only `confirmed` per run (<state>/node/events/<
   partial false, discard     {"kind": "stop", "partial": true, "payload": {"turn": t, "reason": "discard",
                               "discard": true}}: the turn's deltas are void, as the runner says
   any other runner kind      passed through (kind and payload) when the kind is a protocol kind
-send() posts what is past `confirmed`, at most 500 per call, sorted; the answer's `confirmed` is kept, so a gap,
+send() registers a silent run with an empty batch, then posts what is past `confirmed`, at most 500 per call.
+The answer's `confirmed` is kept, so a gap,
 a lost answer or a restart resends from confirmed + 1. A run is done once terminal.json exists and confirmed
 covers the file; node-listen pumps live runs every second and spool-send flushes a run before its envelope.
-A run belongs to a job by its frozen stimulus (stimulus/manifest.json source.job_id).
+A run belongs to the job recorded at reservation (.dispatch-job), or in its frozen stimulus for older runs.
 """
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from _estate_io import write_atomic
@@ -47,6 +48,12 @@ def write_mark(state, run_id, mark):
 
 
 def job_of(run_dir):
+    try:
+        job = (Path(run_dir) / ".dispatch-job").read_text(encoding="utf-8")
+        if job:
+            return job
+    except (OSError, ValueError):
+        pass
     try:
         manifest = json.loads((Path(run_dir) / "stimulus/manifest.json").read_text(encoding="utf-8"))
         return str((manifest.get("source") or {}).get("job_id") or "") or None
@@ -111,9 +118,10 @@ def send(client, state, run_dir, job_id=None):
         return False
     finished = (run_dir / "terminal.json").is_file()  # read before the file: nothing appended after it is lost
     events, confirmed = lines(run_dir), int(mark.get("confirmed") or 0)
+    registered = bool(mark.get("registered") or confirmed)
     while True:
         batch = [e for e in events if e["seq"] > confirmed][:BATCH]
-        if not batch:
+        if not batch and registered:
             break
         try:
             answer = client.call("POST", "runs/%s/events" % run_id, {"job_id": job_id, "events": batch})
@@ -125,11 +133,12 @@ def send(client, state, run_dir, job_id=None):
                 return True
             raise
         got = int(answer.get("confirmed") or 0) if isinstance(answer, dict) else confirmed
+        registered = registered or (isinstance(answer, dict) and (not batch or got > 0))
         if got == confirmed:  # nothing recorded: the next pass tries again
             break
         confirmed = got  # higher: go on; lower (the Director holds less than the node thought): resend from there
     done = finished and confirmed >= (events[-1]["seq"] if events else 0)
-    write_mark(state, run_id, {"job_id": job_id, "confirmed": confirmed, "done": done})
+    write_mark(state, run_id, {"job_id": job_id, "confirmed": confirmed, "registered": registered, "done": done})
     return done
 
 
@@ -146,19 +155,19 @@ def live_runs(state, active):
         return found
     earliest = min(starts.values())
     for d in runs.iterdir():
-        if d.name[:15] < earliest or d.name in found or (d / "terminal.json").is_file() and read_mark(state, d.name).get("done"):
+        prefix = d.name[:15].replace("T", "-", 1)  # API gates use a T between date and time.
+        if prefix < earliest or d.name in found or (d / "terminal.json").is_file() and read_mark(state, d.name).get("done"):
             continue
         job = job_of(d)
-        if job in starts and d.name[:15] >= starts[job]:
+        if job in starts and prefix >= starts[job]:
             found[d.name] = (d, job)
     return found
 
 
 def compact(ts):
-    """2026-11-10T19:00:05Z -> 20261110-190000: a run dir name's prefix, a minute early for clock slack."""
-    t = str(ts or "")
-    if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", t):
+    """2026-11-10T19:00:05Z -> 20261110-185900: a run dir name's prefix, a minute early for clock slack."""
+    try:
+        started = datetime.strptime(str(ts or ""), "%Y-%m-%dT%H:%M:%SZ")
+        return (started - timedelta(minutes=1)).strftime("%Y%m%d-%H%M00")
+    except (ValueError, OverflowError):
         return "00000000-000000"
-    minute = int(t[14:16])
-    hour, minute = (int(t[11:13]), minute - 1) if minute else (max(int(t[11:13]) - 1, 0), 59)
-    return "%s%s%s-%02d%02d00" % (t[:4], t[5:7], t[8:10], hour, minute)

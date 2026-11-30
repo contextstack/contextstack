@@ -1,6 +1,7 @@
 """Lane lifecycle and landing contracts against isolated, disposable Git repositories."""
 import json
 import os
+import runpy
 import signal
 import subprocess
 import sys
@@ -61,6 +62,55 @@ class LanesTests(unittest.TestCase):
     def assert_clean(self, before):
         self.assertEqual(self.g('rev-parse', 'HEAD'), before)
         self.assertEqual(self.g('status', '--porcelain'), '')
+
+    def test_empty_commit_leaves_lane_tree_unchanged(self):
+        from _machine_finish import Check, task
+
+        base = self.g('rev-parse', 'HEAD')
+        lane = lanes.ensure_lane(self.cfg, 'empty')
+        ws = Path(lane['path'])
+        self.g('commit', '--allow-empty', '-m', 'empty', cwd=ws)
+        self.assertNotEqual(self.g('rev-parse', 'HEAD', cwd=ws), base)
+        row = {"base_sha": base}
+        def emit(verdict, stop):
+            self.assertEqual(verdict, "fail")
+            raise RuntimeError(stop)
+
+        with patch("_machine_finish.publish"), self.assertRaisesRegex(RuntimeError, "no_changes"):
+            task(self.root, ws, row, lambda: Check(0, "", ""),
+                 emit, None, None, "done", lane, False, None, [], "task", lambda: None,
+                 writes=True, writer_reply="I left an empty commit.")
+        self.assertEqual(row["reason"], "agent's last message: I left an empty commit.")
+
+    def test_harness_no_change_records_failed_stop_and_last_reply(self):
+        lane = lanes.ensure_lane(self.cfg, 'harness')
+        run_dir = self.root / 'run'
+        run_dir.mkdir()
+        (run_dir / 'messages.jsonl').write_text(
+            '{"event":"turn","text":"I checked the lane."}\n'
+            '{"event":"turn","text":""}\n')
+        finalizer = runpy.run_path(str(HERE.parents[2] / 'ops/bin/finalize-run'))
+        finalize = finalizer["finalize"]
+        term = {"stop": "done", "verdict": "pass", "harness_lane": lane}
+        with patch.dict(finalize.__globals__, {
+            "step_check": Mock(return_value={"verdict": "pass"}),
+            **{step: Mock() for step in ("step_render", "step_transcript", "commit_harness_lane",
+                                        "step_row", "finalize_trace", "step_envelope")},
+            "step_publish": Mock(return_value=None),
+            "step_sandbox": Mock(return_value=({}, [])),
+            "sandbox_tools": Mock(),
+            "sandbox_summary": Mock(),
+        }):
+            # These two steps normally populate the finalizer's result.
+            def record_row(run_dir, term, check, steps, result, by_tool):
+                self.assertEqual(check["verdict"], "fail")
+                steps.update(row="appended", publish="ok")
+            finalize.__globals__["step_row"].side_effect = record_row
+            result = finalize(run_dir, term)
+        self.assertEqual((result["verdict"], result["stop"]), ("fail", "no_changes"))
+        self.assertEqual(json.loads((run_dir / 'check.json').read_text())["verdict"], "fail")
+        self.assertEqual(json.loads((run_dir / 'terminal.json').read_text())["reason"],
+                         "agent's last message: I checked the lane.")
 
     def test_lane_slugs_pin_allowed_characters_length_and_main_collision(self):
         for name in ('a', 'a.b_c-9', 'a' * 63):

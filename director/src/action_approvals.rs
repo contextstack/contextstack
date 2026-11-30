@@ -45,7 +45,7 @@ pub(crate) const VIEW: View = View {
     },
 };
 
-const RECORD: &str = "json_patch(json_remove(request,'$.owner_only'),json_object('id',id,'job_id',job_id,'run_id',run_id,'status',status,
+const RECORD: &str = "json_patch(json_remove(request,'$.owner_only','$.lead_requested'),json_object('id',id,'job_id',job_id,'run_id',run_id,'status',status,
     'conversation_id',conversation_id,'created_at',created_at,'revision',revision,'reviewer_model',reviewer_model,'verdict',verdict,'review_reason',review_reason,
     'decided_by',decided_by,'decided_at',decided_at,'outcome',json(outcome),'claimed_at',claimed_at))";
 const CLIENT_RECORD: &str = "json_object('assignee_member_id',assigned_member_id,
@@ -72,6 +72,13 @@ fn client_record(
     mut row: Value,
     client: &Client,
 ) -> rusqlite::Result<Value> {
+    let land = row["kind"] == "land";
+    if land {
+        if row["job_id"].is_string() {
+            row["conversation_id"] = Value::Null;
+        }
+        row = crate::lead_land::with_stage(row);
+    }
     if row["kind"] == "browser_action"
         && let Some(fields) = row.as_object_mut()
     {
@@ -81,7 +88,10 @@ fn client_record(
     if client.kind == crate::access::Kind::Lead
         && let Some(fields) = row.as_object_mut()
     {
-        fields.retain(|key, _| LEAD_STATUS.contains(&key.as_str()));
+        fields.retain(|key, _| {
+            LEAD_STATUS.contains(&key.as_str())
+                || (land && matches!(key.as_str(), "stage" | "progress" | "review_reason"))
+        });
     }
     crate::projections::names(db, &mut row)?;
     let open = row["status"] == "needs_owner";
@@ -90,6 +100,19 @@ fn client_record(
 }
 
 fn client_detail(db: &ScopedConnection, id: &str, client: &Client) -> Reply {
+    let is_land = db
+        .prepare("SELECT 1 FROM land_requests WHERE +org_id=:org_id AND approval_id=?1")
+        .and_then(|mut q| q.exists([id]));
+    match is_land.and_then(|land| {
+        if land {
+            expire_land_requests(db)
+        } else {
+            Ok(())
+        }
+    }) {
+        Ok(()) => {}
+        Err(error) => return internal(&error),
+    }
     let row = db
         .query_row(
             &format!(
@@ -137,7 +160,8 @@ fn conflict() -> Reply {
 
 pub fn expire_reviews(db: &ScopedConnection) -> rusqlite::Result<()> {
     let mut stmt = db.prepare_cached(
-        "SELECT id FROM action_approvals WHERE +org_id = :org_id AND status='pending' AND job_id IS NOT NULL AND created_at < ?1",
+        "SELECT id FROM action_approvals WHERE +org_id = :org_id AND status='pending' AND job_id IS NOT NULL AND created_at < ?1
+          AND COALESCE(json_extract(request,'$.kind'),'action')!='land'",
     )?;
     let expired = stmt
         .query_map([crate::util::utc_in(-20)], |row| row.get::<_, String>(0))?
@@ -156,6 +180,16 @@ pub(crate) fn expire_land_requests(db: &ScopedConnection) -> rusqlite::Result<()
     tx.commit()
 }
 
+pub(crate) const LAND_TIMED_OUT: &str = "
+    ((status='pending' AND created_at < :pending_cutoff)
+     OR (status='needs_owner' AND reviewed_at < :decision_cutoff)
+     OR (status='approved' AND claimed_at IS NULL
+         AND COALESCE(decided_at,reviewed_at,created_at) < :decision_cutoff))";
+
+pub(crate) fn land_cutoffs() -> [String; 2] {
+    [crate::util::utc_in(-300), crate::util::utc_in(-86400)]
+}
+
 fn expire_land_in(db: &ScopedConnection) -> rusqlite::Result<()> {
     expire_open(
         db,
@@ -167,13 +201,28 @@ fn expire_land_in(db: &ScopedConnection) -> rusqlite::Result<()> {
     )?;
     expire_open(
         db,
-        "SELECT id FROM action_approvals WHERE +org_id = :org_id AND conversation_id IS NOT NULL
-         AND ((status='pending' AND created_at < ?1)
-              OR (status='needs_owner' AND reviewed_at < ?2)
-              OR (status='approved' AND claimed_at IS NULL
-                  AND COALESCE(decided_at,reviewed_at,created_at) < ?2))",
-        params![crate::util::utc_in(-300), crate::util::utc_in(-86400)],
+        &format!(
+            "SELECT id FROM action_approvals WHERE +org_id = :org_id
+         AND (conversation_id IS NOT NULL OR json_extract(request,'$.kind')='land')
+         AND {LAND_TIMED_OUT}"
+        ),
+        land_cutoffs(),
     )?;
+    let expired = db
+        .prepare(
+            "UPDATE action_approvals SET status='expired',
+             outcome=json_object('status','expired','reason','The land claim lease expired without progress.','while_landing',json('true'))
+             WHERE +org_id = :org_id AND status='approved' AND claimed_at IS NOT NULL
+               AND json_extract(request,'$.kind')='land' AND json_extract(outcome,'$.status')='unknown'
+               AND COALESCE(json_extract(request,'$.claim_progress_at'),claimed_at) <= ?1
+             RETURNING id",
+        )?
+        .query_map([crate::util::utc_in(-300)], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in expired {
+        touch(db, Record::ActionApproval, &id)?;
+        touch_conversations(db, &id)?;
+    }
     crate::lead_install::expire_claims(db)
 }
 
@@ -183,7 +232,7 @@ pub fn expire_for_job(db: &ScopedConnection, job: &str) -> rusqlite::Result<usiz
         db,
         "SELECT id FROM action_approvals
          WHERE +org_id = :org_id AND job_id=?1 AND status IN ('pending','needs_owner')
-           AND json_type(request,'$.execution') IS NULL",
+           AND json_type(request,'$.execution') IS NULL AND COALESCE(json_extract(request,'$.kind'),'action')!='land'",
         params![job],
     )
 }
@@ -195,7 +244,7 @@ pub fn expire_ended_jobs(db: &ScopedConnection) -> rusqlite::Result<usize> {
         &tx,
         "SELECT a.id FROM (SELECT * FROM action_approvals WHERE +org_id = :org_id) a JOIN (SELECT * FROM jobs WHERE +org_id = :org_id) j ON j.job_id=a.job_id
          WHERE a.status IN ('pending','needs_owner') AND j.state IN ('done','error')
-           AND json_type(a.request,'$.execution') IS NULL",
+           AND json_type(a.request,'$.execution') IS NULL AND COALESCE(json_extract(a.request,'$.kind'),'action')!='land'",
         params![],
     )?;
     tx.commit()?;
@@ -226,7 +275,8 @@ fn mark_expired(db: &ScopedConnection, id: &str) -> rusqlite::Result<bool> {
         .query_row(
             "SELECT status FROM action_approvals WHERE +org_id = :org_id AND id=?1
              AND (status IN ('pending','needs_owner')
-                  OR (conversation_id IS NOT NULL AND status='approved' AND claimed_at IS NULL))",
+                  OR ((conversation_id IS NOT NULL OR json_extract(request,'$.kind')='land')
+                      AND status='approved' AND claimed_at IS NULL))",
             [id],
             |row| row.get(0),
         )
@@ -237,13 +287,13 @@ fn mark_expired(db: &ScopedConnection, id: &str) -> rusqlite::Result<bool> {
     let changed = db.execute(
         "UPDATE action_approvals SET status='expired',
         review_reason=CASE WHEN json_extract(request,'$.kind')='browser_action' THEN ?4
-                           WHEN conversation_id IS NOT NULL THEN
+                           WHEN conversation_id IS NOT NULL OR json_extract(request,'$.kind')='land' THEN
                            CASE json_extract(request,'$.kind') WHEN 'install' THEN 'install request expired'
                              WHEN 'rollback' THEN 'rollback request expired' ELSE 'The land request expired.' END
                            ELSE COALESCE(NULLIF(review_reason,''),'job ended') END,
         outcome=json_object('status','expired','reason',
                             CASE WHEN json_extract(request,'$.kind')='browser_action' THEN ?4
-                            WHEN conversation_id IS NOT NULL THEN CASE json_extract(request,'$.kind') WHEN 'install' THEN 'install request expired'
+                            WHEN conversation_id IS NOT NULL OR json_extract(request,'$.kind')='land' THEN CASE json_extract(request,'$.kind') WHEN 'install' THEN 'install request expired'
                              WHEN 'rollback' THEN 'rollback request expired' ELSE 'land request timed out' END ELSE 'job ended' END),
         decided_at=?2
         WHERE +org_id = :org_id AND id=?1 AND status=?3 AND claimed_at IS NULL",
@@ -300,7 +350,7 @@ pub fn client(state: &State, call: &Call, client: &Client, parts: &[&str]) -> Re
                     let _ = write!(sql, " AND NOT ({OWNER_ONLY_APPROVAL})");
                 }
                 if client.kind == crate::access::Kind::Lead {
-                    sql.push_str(" AND (conversation_id = ? OR (conversation_id IS NULL");
+                    sql.push_str(" AND (conversation_id = ? OR (conversation_id IS NULL AND COALESCE(json_extract(request,'$.kind'),'action')!='land'");
                     bind.push(client.conversation_id.clone().into());
                     crate::lead::push_job_scope(
                         client,
@@ -350,7 +400,7 @@ pub fn client(state: &State, call: &Call, client: &Client, parts: &[&str]) -> Re
         ("POST", ["action-approvals", id, operation @ ("decide" | "answer")]) => {
             decide_client(&mut db, call, client, id, operation)
         }
-        _ => missing(),
+        _ => crate::server::unknown_route(),
     }
 }
 
@@ -391,6 +441,19 @@ fn decide_client(
                     "The node could not pin a local commit and base. Request landing again after checking the lane.",
                     Value::Null,
                 );
+            }
+            Ok(Some(row)) if row["kind"] == "land" && row["job_id"].is_string() => {
+                let Some(revision) = body["revision"].as_i64() else {
+                    return conflict();
+                };
+                if row["revision"] != revision {
+                    return conflict();
+                }
+                match crate::lead_land::current_job_pin(&tx, &row) {
+                    Ok(true) => {}
+                    Ok(false) => return conflict(),
+                    Err(error) => return internal(&error),
+                }
             }
             Err(error) => return internal(&error),
             _ => {}
@@ -1092,6 +1155,9 @@ fn submit(
 }
 
 pub fn node(state: &Arc<State>, call: &Call, node: i64, job: &str, parts: &[&str]) -> Reply {
+    if !matches!(parts, [] | ["capture"] | [_, "poll" | "claim" | "outcome"]) {
+        return crate::server::unknown_route();
+    }
     let body: Value = serde_json::from_slice(&call.body).unwrap_or_default();
     let Some(run) = body["run_id"]
         .as_str()
@@ -1130,11 +1196,12 @@ pub fn node(state: &Arc<State>, call: &Call, node: i64, job: &str, parts: &[&str
         return browser::preflight(&state.store, &db, job, &body);
     }
     let [id, op] = parts else {
-        return missing();
+        return crate::server::unknown_route();
     };
     let found = db
         .query_row(
             "SELECT status,request FROM action_approvals WHERE +org_id=:org_id AND id=?1
+             AND COALESCE(json_extract(request,'$.kind'),'action')!='land'
              AND ((job_id=?2 AND run_id=?3 AND json_type(request,'$.execution') IS NULL)
                 OR (json_extract(request,'$.followup_job_id')=?2 AND ?2=?3)
                 OR (?4='poll' AND job_id=?2 AND run_id=?3))",
@@ -1175,13 +1242,13 @@ pub fn node(state: &Arc<State>, call: &Call, node: i64, job: &str, parts: &[&str
                     "exit_code is required"
                 });
             };
-            match record_outcome(&db, id, &outcome.to_string()) {
+            match record_outcome(&db, id, &outcome.to_string(), None) {
                 Ok(true) => reply(&db, id),
                 Ok(false) => conflict(),
                 Err(error) => internal(&error),
             }
         }
-        _ => missing(),
+        _ => crate::server::unknown_route(),
     }
 }
 
@@ -1222,22 +1289,40 @@ pub(crate) fn record_outcome(
     db: &ScopedConnection,
     id: &str,
     outcome: &str,
+    land_claim: Option<(i64, Option<&str>)>,
 ) -> rusqlite::Result<bool> {
     let tx = db.unchecked_transaction()?;
+    let (revision, claim_id) = land_claim.unzip();
+    let claim_id = claim_id.flatten();
+    // Older nodes report only a revision. Settling after expiry requires both claim fields.
+    let claim_matches = "(?3 IS NULL OR (json_extract(request,'$.kind')='land'
+             AND json_extract(request,'$.claim_revision')=?3
+             AND (?4 IS NULL OR json_extract(request,'$.claim_id')=?4)))";
     let changed = tx.execute(
-        "UPDATE action_approvals SET outcome=?2 WHERE +org_id = :org_id AND (id=?1 AND claimed_at IS NOT NULL
-        AND json_extract(outcome,'$.status')='unknown')",
-        params![id, outcome],
+        &format!(
+            "UPDATE action_approvals SET outcome=?2,
+            status=CASE WHEN status='expired' THEN 'approved' ELSE status END
+            WHERE +org_id = :org_id AND id=?1 AND claimed_at IS NOT NULL
+              AND {claim_matches} AND ((status<>'expired' AND json_extract(outcome,'$.status')='unknown')
+              OR (status='expired' AND ?3 IS NOT NULL AND ?4 IS NOT NULL
+                  AND json_extract(outcome,'$.status')='expired'
+                  AND json_extract(outcome,'$.while_landing')=1))"
+        ),
+        params![id, outcome, revision, claim_id],
     )? > 0;
     let recorded = if changed {
         browser::finish_job(&tx, id, outcome)?;
         touch(&tx, Record::ActionApproval, id)?;
+        if land_claim.is_some() {
+            touch_conversations(&tx, id)?;
+        }
         true
     } else {
-        tx.prepare(
-            "SELECT 1 FROM action_approvals WHERE +org_id = :org_id AND id=?1 AND claimed_at IS NOT NULL AND outcome=?2",
-        )?
-        .exists(params![id, outcome])?
+        tx.prepare(&format!(
+            "SELECT 1 FROM action_approvals WHERE +org_id = :org_id
+             AND id=?1 AND claimed_at IS NOT NULL AND {claim_matches} AND outcome=?2"
+        ))?
+        .exists(params![id, outcome, revision, claim_id])?
     };
     tx.commit()?;
     Ok(recorded)
@@ -1343,6 +1428,48 @@ mod tests {
             |row| row.get(0),
         )?;
         assert!(revision > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn expired_land_claim_can_settle_once() -> Result<(), Box<dyn std::error::Error>> {
+        let (_tmp, store) = store()?;
+        let db = store.db();
+        for (status, stage) in [("succeeded", "landed"), ("failed", "red")] {
+            db.execute(
+                "UPDATE action_approvals SET status='approved',claimed_at='2000-01-01T00:00:00Z',
+                 request=?1,outcome=?2 WHERE +org_id = :org_id AND id='action'",
+                params![
+                    json!({"kind":"land","claim_id":"original","claim_revision":7}).to_string(),
+                    json!({"status":"unknown"}).to_string()
+                ],
+            )?;
+            expire_land_requests(&db)?;
+            let expired = record(&db, "action")?.ok_or("missing")?;
+            assert_eq!(crate::lead_land::stage(&expired), "expired");
+            assert_eq!(expired["outcome"]["while_landing"], true);
+            let outcome = json!({"status":status}).to_string();
+            for claim in [
+                None,
+                Some((7, None)),
+                Some((7, Some("other"))),
+                Some((8, Some("original"))),
+            ] {
+                assert!(!record_outcome(&db, "action", &outcome, claim)?);
+            }
+            let claim = Some((7, Some("original")));
+            assert!(record_outcome(&db, "action", &outcome, claim)?);
+            let settled = record(&db, "action")?.ok_or("missing")?;
+            assert_eq!(crate::lead_land::stage(&settled), stage);
+            assert!(record_outcome(&db, "action", &outcome, claim)?);
+            assert!(!record_outcome(
+                &db,
+                "action",
+                "{\"status\":\"interrupted\"}",
+                claim
+            )?);
+            assert_eq!(record(&db, "action")?, Some(settled));
+        }
         Ok(())
     }
 

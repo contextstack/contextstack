@@ -638,6 +638,14 @@ def main(argv=None) -> int:
     }
     if unmetered:
         row["unmetered"] = True
+    if not local_gate:
+        # Keep only the vendor evidence from the resolved template in the ledger.
+        snapshot = {"binary": tmpl["binary"], "harness": {"provider": tmpl.get("harness", {}).get("provider")}}
+        template_args = tmpl.get("args") or []
+        if "--model" in template_args:
+            at = template_args.index("--model")
+            snapshot["args"] = template_args[at:at + 2]
+        row["executor_template"] = snapshot
     if gid:
         row["grant"] = gid
     if lane:
@@ -735,7 +743,7 @@ def main(argv=None) -> int:
 
     protected = budget_controls if budget_broker else None
 
-    def complete(mode, stop, verdict=None, extra=None):
+    def complete(mode, stop, verdict=None, extra=None, *, writes=False, writer_reply=None):
         signal.signal(signal.SIGTERM, lambda *_: None)
         (cli_tmp / "claude-home/Library/Keychains").unlink(missing_ok=True)
         cleanup()
@@ -745,7 +753,8 @@ def main(argv=None) -> int:
             run_dir, ws, row, spec_id, str(a.get("task") or ""), task.name, started,
             check_window, mode, stop, verdict, extra, trace, lane, bool(repo_view), grant_paths,
             sandbox_policy, sandbox_caller, sandbox_read_roots, protected, tmpl.get("env_drop") or [],
-            memory_cap_mb, child_env, execution_id=execution_id, deadline=check_deadline,
+            memory_cap_mb, child_env, execution_id=execution_id, deadline=check_deadline, writes=writes,
+            writer_reply=writer_reply,
         )
         send_receipt(receipt)
 
@@ -1145,15 +1154,19 @@ def main(argv=None) -> int:
     elif native_stop == "done" and login_refresh_status in (None, "written_back", "unchanged"):
         from _provider_limits import clear_pause
         clear_pause(state_dir(CODE_ROOT), template_name)
-    if native_stop == "done" and agent_name == "reviewer" and lane and stream_kind:
-        # Only parse the final assistant reply. Tool output and stderr are not verdicts.
+    final_reply = cli.stdout or ""
+    if stream_kind:  # Only the final assistant reply: tool output and stderr are not the agent's words.
         mapper = Mapper(stream_kind)
-        for line in (cli.stdout or "").splitlines():
+        for line in final_reply.splitlines():
             mapper.text(line)
-        reply = mapper.reply().rstrip().splitlines()
+        final_reply = mapper.reply()
+    if native_stop == "done" and agent_name == "reviewer" and lane and stream_kind:
+        reply = final_reply.rstrip().splitlines()
         if reply and reply[-1].strip().casefold() in ("approve", "changes needed"):
             row["review_verdict"] = reply[-1].strip().casefold()
-    complete("task", native_stop)
+    writes = order_writes is not False and agent_profile_writes(CODE_ROOT / "agents", agent_name) is True
+    # A writing agent's closing words travel with the receipt: they say why, should it have changed nothing.
+    complete("task", native_stop, writes=writes, writer_reply=redact(final_reply)[-2000:] if writes else None)
 
 
 if __name__ == "__main__":

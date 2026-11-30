@@ -28,14 +28,18 @@ with scratch_dir(prefix="tick-terminal-seat-") as raw:
     def write(rows):
         tick.Q.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
-    running = {"id": "old-job", "state": "running", "pid": os.getpid()}
+    from _estate_io import worker_boot_id
+    from _job_identity import _pid_identity
+    identity = {"pid": os.getpid(), "pid_identity": _pid_identity(os.getpid()),
+                "pid_boot_id": worker_boot_id()}
+    running = {"id": "old-job", "state": "running", **identity}
     terminal = {"id": "old-job", "job": "old-job", "state": "done", "pid": 0}
     write([running, terminal])
     assert tick.occupied() == 0, "closed job with a reused live PID occupied a seat"
 
-    write([{"id": "live-job", "state": "running", "pid": os.getpid()}])
+    write([{"id": "live-job", "state": "running", **identity}])
     assert tick.occupied() == 1, "unclosed live job did not occupy a seat"
-    write([{"id": "live-job", "state": "running", "pid": os.getpid()},
+    write([{"id": "live-job", "state": "running", **identity},
            {"id": "live-job", "job": "live-job", "state": "error", "pid": 0}])
     assert tick.occupied() == 0, "terminal error did not release the seat"
 

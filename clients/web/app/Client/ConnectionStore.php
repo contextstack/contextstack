@@ -76,10 +76,11 @@ class ConnectionStore
         return $this->localCredentialPath;
     }
 
-    public function saveDevice(string $url, string $token, string $credentialId, string $name): void
+    public function saveDevice(string $url, string $token, string $credentialId, string $name, string $installation): void
     {
         $this->write(['mode' => Connection::Device, 'url' => $this->normaliseUrl($url), 'token' => $token,
-            'credential_id' => $credentialId, 'name' => $name, 'paired_at' => now()->utc()->format('Y-m-d\TH:i:s\Z')]);
+            'credential_id' => $credentialId, 'name' => $name, 'installation' => $installation,
+            'paired_at' => now()->utc()->format('Y-m-d\TH:i:s\Z')]);
     }
 
     public function saveLocal(string $url): void

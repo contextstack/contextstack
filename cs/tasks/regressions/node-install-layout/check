@@ -18,6 +18,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import time
 import urllib.request
 from pathlib import Path
@@ -26,6 +28,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _bundle  # noqa: E402
 
 CODE_ROOT = _bundle.CODE_ROOT
+sys.path.insert(0, str(CODE_ROOT / "ops/bin"))
+from _estate_io import worker_boot_id
+from _job_identity import _pid_identity
+
 INSTALL = CODE_ROOT / "scripts/node-install"
 A, B, C = "20990101-aaaaaaaaa", "20990102-bbbbbbbbb", "20990103-ccccccccc"
 problems = []
@@ -260,7 +266,8 @@ def part_layout(tmp, uv, managed):
 
     def running_row(job_id, pid):
         return {"ts": "2026-11-11T00:00:00Z", "id": job_id, "job": job_id, "director_job": job_id,
-                "spec": "specs/fx.yaml", "state": "running", "pid": pid, "origin": "dispatch"}
+                "spec": "specs/fx.yaml", "state": "running", "pid": pid, "pid_identity": _pid_identity(pid),
+                "pid_boot_id": worker_boot_id(), "origin": "dispatch"}
 
     def write_dispatch(*rows):
         (root / "state/dispatch.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
@@ -295,6 +302,16 @@ def part_layout(tmp, uv, managed):
                and any(j.get("job_id") == "job-nowait" for j in reason.get("active") or []),
                "--no-wait refuses with exit 2 and a JSON reason when jobs are active",
                {"rc": r.returncode, "reason": reason})
+        # Leave stdin open without a token. A refusal must return before touching the pipe.
+        release = root / "current/cs/scripts/node-release"
+        with subprocess.Popen([sys.executable, "-I", str(release), "activate", B, "--no-wait", "--director-token-from", "-"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, env=env, cwd=str(CODE_ROOT.parent)) as activation:
+            try:
+                expect(activation.wait(timeout=5) == 2, "a busy activation refuses before reading stdin")
+            finally:
+                if activation.poll() is None:
+                    activation.kill()
     finally:
         if sleeper.poll() is None:
             sleeper.kill()
@@ -505,11 +522,54 @@ def part_estate_rename(tmp, uv, managed):
     home = tmp / "home-rename"
     root = home / ".contextstack"
     _bundle.seed_python(home, A, managed)
+    _bundle.seed_python(home, B, managed)
     r, rep = node_install(home, "install", str(tmp / "bundle-a"), "--estate", "dev", "--no-load")
     expect(r.returncode == 0 and (root / "config/ESTATE").read_text() == "dev\n", "rename: installed as estate dev")
     token = tmp / "workstation-token.json"
     token.write_text(json.dumps({"token": "fake-token-not-real-0001", "installation": "inst-1", "node": "workstation"}) + "\n")
-    node = ["--node", "workstation", "--director", "http://127.0.0.1:8780", "--director-token-from", str(token), "--no-load"]
+    promoted = threading.Event()
+    revoked_token_probed = threading.Event()
+
+    class Status(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if self.path != "/fixture/promote" or self.headers.get("Authorization") != "Bearer fixture-pending-token":
+                self.send_error(401)
+                return
+            promoted.set()
+            self.send_response(204)
+            self.end_headers()
+
+        def do_GET(self):
+            if self.path != "/api/v1/nodes/me/status":
+                self.send_error(404)
+                return
+            auth = self.headers.get("Authorization")
+            if auth == "Bearer fake-token-not-real-0001" and promoted.is_set():
+                revoked_token_probed.set()
+            valid = auth == "Bearer fixture-pending-token" or (
+                auth == "Bearer fake-token-not-real-0001" and not promoted.is_set())
+            self.send_response(200 if not auth or valid else 401)
+            self.send_header("ContextStack-Installation", "inst-1")
+            self.end_headers()
+            self.wfile.write(b'{"last_seen_at": null}' if valid else b'{}')
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Status) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}"
+            check_node_credentials(tmp, home, root, token, url, revoked_token_probed)
+        finally:
+            server.shutdown()
+            thread.join()
+    node_install(home, "uninstall", "--no-load")
+
+
+def check_node_credentials(tmp, home, root, token, url, revoked_token_probed):
+    node = ["--node", "workstation", "--director", url, "--director-token-from", str(token), "--no-load"]
     r, rep = node_install(home, "install", str(tmp / "bundle-a"), "--estate", "workstation", *node)
     expect(r.returncode == 1 and "config/ESTATE is 'dev'" in rep.get("refused", ""),
            "rename: --node workstation is refused while config/ESTATE says dev (run estate-cutover first): %s" % rep.get("refused"))
@@ -529,9 +589,78 @@ def part_estate_rename(tmp, uv, managed):
            and "fake-token-not-real-0001" not in r.stdout + r.stderr,
            "rename: --estate workstation --node workstation registers node workstation; the node plist sets the install's CS_STATE_ROOT and "
            "CS_CONFIG_ROOT; the token goes only to node.env (0600): %s" % rep.get("refused"))
-    node_install(home, "uninstall", "--no-load")
+    previous = envf.read_bytes()
+    token.write_text("fixture-expired-token")
+    r, rep = node_install(home, "install", str(tmp / "bundle-b"), *node)
+    refusal = rep.get("refused", "")
+    candidate = root / "releases" / B
+    complete = (candidate / ".complete").is_file()
+    same_credential = envf.is_file() and envf.read_bytes() == previous
+    current = os.readlink(root / "current") if (root / "current").is_symlink() else None
+    expect(r.returncode == 1 and "current credential kept" in refusal and complete
+           and same_credential and current == "releases/" + A,
+           "an invalid replacement leaves the current credential and release in place",
+           f"exit={r.returncode} (expected 1), refusal={refusal!r} (expected 'current credential kept'), "
+           f"candidate staged={complete} (expected True), credential matches={same_credential} (expected True), "
+           f"current={current!r} (expected 'releases/{A}')")
+    if not complete:
+        return
 
+    token.write_text("fixture-pending-token")
+    # An invalid catalog fails activation after current and the token file have changed.
+    catalog = candidate / "gateway/models.json"
+    models = catalog.read_bytes()
+    catalog.write_text("{")
+    installed = root / "current/cs"
+    env = _bundle.dead_network_env(home, NODE_INSTALL_USER_PATH=f"{home}/.local/bin:/usr/bin:/bin")
+    command = [str(installed / ".venv/bin/python3"), "-I", str(installed / "scripts/node-release"), "activate", B, *node]
+    r = subprocess.run(command,
+                       env=env, capture_output=True, text=True)
+    refusal = _bundle.report(r.stdout).get("refused")
+    same_credential = envf.is_file() and envf.read_bytes() == previous
+    current = os.readlink(root / "current") if (root / "current").is_symlink() else None
+    expect(r.returncode == 1 and "old release " + A + " is back" in (refusal or "")
+           and same_credential and current == "releases/" + A,
+           "a failed activation restores the previous node credential before rolling back",
+           f"exit={r.returncode} (expected 1), refusal={refusal!r} (expected 'old release {A} is back'), "
+           f"credential matches={same_credential} (expected True), current={current!r} (expected 'releases/{A}')")
+    catalog.write_bytes(models)
+    runner = """
+import runpy, sys, urllib.request
+from types import SimpleNamespace
 
+script = sys.argv.pop(1)
+rid = sys.argv[2]
+url = sys.argv[sys.argv.index("--director") + 1]
+sys.argv[0] = script
+release = runpy.run_path(script)
+activation = release["activate"].__globals__
+activation["service_backend"] = lambda: SimpleNamespace(check=lambda: None, linger_warning=lambda: None)
+activation["reload_units"] = lambda: None
+activation["unload_agent"] = lambda *args, **kwargs: None
+
+def load(label, *_):
+    if label == release["LISTEN_LABEL"] and release["current_id"]() == rid:
+        request = urllib.request.Request(url + "/fixture/promote", method="POST",
+                                         headers={"Authorization": "Bearer fixture-pending-token"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=3):
+            pass
+        raise release["Refused"]("fixture failure after listener authenticated")
+    return "loaded"
+
+activation["load_agent"] = load
+sys.exit(release["main"]())
+"""
+    r = subprocess.run([*command[:2], "-c", runner, *command[2:-1], "--force"],
+                       env=env, capture_output=True, text=True)
+    refusal = _bundle.report(r.stdout).get("refused", "")
+    expect(r.returncode == 1 and "fixture failure after listener authenticated" in refusal
+           and "old release " + A + " is back" in refusal and "credential stayed on the new token" in refusal
+           and revoked_token_probed.is_set()
+           and "fixture-pending-token" in envf.read_text() and os.readlink(root / "current") == "releases/" + A,
+           "a failed activation rolls back the release and retains the promoted node credential",
+           refusal or r.stderr)
 
 def part_kit_root_compat(tmp, uv):
     """Only the current code root is resolved; retired roots are rejected."""

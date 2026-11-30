@@ -299,3 +299,21 @@ test('authorization_changed and revoked load the page again instead of applying 
         stream.stop();
     }
 });
+
+test('land_request.updated reaches the page as a change of kind land_request', async () => {
+    const server = fakeServer();
+    const stream = new SharedStream('/stream-land', server.open);
+    const page = scope();
+    stream.join(page);
+    await tick();
+    server.push('event: hello\ndata: {}');
+    await tick();
+    await tick();
+
+    server.push('event: land_request.updated\ndata: {"id":"act_land","job_id":"job_lane","revision":7,"stage":"landing","progress":{"step":"gate","elapsed_s":3.5,"rules_failed":0}}');
+    await tick();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual(page.calls.at(-1), ['applyStream', [{ id: 'act_land', job_id: 'job_lane', revision: 7, stage: 'landing',
+        progress: { step: 'gate', elapsed_s: 3.5, rules_failed: 0 }, kind: 'land_request' }], []]);
+    stream.stop();
+});

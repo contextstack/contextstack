@@ -46,6 +46,7 @@
     "cs/ops/bin/_cli_native.py",
     "cs/ops/bin/_estate_io.py",
     "cs/ops/bin/_land_check.py",
+    "cs/ops/bin/_land_prefetch.py",
     "cs/ops/bin/_toolchains.py",
     "cs/ops/bin/_land_host_probes.py",
     "cs/ops/bin/_check_grader.py",

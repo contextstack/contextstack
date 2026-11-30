@@ -26,6 +26,10 @@ fn allowlist(db: &ScopedConnection) -> Result<Vec<Pair>, No> {
     filter_pairs(db, pairs, false)
 }
 
+pub fn has_recipient(db: &ScopedConnection, from: &str) -> bool {
+    allowlist(db).is_ok_and(|pairs| pairs.iter().any(|pair| pair.from_conversation == from))
+}
+
 fn archived(db: &ScopedConnection, id: &str) -> Result<Option<bool>, No> {
     db.query_row(
         "SELECT archived_at IS NOT NULL FROM conversations WHERE +org_id=:org_id AND conversation_id=?1",

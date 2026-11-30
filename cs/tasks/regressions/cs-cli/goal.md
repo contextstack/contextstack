@@ -30,10 +30,10 @@ running the release's own `code_root/scripts/cs`, the check must show:
    node-install (current moves; an unknown id is refused, current kept).
 7. `CS_PLATFORM=linux`: start and status explain an unreachable systemd user manager;
    doctor still runs without a traceback. A HOME without an install: a clear message.
-8. `cs ui --print` prints a one-time Director UI URL from a stub
-   `bin/director-rs ui-link` with the install's `--data-dir` and a
-   non-default `--listen`; `cs ui` opens it via `open`/`xdg-open` on
-   PATH; no install is a clear error. The URL is never written to a log.
+8. `cs pair` against a stub
+   Director: the host credential for the local one, never sent elsewhere;
+   `--accept` saves an owner-only credential for a remote one; redirects are
+   refused; no token is printed.
 9. No value from `config/node.env`, a credentials file, a plist's or
    launchctl's environment, or a `*_API_KEY=` log line appears in any output
    or shim call; `security` is never called. ContextStack-owned PATH links

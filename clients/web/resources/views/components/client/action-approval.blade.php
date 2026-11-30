@@ -27,13 +27,19 @@
         $status === 'approved' => [__('Approved by the reviewer'), 'green'],
         default => [$status, 'zinc'],
     };
-    $waiting = $status === 'needs_owner';
     $isLand = ($approval['kind'] ?? null) === 'land';
-    // Decide controls show only when the Director advertises the capability and the assignment allows it; a land
-    // also needs its commit pinned (CLIENT-API.md "Hosted land approvals").
-    // The approval's own `actions.decide`, when the Director sends it, alone decides.
-    $decidable = $waiting && \App\Client\RecordActions::allows($approval, 'decide', fn (): bool => \App\Client\NeedsYou::answerable(['approval' => $id, 'backlog' => null, 'assignee' => is_string($approval['assignee_member_id'] ?? null) ? $approval['assignee_member_id'] : null], $approval)
-        && (! $isLand || filled($approval['commit'] ?? null)));
+    // A land requested from a job (CLIENT-API.md "Request landing from a job") says where it is in `stage`: it has
+    // no command or reviewer of its own, and shows the stage list instead of a command's outcome.
+    $jobLand = \App\Client\LandRequest::is($approval);
+    $waiting = \App\Livewire\ApprovalsPage::waits($approval);
+    if ($jobLand && $waiting) {
+        [$label, $color] = [\App\Client\NeedsYou::assignment($approval), 'amber'];
+    } elseif ($jobLand) {
+        [$label, $color] = [\App\Client\LandRequest::label(\App\Client\LandRequest::stage($approval)), match (\App\Client\LandRequest::stage($approval)) {
+            'landed' => 'green', 'red', 'refused', 'denied' => 'red', default => 'zinc' }];
+    }
+    // Decide controls show only when the approval's own `actions.decide` says so (CLIENT-API.md §3).
+    $decidable = $waiting && \App\Client\RecordActions::allows($approval, 'decide');
 @endphp
 
 @if (\App\Client\ReleaseApproval::is($approval))
@@ -59,6 +65,13 @@
         <x-client.land-facts :approval="$approval" />
     @endif
 
+    @if ($jobLand)
+        <x-client.land-request-status :request="$approval" />
+        @if ($showJob)
+            <p class="text-sm"><span class="text-zinc-500">{{ __('Task lane') }}:</span>
+                <flux:link :href="route('lanes.show', $approval['job_id'])" wire:navigate class="font-mono text-xs" data-test="approval-job">{{ $approval['job_id'] }}</flux:link></p>
+        @endif
+    @else
     <pre class="overflow-x-auto whitespace-pre-wrap break-all rounded-md bg-black/5 px-3 py-2 font-mono text-[13px] dark:bg-white/[.07]" data-test="approval-command">{{ $command }}</pre>
 
     <dl class="grid gap-x-4 gap-y-2 text-sm sm:grid-cols-[8rem_minmax(0,1fr)]">
@@ -105,6 +118,7 @@
             <dd><flux:link :href="route('lanes.show', $approval['job_id'])" wire:navigate class="font-mono text-xs" data-test="approval-job">{{ $approval['job_id'] }}</flux:link></dd>
         @endif
     </dl>
+    @endif
 
     @if ($waiting && ! $decidable)
         <p class="text-xs text-zinc-500" data-test="approval-read-only">
@@ -114,9 +128,9 @@
         <div class="flex flex-wrap items-center gap-2">
             <flux:button size="sm" variant="primary" icon="check" wire:click="decideApproval(@js($id), 'approve')" data-test="approve-action">{{ __('Approve') }}</flux:button>
             <flux:button size="sm" variant="danger" icon="x-mark" wire:click="decideApproval(@js($id), 'deny')" data-test="deny-action">{{ __('Deny') }}</flux:button>
-            <span class="text-xs text-zinc-500">{{ __('Approving lets the agent run this once, with only what it asked for.') }}</span>
+            <span class="text-xs text-zinc-500">{{ $jobLand ? __('Approving lands exactly this pin; if the lane moves, you are asked again.') : __('Approving lets the agent run this once, with only what it asked for.') }}</span>
         </div>
-    @else
+    @elseif (! $jobLand)
         <p class="text-xs text-zinc-500" data-test="approval-outcome">
             @if ($outcome === 'succeeded')
                 {{ __('It ran and succeeded.') }}

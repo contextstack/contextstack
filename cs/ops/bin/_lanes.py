@@ -14,7 +14,14 @@ A job's spec names `repo:` and `lane:` (both or neither). The repo name resolves
                                                                   themselves: then the explicit gate is skipped
                     "gate_timeout_s": 3600,
                     "land_check": "sandbox",                      opts a repo into the sandboxed land check
-                                                                  (ContextStack-layout pre-fetch only for now)
+                    "land_prefetch": [{"kind": "npm", "path": "web"}],
+                                                                  the dependency projects it pre-fetches (npm,
+                                                                  composer, uv, cargo); absent: discovered in
+                                                                  the checkout; []: none
+                    "land_build": [{"path": "web", "run": "build"}],
+                                                                  npm scripts the sandboxed land check then runs
+                                                                  offline, in order, before the gate; each path an
+                                                                  npm project it pre-fetches; absent or []: none
                     "land": "squash"},                            squash (one commit) or merge (--no-ff)
    "ai-usage-ledger": "/Users/me/sites/ai-usage-ledger"}          short form: the path, every default
 
@@ -48,10 +55,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _lane_policy import lane_changed_names, refuse_agent_configs
 from _harvest_git import environment as git_environment, host_git
+from _land_prefetch import check_build, projects, validate_build, validate_override
+from _job_reason import diagnostic_tail
 
 LANE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 DEFAULTS = {"branch": "main", "hooks_path": None, "gate": None, "gate_steps": None, "hook_gated": [],
-            "gate_timeout_s": 3600, "land": "squash", "land_check": "host", "tracked_secret_allowlist": []}
+            "gate_timeout_s": 3600, "land": "squash", "land_check": "host", "land_prefetch": None,
+            "land_build": None, "tracked_secret_allowlist": []}
 TAIL = 4000
 
 
@@ -344,11 +354,26 @@ def repo_config(name, *, repos=None):
         raise LaneError("repo %r: land must be squash or merge" % name)
     if cfg["land_check"] not in ("host", "sandbox"):
         raise LaneError("repo %r: land_check must be host or sandbox" % name)
+    if cfg["land_prefetch"] is not None:
+        try:
+            cfg["land_prefetch"] = validate_override(cfg["land_prefetch"])
+        except ValueError as error:
+            raise LaneError("repo %r: %s" % (name, error)) from None
+    if cfg["land_build"] is not None:
+        try:
+            cfg["land_build"] = validate_build(cfg["land_build"])
+        except ValueError as error:
+            raise LaneError("repo %r: %s" % (name, error)) from None
     if not isinstance(cfg["hook_gated"], list):
         raise LaneError("repo %r: hook_gated must be a list of path prefixes" % name)
     validate_secret_allowlist(cfg)
     if not (cfg["path"] / ".git").exists():
         raise LaneError("repo %r: %s is not a git checkout" % (name, cfg["path"]))
+    if cfg["land_build"]:
+        try:
+            check_build(cfg["path"], cfg["land_build"], projects(cfg["path"], cfg["land_prefetch"]))
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            raise LaneError("repo %r: %s" % (name, error)) from None
     return cfg
 
 
@@ -742,11 +767,14 @@ def _commit_lane_index(main, lane, lane_path, message):
     return new
 
 
+LANE_ADD = ("add", "-A", "--", ".", ":(exclude).cs-*", ":(exclude).cs-*/**")
+
+
 def commit_lane(lane_dir, message, *, main, lane):
     """Commit everything in the worktree on its lane branch, without hooks: the gate runs when the lane lands.
     Returns the new commit, or None when there was nothing to commit."""
     main, lane_path = Path(main).resolve(), Path(lane_dir).resolve()
-    if lane_git(main, lane, lane_path, "add", "-A", "--", ".", ":(exclude).cs-*", ":(exclude).cs-*/**").returncode != 0:
+    if lane_git(main, lane, lane_path, *LANE_ADD).returncode != 0:
         raise LaneError("git add failed in %s" % lane_path)
     if lane_git(main, lane, lane_path, "diff", "--cached", "--quiet").returncode == 0:
         return None
@@ -770,16 +798,26 @@ def commit_tracked_lane_changes(lane_dir, message, *, main, lane):
 # ---- landing -----------------------------------------------------------------------------------------------------
 
 def failed_lines(text):
+    rules = [line for line in text.splitlines() if line.startswith("check: FAIL — ")]
+    if rules:
+        return rules[:20]
     lines = [line.strip() for line in text.splitlines() if re.search(r"\bFAIL\b|^FAILED|^error:", line.strip())]
     return lines[:20] or [line.strip() for line in text.strip().splitlines()[-3:]]
 
 
 # After land() decides, `cs land` reports the outcome to the Director (ops/bin/_land_record.py)
 def land(name, lane, message=None, *, allow_agent_config=False, state=None, expected=None, owner_approved=False,
-         host_probes=False, yes_host_probes=False):
+         host_probes=False, yes_host_probes=False, expected_check=None, progress_dir=None):
     """Land lane/<lane> on the repo's main branch. Returns (exit code, result): 0 landed, 1 red or conflict (main
     reset to where it was), 2 refused before anything changed."""
     result = {"ok": False, "repo": name, "lane": lane, "branch": "lane/%s" % lane}
+
+    def progress(step):
+        if progress_dir is not None:
+            with (progress_dir / "steps").open("a", encoding="ascii") as handle:
+                handle.write(step + "\n")
+
+    progress("inspect")
 
     def refused(reason, **more):
         result.update(status="refused", reason=reason, **more)
@@ -790,6 +828,8 @@ def land(name, lane, message=None, *, allow_agent_config=False, state=None, expe
         check_lane(cfg, lane)
     except LaneError as error:
         return refused(str(error))
+    if expected_check is not None and cfg["land_check"] != expected_check:
+        return refused("the approved land_check mode changed")
     if yes_host_probes and not host_probes:
         return refused("--yes-host-probes requires --host-probes")
     if host_probes and cfg["land_check"] != "sandbox":
@@ -822,7 +862,8 @@ def land(name, lane, message=None, *, allow_agent_config=False, state=None, expe
                 try:
                     entered_land = True
                     return _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, state,
-                                 expected, owner_approved, host_probes, yes_host_probes)
+                                 expected, owner_approved, host_probes, yes_host_probes, progress,
+                                 progress_dir / "gate" if progress_dir is not None else None)
                 finally:
                     os.ftruncate(fd, 0)
         except LaneBusy as error:
@@ -899,7 +940,7 @@ def host_only_coverage(output):
 
 
 def _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, state,
-          expected, owner_approved, host_probes, yes_host_probes):
+          expected, owner_approved, host_probes, yes_host_probes, progress, gate_output):
     from _process_group import stop_group
 
     main, branch = cfg["path"], result["branch"]
@@ -1021,6 +1062,8 @@ def _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, st
         nonlocal gate_proc, managed_gate
         if interrupted:
             raise GateInterrupted
+        capture = (land_worktree.enter_context(gate_output.open("a+", encoding="utf-8", errors="replace"))
+                   if gate_output is not None else None)
         if sandboxed:
             from _muse import Cancelled, run_process
 
@@ -1029,7 +1072,8 @@ def _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, st
                 return 124, "FAIL: sandboxed land check exceeded its total time limit"
             managed_gate = True
             try:
-                done = run_process(argv, str(cwd), env, remaining, memory_cap_mb=memory_cap_mb)
+                output_args = {"merged_output": capture} if capture is not None else {}
+                done = run_process(argv, str(cwd), env, remaining, memory_cap_mb=memory_cap_mb, **output_args)
             except (Cancelled, KeyboardInterrupt):
                 raise GateInterrupted from None
             except subprocess.TimeoutExpired as error:
@@ -1041,29 +1085,39 @@ def _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, st
             if getattr(done, "forced_stop", None) == "memory_cap":
                 return 1, output + "\nFAIL: land check exceeded its job memory cap\n"
             return done.returncode, output
-        gate_proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        gate_proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE if capture is None else capture,
+                                     stderr=subprocess.STDOUT,
                                      text=True, env=env, stdin=subprocess.DEVNULL, start_new_session=True)
+        timed_out = False
         try:
             if interrupted:
                 raise GateInterrupted
             output, _ = gate_proc.communicate(timeout=int(cfg["gate_timeout_s"]))
             rc = gate_proc.returncode
         except subprocess.TimeoutExpired:
+            timed_out = True
             stop_group(gate_proc)
             output, _ = gate_proc.communicate()
             rc = 124
         except GateInterrupted:
             stop_group(gate_proc)
             gate_proc.wait()
-            gate_proc.stdout.close()
+            if gate_proc.stdout is not None:
+                gate_proc.stdout.close()
             gate_proc = None
             raise
         gate_proc = None
+        if capture is not None:
+            capture.seek(0)
+            output = capture.read()
+        if timed_out:
+            output = (output or "") + "\nFAIL: land check timed out"
         return rc, output or ""
 
     try:
         for sig in (signal.SIGTERM, signal.SIGINT):
             old_handlers[sig] = signal.signal(sig, _on_land_signal)
+        progress("merge")
         if sandboxed:
             done = git(main, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", before, lane_tip)
             tree, *conflicts = done.stdout.rstrip("\0").split("\0")
@@ -1101,6 +1155,7 @@ def _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, st
             return refused("land interrupted")
         hooks_cover = bool(cfg["hooks_path"]) and any(f.startswith(tuple(cfg["hook_gated"])) for f in files)
         result["gate"] = {"hooks": cfg["hooks_path"] or "repo default", "command": None}
+        progress("gate")
         if sandboxed:
             from _job_memory import job_memory_cap_bytes
             from _land_check import (KILL_SWITCH, keep_failure_logs, sandbox_gate, sandbox_readiness, uncovered,
@@ -1113,7 +1168,7 @@ def _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, st
             if dispatcher and any(f == "clients/web/package.json" or f.startswith("clients/web/resources/js/")
                                   for f in files):
                 command = "(\n%s\n) && (cd clients/web && node --test 'resources/js/**/*.test.js')" % command
-            result["gate"].update(mode="sandbox", command=command, prefetch=[])
+            result["gate"].update(mode="sandbox", command=command, prefetch=[], build=[])
             gate = result["gate"]
             kill_switch = KILL_SWITCH % repos_file()
             try:
@@ -1147,7 +1202,8 @@ def _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, st
                 sandbox_deadline = time.monotonic() + int(cfg["gate_timeout_s"])
                 worktree, argv, env, host_only, pointer = land_worktree.enter_context(
                     sandbox_gate(main, common, before, tree, scratch_root, estate, git, out,
-                                 run_gate, result["gate"]["prefetch"]))
+                                 run_gate, gate["prefetch"], cfg["land_prefetch"], build=cfg["land_build"],
+                                 build_record=gate["build"]))
                 expected_probes = set(probes) | host_only
                 report(gate, expected_probes)
                 gate_rc, gate_out = run_gate([*argv, command], worktree, env)
@@ -1163,7 +1219,7 @@ def _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, st
                     failures = run_probes(main, before, tree, scratch_root, probes, run_gate, gate, git, out)
                     if failures:
                         result.update(status="red", stage="host-probes", failed=failed_lines("\n".join(failures)),
-                                      output_tail="\n".join(failures)[-TAIL:], main_unchanged=True)
+                                      output_tail=diagnostic_tail("\n".join(failures)), main_unchanged=True)
                         return 1, result
                     if gate["uncovered"]:
                         return refused("needs owner host probes: some probes remain uncovered",
@@ -1174,7 +1230,7 @@ def _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, st
                 return refused(str(error), main_unchanged=True)
             if gate_rc:
                 result.update(status="red", stage="gate", failed=failed_lines(gate_out),
-                              output_tail=gate_out[-TAIL:], main_unchanged=True)
+                              output_tail=diagnostic_tail(gate_out), main_unchanged=True)
                 return 1, result
         elif cfg["gate"] and not hooks_cover:
             result["gate"]["command"] = cfg["gate"]
@@ -1186,7 +1242,7 @@ def _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, st
                 gate_rc, gate_out = 1, str(error)
             if gate_rc != 0:
                 restore()
-                result.update(status="red", stage="gate", failed=failed_lines(gate_out), output_tail=gate_out[-TAIL:])
+                result.update(status="red", stage="gate", failed=failed_lines(gate_out), output_tail=diagnostic_tail(gate_out))
                 return 1, result
 
         if not sandboxed and not hooks_cover and cfg["gate"]:
@@ -1201,6 +1257,7 @@ def _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, st
                 return refused("the lane's commit message starts with check-red:; land it with -m")
         if interrupted:  # a signal after the gate (gate_proc gone, so the handler only set the flag)
             return refused("land interrupted")
+        progress("commit")
         commit_env = {"CS_LAND_COMMIT": "1", "CS_LAND_CHECK_RECEIPT": ""}
         if sandboxed:
             head = out(main, "rev-parse", "HEAD")
@@ -1235,7 +1292,7 @@ def _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, st
             if wrong_tree and after != before:
                 text += "\nFAIL: committed tree differs from the checked merge tree"
             restore()
-            result.update(status="red", stage="commit", failed=failed_lines(text), output_tail=text[-TAIL:])
+            result.update(status="red", stage="commit", failed=failed_lines(text), output_tail=diagnostic_tail(text))
             return 1, result
         if hooks_cover and not sandboxed:
             result["gate"]["host_only_covered"] = host_only_coverage(commit.stdout + commit.stderr)
@@ -1247,7 +1304,8 @@ def _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, st
             if gate_proc is not None:
                 stop_group(gate_proc)
                 gate_proc.wait()
-                gate_proc.stdout.close()
+                if gate_proc.stdout is not None:
+                    gate_proc.stdout.close()
         finally:
             try:
                 if not committed and main_updated:

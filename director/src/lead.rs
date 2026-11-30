@@ -223,7 +223,8 @@ pub fn guard(db: &ScopedConnection, call: &Call, c: &Client, parts: &[&str]) -> 
                 };
                 visible(db, c, kind, id)
             }
-            ("POST", ["jobs", id, "cancel"]) => may_control(db, c, Record::Job, id),
+            ("GET", ["land-requests", id]) => crate::lead_land::standalone_visible(db, c, id),
+            ("POST", ["jobs", id, "cancel" | "land"]) => may_control(db, c, Record::Job, id),
             ("POST", ["runs", id, "decision"]) => may_control(db, c, Record::Run, id),
             ("POST", ["intents", id, "jobs"]) | ("PUT", ["intents", id, "owner-messages", ..]) => {
                 may_control_intent(db, c, id)

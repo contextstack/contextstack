@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Lead host fetches a lead credential from the Director node API when none is stored."""
+import http.client
 import http.server
 import json
 import os
@@ -8,11 +9,13 @@ import stat
 import sys
 import threading
 import urllib.parse
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(next(p / "tasks/regressions/_lib" for p in Path(__file__).resolve().parents if (p / "tasks/regressions/_lib").is_dir())))
 from hermetic_env import hermetic_env
+from http_fixture import read_request_body
 import shutil
 import tempfile
 
@@ -45,10 +48,6 @@ class FakeDirector:
             def log_message(self, *args):
                 pass
 
-            def _read_body(self):
-                length = int(self.headers.get("Content-Length") or 0)
-                return self.rfile.read(length) if length else b""
-
             def _json(self, status, body):
                 data = json.dumps(body).encode()
                 self.send_response(status)
@@ -61,10 +60,10 @@ class FakeDirector:
                 self.wfile.write(data)
 
             def do_POST(self):
+                read_request_body(self)
                 headers = {k.lower(): v for k, v in self.headers.items()}
                 auth = headers.get("authorization") or ""
                 if "/api/v1/nodes/me/" in self.path:
-                    self._read_body()
                     path = self.path.split("/api/v1/nodes/me/", 1)[-1]
                     if auth == "Bearer " + director.token and path.endswith("/lead-credential"):
                         cid = urllib.parse.unquote(path[: -len("/lead-credential")].rstrip("/").split("/")[-1])
@@ -120,6 +119,15 @@ try:
     jobs.mkdir(parents=True)
     cid = "con_fetch"
     fake = FakeDirector()
+    with closing(http.client.HTTPConnection("127.0.0.1", fake.server.server_port, timeout=5)) as conn:
+        conn.request("POST", "/wrong-path", body=b'{"fixture":true}')
+        response = conn.getresponse()
+        response.read()
+        expect(response.status == 404, "unknown POST route returns 404")
+        conn.request("GET", "/wrong-path")
+        response = conn.getresponse()
+        response.read()
+        expect(response.status == 404, "unknown POST body is consumed before the next request")
     spool = {
         "version": 1,
         "receiver": {
@@ -154,6 +162,10 @@ try:
 
     # Stale lead credential: Client API 401, node refetch, one retry succeeds.
     fake2 = FakeDirector()
+    # The node mints lead credentials only from its own Director (its spool receiver), never from a URL a
+    # conversation's meta.json names, so this node belongs to fake2 for the refetch case.
+    spool["receiver"]["url"] = fake2.url
+    (cfg / "policy/spool.json").write_text(json.dumps(spool))
     cid2 = "con_refetch"
     sess2 = state / "lead-sessions" / cid2
     sess2.mkdir(parents=True, exist_ok=True)

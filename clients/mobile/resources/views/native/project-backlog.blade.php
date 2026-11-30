@@ -12,7 +12,7 @@
             @if ($problem !== '')
                 <native:text ref="problem" class="text-sm text-theme-destructive">{{ $problem }}</native:text>
             @endif
-            @include('native.partials.signed-out')
+            @include('native.partials.signed-out', ['screen' => $this])
 
             @if ($this->waitingOnYou() !== [])
                 <native:text class="text-sm font-bold text-theme-on-surface">Waiting on you</native:text>
@@ -63,8 +63,11 @@
 
                 @php($needsYou = \App\Native\NeedsYou::ofBacklogItem($item))
                 @php($options = \App\Native\NeedsYou::options($needsYou))
-                @if (! $this->can('edit_backlog'))
-                    <native:text class="text-sm text-theme-on-surface-variant">Your role can read this backlog; changing it is not yours on this Director.</native:text>
+                @if (! $this::action($item, 'answer') && ! $this::mayChangeStatus($item))
+                    <native:text ref="read-only" class="text-sm text-theme-on-surface-variant">You can read this item; changing it is not yours on this Director.</native:text>
+                @endif
+                @if (! $this::action($item, 'answer'))
+                    {{-- Nothing to answer here. --}}
                 @elseif ($options !== [])
                     <native:row class="w-full gap-2 mt-2">
                         @foreach ($options as $option)
@@ -77,15 +80,19 @@
                     <native:button label="I've answered: clear it" variant="primary" class="w-full mt-2" @tap="clearOwnerBlocker('{{ $item['item_id'] }}')" />
                 @endif
 
-                @if ($this->can('edit_backlog'))
+                @if ($this::mayChangeStatus($item))
+                {{-- Each status button follows its own transition action. --}}
                 <native:row class="w-full gap-3 mt-2">
-                    @if (in_array($item['status'] ?? 'next', ['next', 'blocked'], true))
+                    @if ($this::action($item, 'start'))
                         <native:button label="Start" variant="secondary" class="flex-1" @tap="setStatus('{{ $item['item_id'] }}', 'now')" />
                     @endif
-                    @if (in_array($item['status'] ?? 'next', Backlog::Open, true))
+                    @if ($this::action($item, 'done'))
                         <native:button label="Done" variant="success" class="flex-1" @tap="setStatus('{{ $item['item_id'] }}', 'done')" />
+                    @endif
+                    @if ($this::action($item, 'drop'))
                         <native:button label="Drop" variant="destructive" class="flex-1" @tap="setStatus('{{ $item['item_id'] }}', 'dropped')" />
-                    @else
+                    @endif
+                    @if ($this::action($item, 'reopen'))
                         <native:button label="Reopen" variant="secondary" class="flex-1" @tap="setStatus('{{ $item['item_id'] }}', 'next')" />
                     @endif
                 </native:row>

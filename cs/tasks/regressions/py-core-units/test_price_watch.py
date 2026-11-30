@@ -232,7 +232,10 @@ class PriceWatchSchedule(unittest.TestCase):
         file_root = self.root / "delivery"
         file_root.mkdir()
         (config_dir / "delivery.json").write_text(json.dumps({"file_root": str(file_root)}))
-        (config_dir / "install.json").write_text(json.dumps({"director": self.env["FIXTURE_PAGE"]}))
+        (config_dir / "install.json").write_text(json.dumps({
+            "director": self.env["FIXTURE_PAGE"], "serve_director_rs": True,
+            "director_rs_listen": [self.env["FIXTURE_PAGE"].split("://", 1)[1].rstrip("/")],
+        }))
         credential = config_dir.parent / "state/director/local-credential"
         credential.parent.mkdir(parents=True)
         credential.write_text("fixture-owner")

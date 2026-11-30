@@ -41,6 +41,7 @@ class ScheduleDelivery(unittest.TestCase):
             credential.write_text("fixture-token")
             (config / "install.json").write_text(json.dumps({
                 "director": "http://127.0.0.1:1", "node": "fixture-node",
+                "serve_director_rs": True, "director_rs_listen": ["127.0.0.1:1"],
             }))
             (config / "delivery.json").write_text(json.dumps({"file_root": str(base)}))
             report = result_markdown("# Result", {"est_usd": 0.25, "est_basis": "rate"})
@@ -51,7 +52,7 @@ class ScheduleDelivery(unittest.TestCase):
             response.fp.raw._sock = MagicMock()
             response.read1 = BytesIO(b'{}').read
             response.isclosed.return_value = True
-            with patch("urllib.request.urlopen", return_value=response) as director:
+            with patch("urllib.request.OpenerDirector.open", return_value=response) as director:
                 for _ in range(2):
                     deliver([{"conversation": "conv_test"}, {"file": "result.md"}], report, "slot", config,
                             schedule_id="daily")

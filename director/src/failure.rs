@@ -45,6 +45,7 @@ const KINDS: &[(&str, &str, bool, bool)] = &[
         true,
         true,
     ),
+    ("no_changes", "the agent made no changes", true, true),
     (
         "check_failed",
         "Fix the task's failing check before retrying.",

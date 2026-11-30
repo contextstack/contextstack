@@ -27,10 +27,10 @@
             @endforeach
         </native:row>
         @if (in_array($attention['kind'] ?? null, ['install', 'rollback'], true) && ($attention['options'][0]['id'] ?? null) !== 'acknowledge')
-            <native:text ref="attention-release-note" class="text-xs text-theme-on-surface-variant">Open the approval to read the pinned commit, schema and notes first.{{ ($attention['kind'] ?? null) === 'install' ? ' Go also approves restoring the previous release if the smoke trial fails.' : '' }} Go and No-go ask for Face ID, Touch ID or your passcode.</native:text>
+            <native:text ref="attention-release-note" class="text-xs text-theme-on-surface-variant">Open the approval to read the pinned commit, schema and notes first.{{ ($attention['kind'] ?? null) === 'install' ? ' Go also approves restoring the previous release if the smoke trial fails.' : '' }}</native:text>
         @endif
         @if (($attention['kind'] ?? null) === 'browser_action')
-            <native:text ref="attention-browser-note" class="text-xs text-theme-on-surface-variant">Go approves one submission of exactly this; No-go denies it. Both ask for Face ID, Touch ID or your passcode.</native:text>
+            <native:text ref="attention-browser-note" class="text-xs text-theme-on-surface-variant">Go approves one submission of exactly this; No-go denies it.</native:text>
         @endif
     @elseif ($options !== [])
         <native:text class="text-sm text-theme-on-surface-variant">Choices: {{ implode(', ', array_column($options, 'label')) }}. Answering it is not yours on this Director.</native:text>

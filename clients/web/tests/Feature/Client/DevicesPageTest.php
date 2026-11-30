@@ -14,7 +14,7 @@ beforeEach(fn () => connectClientWeb());
 function deviceCredential(array $over = []): array
 {
     return [...['id' => 'cred_ipad', 'kind' => 'device', 'name' => 'ipad', 'created_at' => '2026-11-21T10:00:00Z',
-        'last_used_at' => null, 'revoked_at' => null, 'conversation_id' => null, 'intent_id' => null, 'node' => null], ...$over];
+        'last_used_at' => null, 'revoked_at' => null, 'conversation_id' => null, 'intent_id' => null, 'node' => null, 'actions' => ['revoke' => true]], ...$over];
 }
 
 it('lists paired devices and leaves out the local and lead credentials', function () {
@@ -77,17 +77,17 @@ it('revokes a paired device', function () {
         director('credentials/cred_ipad') => Http::response(['id' => 'cred_ipad', 'revoked' => true]),
         director('credentials') => Http::sequence()
             ->push(['credentials' => [deviceCredential()]])
-            ->push(['credentials' => [deviceCredential(['revoked_at' => '2026-11-21T11:00:00Z'])]]),
+            ->push(['credentials' => [deviceCredential(['revoked_at' => '2026-11-21T11:00:00Z', 'actions' => ['revoke' => false]])]]),
     ]);
 
-    Livewire::test('pages::client.devices')->call('revoke', 'cred_ipad')->assertSee('Revoked');
+    Livewire::test('pages::client.devices')->call('revoke', 'cred_ipad')->assertSee('Revoked')->assertDontSeeHtml('data-test="revoke"');
 
     Http::assertSent(fn (Request $request) => $request->method() === 'DELETE' && $request->url() === director('credentials/cred_ipad'));
 });
 
-it('lets a paired device manage devices, but not revoke itself', function () {
-    app(ConnectionStore::class)->saveDevice('http://director.test', 'csd_paired', 'cred_laptop', 'laptop');
-    Http::fake([director('credentials') => Http::response(['credentials' => [deviceCredential(), deviceCredential(['id' => 'cred_laptop', 'name' => 'laptop'])]])]);
+it('lets a paired device manage devices, but not revoke itself, as its own credential\'s actions.revoke says', function () {
+    app(ConnectionStore::class)->saveDevice('http://director.test', 'csd_paired', 'cred_laptop', 'laptop', 'inst_fixture');
+    Http::fake([director('credentials') => Http::response(['credentials' => [deviceCredential(), deviceCredential(['id' => 'cred_laptop', 'name' => 'laptop', 'actions' => ['revoke' => false]])]])]);
 
     Livewire::test('pages::client.devices')
         ->assertSee('This device')
@@ -97,7 +97,7 @@ it('lets a paired device manage devices, but not revoke itself', function () {
 });
 
 it('says so when the Director keeps device management to its own machine', function () {
-    app(ConnectionStore::class)->saveDevice('http://director.test', 'csd_paired', 'cred_laptop', 'laptop');
+    app(ConnectionStore::class)->saveDevice('http://director.test', 'csd_paired', 'cred_laptop', 'laptop', 'inst_fixture');
     Http::fake([director('credentials') => Http::response(['error' => 'Forbidden', 'code' => 'owner_only', 'detail' => 'owner only'], 403)]);
 
     Livewire::test('pages::client.devices')->assertSee('does not let this credential manage devices');
@@ -128,3 +128,23 @@ it('says in plain words that a device cannot revoke itself', function () {
 
     Livewire::test('pages::client.devices')->call('revoke', 'cred_ipad')->assertSee('A device cannot revoke itself');
 });
+
+it('offers Revoke only for a credential whose actions.revoke is true, and sends nothing otherwise', function (array $over, bool $shown) {
+    Http::fake([
+        director('credentials/cred_ipad') => Http::response(['id' => 'cred_ipad', 'revoked' => true]),
+        director('credentials') => Http::response(['credentials' => [deviceCredential($over)]]),
+    ]);
+    fakeDirectorBackground();
+
+    $page = Livewire::test('pages::client.devices')->assertSee('ipad');
+    $shown ? $page->assertSeeHtml('data-test="revoke"') : $page->assertDontSeeHtml('data-test="revoke"');
+    $page->call('revoke', 'cred_ipad');
+
+    $shown
+        ? Http::assertSent(fn (Request $request) => $request->method() === 'DELETE' && $request->url() === director('credentials/cred_ipad'))
+        : Http::assertNotSent(fn (Request $request) => $request->method() === 'DELETE');
+})->with([
+    'no actions' => [['actions' => null], false],
+    'false' => [['actions' => ['revoke' => false]], false],
+    'true, someone else\'s device' => [['member_id' => 'mem_sam', 'actions' => ['revoke' => true]], true],
+]);

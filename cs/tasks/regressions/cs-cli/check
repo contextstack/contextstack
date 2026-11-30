@@ -34,6 +34,7 @@ PLIST_KEY = "SECRETplistkey-55cc66"          # a tunnel plist's env, and launchc
 LOG_KEY = "SECRETlogkey-99dd"                # ANTHROPIC_API_KEY=... in a log line
 SECRETS = (TOKEN, CRED, PLIST_KEY, LOG_KEY)
 GW, NODE = "com.contextstack.csgateway-socket", "com.contextstack.node"
+TAILNET_HOST = str(__import__("ipaddress").ip_network("100.64.0.0/10")[7])  # built from the range, not a literal address
 T1, T2 = "com.contextstack.spark-tunnel", "com.contextstack.spark2-tunnel"
 problems, outputs = [], []
 
@@ -183,7 +184,7 @@ def part_install(tmp, uv, managed):
     _bundle.seed_python(home, A, managed)
     _bundle.seed_python(home, B, managed)
     env = _bundle.dead_network_env(home, NODE_INSTALL_USER_PATH="%s/.local/bin:/usr/bin:/bin" % home)
-    for bundle, extra in (("bundle-a", ["--node", "test-node", "--director", "http://127.0.0.1:9"]), ("bundle-b", [])):
+    for bundle, extra in (("bundle-a", ["--node", "test-node", "--director", "http://127.0.0.1:1"]), ("bundle-b", [])):
         r = subprocess.run(["sh", str(CODE_ROOT / "scripts/node-install"), "install", str(tmp / bundle), *extra, "--no-load"],
                            capture_output=True, text=True, env=env, cwd="/")
         if r.returncode != 0:
@@ -253,13 +254,13 @@ def part_install(tmp, uv, managed):
         g, n = d["gateway"], d["node"]
         expect(g["status"] == "healthy" and g["catalog_revision"] == "r-test123" and g["discovery_stale"] == ["vllm-spark2"]
                and "keychain" in g["credentials"], "status --json: gateway health, catalog revision, stale discovery, credential mode")
-        expect(n["estate"] == "test-node" and n["director"] == "http://127.0.0.1:9" and n["director_answers"]
+        expect(n["estate"] == "test-node" and n["director"] == "http://127.0.0.1:1" and not n["director_answers"]
                and n["token"].startswith("set") and "director unreachable" in n["last_pull"]["result"] and n["outbox_waiting"] == 2,
-               "status --json: estate, director answers, token set, last pull, outbox backlog 2: %s" % n)
+               "status --json: estate, Director unreachable, token set, last pull, outbox backlog 2: %s" % n)
         expect([t["answers"] for t in d["tunnels"]] == [True, False] and d["disk"]["free_gb"] > 0,
                "status --json: :8000 answers, :8001 does not; free disk")
     r = cs(home, shim, "status")
-    want = [B, "pid 4242", "spark-tunnel", "78: EX_CONFIG", "catalog r-test123", "answers HTTP 401", "token set",
+    want = [B, "pid 4242", "spark-tunnel", "78: EX_CONFIG", "catalog r-test123", "127.0.0.1:1 (unreachable", "token set",
             "director unreachable", "outbox 2 waiting", ":8000 answers", ":8001 no answer", "GB free",
             "client-web is not served (needs PHP 8.3+ and --serve-client-web; see alpha-known-issues)"]
     missing = [w for w in want if w not in r.stdout]
@@ -365,12 +366,14 @@ def part_install(tmp, uv, managed):
     outputs.append(out + err)
     expect("followed ANTHROPIC_API_KEY=<redacted>" in out, "logs -f: a new line arrives, redacted: %r" % out[-300:])
 
-    part_ui(home, root, shim)
 
     r, f = doctor(home, shim)
     bad = {k for k, v in f.items() if not v["ok"]}
     want = {"plist paths %s" % T1, "tunnel socket %s" % T1, "gateway credentials"}
-    expect(bad == want and all(f[k]["fix"] for k in want) and r.returncode == 1,
+    # The fixture's Director URL is a closed port, so doctor also reports it unreachable (one more problem).
+    director = {k for k in bad if k.startswith("configured Director ")}
+    expect(len(director) == 1 and bad - director == want and all(f[k]["fix"] for k in want | director)
+           and r.returncode == 1,
            "doctor: exit-78 WorkingDirectory, stale tunnel socket, Keychain credential mode; nothing else: %s" % sorted(bad))
     fix = f["gateway credentials"]["fix"]
     expect("CSGATEWAY_CREDENTIALS=file" not in fix and "remove the CSGATEWAY_CREDENTIALS key" in fix,
@@ -408,7 +411,7 @@ def part_install(tmp, uv, managed):
     expect(all(k in f and not f[k]["ok"] and v in (f[k]["detail"] + f[k]["fix"]) for k, v in want.items()),
            "doctor: agent PATH without Homebrew, wrong-mode and missing roots, a link into a missing release: %s"
            % {k: f.get(k) for k in want})
-    expect(r_text.returncode == 1 and r_text.stdout.count("fix: ") == 7, "doctor text: one fix line per problem (7)\n%s" % r_text.stdout)
+    expect(r_text.returncode == 1 and r_text.stdout.count("fix: ") == 8, "doctor text: one fix line per problem (8, with the unreachable Director)\n%s" % r_text.stdout)
     (root / "state").chmod(0o700)
 
     # Model health uses the installed node's state, with no gateway calls.
@@ -485,7 +488,7 @@ def part_install(tmp, uv, managed):
 
     empty = tmp / "home-empty"
     empty.mkdir()
-    for args in (("status",), ("doctor",), ("jobs",), ("ui",), ("ui", "--print")):
+    for args in (("status",), ("doctor",), ("jobs",)):
         r = cs(empty, shim, *args)
         expect(r.returncode == 1 and "no ContextStack install on this machine" in r.stderr
                and "cs update" in r.stderr and "node-install" not in r.stderr and "Traceback" not in r.stderr,
@@ -585,142 +588,110 @@ def part_limits(tmp):
         (root / p).unlink()
 
 
-UI_URL = "http://127.0.0.1:8799/ui/#code=fixture-ui-code-9f3a"
+PAIR_CODE = "ABCDE-12345"
+HOST_TOKEN, CLI_TOKEN = "csl_fixture-host-9f3a", "csd_fixture-cli-7b1c"
 
 
-def write_browser_shims(shim, fail=False):
-    """Fake open/xdg-open first on PATH. Record the opener name, never the URL."""
-    (shim / "bin").mkdir(parents=True, exist_ok=True)
-    body = ("#!%s\nimport json, os, stat, sys\nfrom pathlib import Path\n"
-            "name = os.path.basename(sys.argv[0])\n"
-            "page = Path(sys.argv[1])\n"
-            "ok = len(sys.argv) == 2 and 'code=' not in sys.argv[1] and page.is_file()\n"
-            "ok = ok and stat.S_IMODE(page.stat().st_mode) == 0o600 and stat.S_IMODE(page.parent.stat().st_mode) == 0o700\n"
-            "ok = ok and 'location.replace(' in page.read_text() and '#code=' in page.read_text()\n"
-            "open(os.path.join(%r, 'browser-argv.json'), 'w').write(json.dumps(sys.argv[1:]))\n"
-            "open(os.path.join(%r, 'browser.log'), 'a').write(name + (' ok\\n' if ok else ' bad\\n'))\n"
-            "sys.exit(%d)\n")
-    for name in ("open", "xdg-open"):
-        p = shim / "bin" / name
-        p.write_text(body % (sys.executable, str(shim), str(shim), 1 if fail else 0))
-        p.chmod(0o755)
+def part_pair():
+    """cs pair against a stub Director: local and remote, which credential goes where, --accept."""
+    import http.server
+    import threading
+    import urllib.parse
+    requests, redirect = [], []
 
+    class Stub(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
 
-def plant_director_rs(root, record):
-    p = root / "current/bin/cs-director"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text("#!%s\nimport json, sys\nopen(%r, 'w').write(json.dumps(sys.argv[1:]))\nprint(%r)\n"
-                 % (sys.executable, str(record), UI_URL))
-    p.chmod(0o755)
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, dict((k.lower(), v) for k, v in self.headers.items()), body))
+            if redirect:
+                self.send_response(307)
+                self.send_header("Location", redirect[0])
+                self.end_headers()
+                return
+            if self.path == "/api/v1/pair":
+                answer = {"token": CLI_TOKEN, "name": "laptop", "credential_id": "cred_cli"}
+            else:
+                origin = self.headers["X-ContextStack-Invite-Origin"]
+                answer = {"name": body["name"], "code": PAIR_CODE, "expires_at": "later",
+                          "link": "contextstack://pair?url=%s&code=%s" % (urllib.parse.quote(origin, safe=""), PAIR_CODE)}
+            data = json.dumps(answer).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
 
-
-def url_in_files(root, shim):
-    """Paths under the fake HOME or shim whose contents hold the fixture URL (the stub script itself is expected)."""
-    found = []
-    stub = (root / "current/bin/cs-director").resolve()
-    for base in (root, shim):
-        if not base.exists():
-            continue
-        for p in base.rglob("*"):
-            try:
-                if not p.is_file() or p.resolve() == stub:
-                    continue
-                text = p.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            if UI_URL in text or "fixture-ui-code-9f3a" in text:
-                found.append(str(p.relative_to(base)))
-    return found
-
-
-def part_ui(home, root, shim):
-    """cs ui against a stub director-rs: --print, browser openers, missing director, no log of the URL."""
-    rec_path = root / "config/install.json"
-    rec_orig = rec_path.read_text() if rec_path.is_file() else None
-    plist_path = home / "Library/LaunchAgents" / "com.contextstack.director-rs.plist"
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    url = "http://127.0.0.1:%d" % port
     try:
-        kit_scripts = root / "current/cs/scripts"
-        src = CODE_ROOT / "scripts/cs_ui.py"
-        if src.is_file() and kit_scripts.is_dir() and not (kit_scripts / "cs_ui.py").is_file():
-            shutil.copy2(src, kit_scripts / "cs_ui.py")
-        r = cs(home, shim, "ui", "--print")
-        expect(r.returncode == 1 and "not installed" in r.stderr and "cs-director" in r.stderr
-               and "Traceback" not in r.stderr,
-               "cs ui: no cs-director binary is a clear error: %s" % r.stderr[-300:])
+        with scratch_dir(prefix="cs-pair-") as tmp:
+            home = Path(tmp)
+            config = home / ".contextstack/config"
+            config.mkdir(parents=True)
 
-        record = shim / "director-rs.args"
-        plant_director_rs(root, record)
-        r = cs(home, shim, "--help")
-        expect(r.returncode == 0 and "cs ui" in r.stdout and "--print" in r.stdout, "cs --help names cs ui [--print]")
-        expect("task lane" in r.stdout and "Demanded-by" not in r.stdout and "node-install" not in r.stdout
-               and "launchctl bootstrap" not in r.stdout,
-               "cs --help uses public vocabulary only")
+            r = cs(home, home, "--help")
+            expect(r.returncode == 0 and "cs pair NAME" in r.stdout and "cs pair --accept CODE" in r.stdout,
+                   "cs --help names cs pair")
+            expect(cs(home, home, "pair").returncode == 2, "cs pair requires a name or --accept")
+            r = cs(home, home, "pair", "phone")
+            expect(r.returncode == 1 and "no Director is configured" in r.stderr, "cs pair: nothing configured")
 
-        r = cs(home, shim, "ui", "--print")
-        try:
-            argv = json.loads(record.read_text())
-        except (OSError, ValueError):
-            argv = []
-        data = str(root / "state/director")
-        expect(r.returncode == 0 and r.stdout.strip() == UI_URL and "five minutes" not in r.stdout,
-               "cs ui --print: the fixture URL only:\n%s" % r.stdout[-300:])
-        expect(argv[:1] == ["ui-link"] and "--data-dir" in argv and argv[argv.index("--data-dir") + 1] == data
-               and "--listen" not in argv,
-               "cs ui --print: ui-link --data-dir %s, no --listen at the default: %s" % (data, argv))
+            # The Director on this machine: its credential, its listen address; the code names the reachable address.
+            data = home / ".contextstack/state/director"
+            data.mkdir(parents=True)
+            (data / "local-credential").write_text(HOST_TOKEN + "\n")
+            (config / "install.json").write_text(json.dumps(
+                {"serve_director_rs": True, "director_rs_listen": ["127.0.0.1:%d" % port, TAILNET_HOST + ":8780"]}))
+            r = cs(home, home, "pair", "phone")
+            path, headers, body = requests[-1]
+            expect(r.returncode == 0 and path == "/api/v1/client/pairings" and body == {"name": "phone"}
+                   and headers["authorization"] == "Bearer " + HOST_TOKEN and headers.get("idempotency-key")
+                   and headers["x-contextstack-invite-origin"] == "http://" + TAILNET_HOST + ":8780",
+                   "cs pair asks the local Director: %r %r" % (r.stderr[-300:], headers))
+            expect(PAIR_CODE in r.stdout and "http://" + TAILNET_HOST + ":8780" in r.stdout and "contextstack://pair?" in r.stdout
+                   and HOST_TOKEN not in r.stdout + r.stderr, "cs pair prints code, address and link: %r" % r.stdout)
+            r = cs(home, home, "pair", "phone", "--url", "https://director.example", "--json")
+            expect(r.returncode == 0 and json.loads(r.stdout)["director"] == "https://director.example",
+                   "cs pair --url names the address the device uses: %r" % r.stdout)
 
-        rec = json.loads(rec_path.read_text())
-        rec["director_rs_listen"] = ["127.0.0.1:8799"]
-        rec["serve_director_rs"] = True
-        rec_path.write_text(json.dumps(rec, indent=2) + "\n")
-        r = cs(home, shim, "ui", "--print")
-        argv = json.loads(record.read_text()) if record.is_file() else []
-        expect(r.returncode == 0 and r.stdout.strip() == UI_URL and "--listen" in argv
-               and argv[argv.index("--listen") + 1] == "127.0.0.1:8799",
-               "cs ui --print: passes non-default --listen from install.json: %s" % argv)
-
-        rec.pop("director_rs_listen", None)
-        rec_path.write_text(json.dumps(rec, indent=2) + "\n")
-        plist = {"Label": "com.contextstack.director-rs",
-                 "ProgramArguments": [str(root / "current/bin/cs-director"), "serve",
-                                      "--data-dir", str(root / "state/director"), "--listen", "127.0.0.1:8777"]}
-        plist_path.write_bytes(plistlib.dumps(plist))
-        r = cs(home, shim, "ui", "--print")
-        argv = json.loads(record.read_text()) if record.is_file() else []
-        expect(r.returncode == 0 and "--listen" in argv and argv[argv.index("--listen") + 1] == "127.0.0.1:8777",
-               "cs ui --print: --listen from the plist when install.json has none: %s" % argv)
-
-        write_browser_shims(shim)
-        r = cs(home, shim, "ui")
-        blog = (shim / "browser.log").read_text() if (shim / "browser.log").exists() else ""
-        expect(r.returncode == 0 and UI_URL not in r.stdout + r.stderr and "open ok" in blog,
-               "cs ui: fake open on PATH, URL not printed: %r %r" % (r.stdout[-200:], blog))
-
-        (shim / "browser.log").write_text("")
-        r = cs(home, shim, "ui", platform="linux")
-        blog = (shim / "browser.log").read_text() if (shim / "browser.log").exists() else ""
-        expect(r.returncode == 0 and UI_URL not in r.stdout + r.stderr and "xdg-open ok" in blog,
-               "cs ui on linux: fake xdg-open on PATH: %r %r" % (r.stdout[-200:], blog))
-
-        opener_argv = json.loads((shim / "browser-argv.json").read_text())
-        expect(all("code=" not in a for a in opener_argv), "browser argv contains only a private file path, no pairing code")
-
-        write_browser_shims(shim, fail=True)
-        (shim / "browser.log").write_text("")
-        r = cs(home, shim, "ui")
-        expect(r.returncode == 0 and UI_URL in r.stdout and "one-time" in r.stdout and "five minutes" in r.stdout,
-               "cs ui: opener failure prints the one-time five-minute URL:\n%s" % r.stdout[-300:])
-
-        leaked = url_in_files(root, shim)
-        expect(not leaked, "cs ui never writes the URL or code under the install or logs: %s" % leaked)
+            # A Director elsewhere: the host credential is never sent there; accept a code first.
+            shutil.rmtree(data)
+            (data).mkdir()
+            (data / "local-credential").write_text(HOST_TOKEN + "\n")
+            (config / "install.json").write_text(json.dumps({"director": url}))
+            before = len(requests)
+            r = cs(home, home, "pair", "phone")
+            expect(r.returncode == 1 and "cs pair --accept CODE --director " + url in r.stderr
+                   and len(requests) == before, "cs pair: remote Director without a credential: %r" % r.stderr)
+            r = cs(home, home, "pair", "--accept", PAIR_CODE)
+            token = config / "client-credential.json"
+            path, headers, body = requests[-1]
+            expect(r.returncode == 0 and path == "/api/v1/pair" and body == {"code": PAIR_CODE}
+                   and "authorization" not in headers, "cs pair --accept redeems the code: %r" % r.stderr[-300:])
+            expect(json.loads(token.read_text())["token"] == CLI_TOKEN and token.stat().st_mode & 0o777 == 0o600
+                   and CLI_TOKEN not in r.stdout + r.stderr, "the credential is saved owner-only, never printed")
+            r = cs(home, home, "pair", "tablet")
+            path, headers, body = requests[-1]
+            expect(r.returncode == 0 and headers["authorization"] == "Bearer " + CLI_TOKEN
+                   and headers["x-contextstack-invite-origin"] == url and "only works on the Director host" in r.stdout,
+                   "cs pair uses the saved credential with the configured remote Director: %r" % r.stderr[-300:])
+            before = len(requests)
+            r = cs(home, home, "pair", "tablet", "--director", "http://other.invalid:8780")
+            expect(r.returncode == 1 and len(requests) == before and "saved client credential belongs to " + url in r.stderr,
+                   "the saved credential is only sent to its own Director")
+            redirect.append(url + "/elsewhere")
+            before = len(requests)
+            r = cs(home, home, "pair", "tablet")
+            expect(r.returncode == 1 and len(requests) == before + 1 and "307" in r.stderr,
+                   "cs pair never follows a redirect: %r" % r.stderr)
     finally:
-        if rec_orig is not None:
-            rec_path.write_text(rec_orig)
-        if plist_path.exists():
-            plist_path.unlink()
-        for name in ("open", "xdg-open"):
-            p = shim / "bin" / name
-            if p.exists():
-                p.unlink()
+        server.shutdown()
+        server.server_close()
 
 
 CS_SCRIPT = CODE_ROOT / "scripts/cs"
@@ -753,7 +724,7 @@ def part_init_agent():
         fresh = load("cs_nodeenv_mod", CS_SCRIPT)
         with _patch.multiple(fresh, NODE_ENV=bad, need_install=lambda: None, doctor=lambda: [],
                              cli_pin_findings=lambda: [], toolchain_findings=lambda: [],
-                             client_web_env=lambda: {}):
+                             client_web_env=lambda: {}, KIT=CODE_ROOT, state_root=lambda: Path(tmp)):
             buf, err = _io.StringIO(), _io.StringIO()
             with _ctx.redirect_stdout(buf), _ctx.redirect_stderr(err):
                 rc = fresh.main(["doctor", "--json"])
@@ -893,6 +864,7 @@ def part_hermetic_scope():
 def main():
     part_hermetic_scope()
     part_device()
+    part_pair()
     part_init_agent()
     with tempfile.TemporaryDirectory(prefix="cs-cli-limits-") as tmp:
         part_limits(Path(tmp))

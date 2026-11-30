@@ -11,12 +11,37 @@ from pathlib import Path
 
 # name: (executor template the gateway runs it with, or None when only reported)
 AGENTS = {"claude": "claude-code", "codex": "codex", "gemini": "gemini-cli", "cursor-agent": "cursor-agent",
-          "opencode": None, "pi": "pi", "goose": "goose", "grok": "grok"}
+          "agy": "antigravity", "opencode": None, "pi": "pi", "goose": "goose", "grok": "grok"}
 
 
 def discover_agents(path, probe):
     with ThreadPoolExecutor(len(AGENTS)) as pool:
         return list(pool.map(lambda name: probe(name, path), AGENTS))
+
+
+def antigravity_sign_in(home, run, read_json, env):
+    # agy can persist OAuth in a file on headless installs.
+    try:
+        doc = read_json(home / ".gemini/antigravity-cli/antigravity-oauth-token", {})
+    except (ValueError, OSError):
+        doc = {}
+    token = doc.get("token") if isinstance(doc, dict) else None
+    refresh = token.get("refresh_token") if isinstance(token, dict) else None
+    if isinstance(refresh, str) and refresh.strip():
+        return True, "Antigravity OAuth file present"
+    if sys.platform == "darwin":
+        # Query the login item metadata only. Never request password data.
+        try:
+            result = run(["/usr/bin/security", "find-generic-password", "-s", "gemini", "-a", "antigravity",
+                          str(home / "Library/Keychains/login.keychain-db")], 5, env=env)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        else:
+            if result.returncode == 0:
+                return True, "Antigravity Keychain item present"
+            if result.returncode == 44:  # errSecItemNotFound
+                return False, "no Antigravity login found (run: agy, then sign in)"
+    return None, "could not determine Antigravity sign-in from local storage"
 
 
 def probe_agent(name, path, home, run, read_json, *, strict=False):
@@ -55,6 +80,8 @@ def probe_agent(name, path, home, run, read_json, *, strict=False):
         out["signed_in"] = auth == "oauth-personal"
         out["how"] = ("settings: Google sign-in chosen (not verified without a call)" if out["signed_in"]
                       else "settings name no Google sign-in (run: gemini, then sign in)")
+    elif name == "agy":
+        out["signed_in"], out["how"] = antigravity_sign_in(home, run, read_json, env)
     elif name == "cursor-agent":
         r = run([exe, "status"], 20, env=env)
         text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", r.stdout + r.stderr).lower()
@@ -105,7 +132,8 @@ def discover_node_agents():
 
     def probe(name, path):
         agent = probe_agent(name, path, home, run, read_json, strict=True)
-        if agent["template"] and agent["path"] and agent["signed_in"] is None:
+        # Unknown Antigravity auth excludes its templates without invalidating other agents' probes.
+        if name != "agy" and agent["template"] and agent["path"] and agent["signed_in"] is None:
             raise ValueError("could not determine sign-in status for " + name)
         return agent
 

@@ -1,0 +1,10 @@
+{
+    "name": "land-samples/web-app",
+    "type": "project",
+    "require": {
+        "doctrine/inflector": "2.0.10"
+    },
+    "autoload": {
+        "psr-4": { "Sample\\": "src/" }
+    }
+}

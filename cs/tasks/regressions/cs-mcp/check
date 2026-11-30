@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -28,11 +29,12 @@ KIT = HERE.parents[2]
 REPO = KIT.parent
 sys.dont_write_bytecode = True  # no __pycache__ left in director-spec
 sys.path.insert(0, str(REPO / "tests/director-spec"))
+sys.path.insert(0, str(KIT / "scripts"))
 from harness import wire  # noqa: E402
 from harness.node2 import delta, stop  # noqa: E402
 from harness.run import Ctx  # noqa: E402
 from harness.targets import RustTarget  # noqa: E402
-from cases.client import device, lead, owner as director_owner  # noqa: E402
+from cases.client import lead, owner as director_owner  # noqa: E402
 from cases.conversations import created  # noqa: E402
 
 problems = []
@@ -44,12 +46,54 @@ def expect(cond, msg, detail=""):
         problems.append(msg)
 
 
+def without_descriptions(value):
+    if isinstance(value, dict):
+        return {key: without_descriptions(item) for key, item in value.items() if key != "description"}
+    if isinstance(value, list):
+        return [without_descriptions(item) for item in value]
+    return value
+
+
+def check_tool_schemas(module):
+    expected = json.loads((HERE / "tool-schemas.json").read_text())
+    # An owner-configured peer exposes the full registry, including the optional messaging tool.
+    for label, fixture, schemas in (
+        ("default", object(), {name: schema for name, schema in expected.items() if name != "message_conversation"}),
+        ("with peer", SimpleNamespace(message_peers=lambda: ["fixture-peer"]), expected),
+    ):
+        listing = module.handle(fixture, {"method": "tools/list"})
+        size = len(json.dumps(listing).encode("utf-8"))
+        expect(size < 9216, "tools/list (%s) is under 9216 bytes (%d bytes)" % (label, size))
+        tools = listing["tools"]
+        actual = {tool["name"]: without_descriptions(tool["inputSchema"]) for tool in tools}
+        for tool in tools:
+            if tool["name"] in {"land_task", "task_status", "wait_tasks"}:
+                actual[tool["name"]]["description"] = tool["description"]
+        expect(len(tools) == len(schemas) and actual.keys() == schemas.keys(),
+               "tools/list (%s) matches snapshot tool names" % label, sorted(actual))
+        changed = sorted(name for name in actual.keys() & schemas.keys() if actual[name] != schemas[name])
+        expect(not changed, "tools/list (%s) matches snapshot schemas" % label, changed)
+
+
+def install_owner_fixture(home, url, credential):
+    root = Path(home) / ".contextstack"
+    (root / "config").mkdir(parents=True)
+    (root / "state").mkdir()
+    (root / "state/director").symlink_to(credential.parent)
+    (root / "config/install.json").write_text(json.dumps({
+        "serve_director_rs": True, "director_rs_listen": [url.split("://", 1)[1]],
+    }))
+
+
 class Server:
     def __init__(self, url, credential, node, env=None, command=None):
+        self.home = tempfile.TemporaryDirectory(suffix=".noindex")
+        if not command and credential.name == "local-credential":
+            install_owner_fixture(self.home.name, url, credential)
         self.proc = subprocess.Popen(command or [sys.executable, "-I", str(KIT / "scripts/cs"), "mcp", "--director", url,
                                       "--credential-file", str(credential), "--node", node],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                                     env=dict(env or {}, PATH=os.environ.get("PATH", "/usr/bin:/bin"), HOME=tempfile.mkdtemp(suffix=".noindex")))
+                                     env=dict(env or {}, PATH=os.environ.get("PATH", "/usr/bin:/bin"), HOME=self.home.name))
         self.serial, self.seen, self.pending = 0, [], {}
 
     def send(self, method, params=None):
@@ -80,6 +124,7 @@ class Server:
     def close(self):
         self.proc.stdin.close()
         self.proc.wait(timeout=10)
+        self.home.cleanup()
 
 
 def finish_stuck(node, job_id, run_id, reason="stuck:repeat"):
@@ -103,7 +148,7 @@ def finish_stuck(node, job_id, run_id, reason="stuck:repeat"):
     assert (a.json or {}).get("status") == "acked", a
 
 
-def finish(node, job_id, run_id, state="done", reason=None, stop=None):
+def finish(node, job_id, run_id, state="done", reason=None, stop=None, lane=None):
     """The node reports the run (check pass, a diff, a transcript) and the job's end, as spool-send would.
     For an error end with no run, pass run_id=None and state='error' with a reason."""
     if run_id:
@@ -113,6 +158,9 @@ def finish(node, job_id, run_id, state="done", reason=None, stop=None):
         run = wire.run_fixture(run_id, overrides={
             "check.json": json.dumps({"verdict": "pass", "exit_code": 0, "skipped": False, "output": "ok\n"}).encode(),
             "transcript.md": transcript, "evidence/candidate.diff": b"--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-hi\n+hello\n"})
+        if lane:
+            run["row_line"] = json.dumps(dict(json.loads(run["row_line"]), lane=lane))
+            run["envelope"]["row_sha256"] = wire.sha(run["row_line"])
         for data in run["files"].values():
             node.call("PUT", "objects/" + wire.sha(data), raw=data)
         a = node.call("POST", "envelopes", body={"envelope": run["envelope"], "row_line": run["row_line"]})
@@ -212,14 +260,12 @@ def model_injection_offline():
         def get(self, path):
             jobs = [{"job_id": "retry", "intent_id": "task", "state": "offered"},
                     {"job_id": "first", "intent_id": "task", "state": "error"}]
-            if path == "intents":
+            if path == "intents?limit=20&order=latest_job&active=1":
                 return {"intents": [{"intent_id": "task", "title": "One task"}], "jobs": jobs}
             if path == "intents/task":
                 return {"intent": {"intent_id": "task", "title": "One task"}, "jobs": jobs, "runs": []}
             if path == "jobs/first":
                 return jobs[1]
-            if path == "runs":
-                return {"runs": []}
             raise AssertionError(path)
 
     tools = module.Tools(TaskDirector(), "fixture-node")
@@ -262,6 +308,7 @@ def bridged_watch(target, node):
 
             worker = threading.Thread(target=watch, daemon=True)
             worker.start()
+            install_owner_fixture(root, target.url, target.data / "local-credential")
             config = {"mcpServers": {"contextstack": {"command": sys.executable, "args": [
                 "-I", str(KIT / "scripts/cs"), "mcp", "--no-land", "--director", target.url,
                 "--credential-file", str(target.data / "local-credential"), "--node", node.name]}}}
@@ -294,7 +341,12 @@ def main():
     spec = importlib.util.spec_from_file_location("review_mcp", KIT / "scripts/cs_mcp.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    check_tool_schemas(module)
     cases.check(module, scratch_dir)
+    spec = importlib.util.spec_from_file_location("list_tasks_cases", HERE / "list_tasks_cases.py")
+    cases = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cases)
+    cases.check(module)
     model_injection_offline()
     binary = Path(os.environ.get("DIRECTOR_BIN") or REPO / "target/release/cs-director")
     if not binary.is_file():
@@ -328,13 +380,6 @@ def main():
         target.close()
     print("cs-mcp: %s" % ("FAIL (%d)" % len(problems) if problems else "ok"))
     return 1 if problems else 0
-
-
-LAND_STUB = """import json, sys, time
-print(json.dumps({"available": False, "repo": sys.argv[1], "lane": sys.argv[2]}))
-sys.stdout.flush()
-time.sleep(2)
-"""
 
 
 def scenario(server, node, target, token, tmp):
@@ -421,7 +466,9 @@ def scenario(server, node, target, token, tmp):
     expect(waited["timed_out"] and waited["still_running"] == [job_id], "wait_tasks times out while running", waited)
     ident = server.send("tools/call", {"name": "wait_tasks", "arguments": {"job_ids": [job_id], "timeout_seconds": 60}})
     t0 = time.time()
-    threading.Timer(1.5, finish, (node, job_id, run_id)).start()
+    lane = {"repo": "contextstack", "lane": "say-hello", "path": "say-hello",
+            "branch": "lane/say-hello", "base": "main", "dirty_at_start": False}
+    threading.Timer(1.5, finish, (node, job_id, run_id), {"lane": lane}).start()
     reply = server.read(ident)["result"]
     waited, took = json.loads(reply["content"][0]["text"]), time.time() - t0
     expect(not waited["timed_out"] and [e["job_id"] for e in waited["ended"]] == [job_id] and took < 2,
@@ -438,7 +485,9 @@ def scenario(server, node, target, token, tmp):
         lead_node = node if allowed else ctx.node2("evidence-outsider")
         conv = created(ctx, director_client, lead_node, intent_id=intent)
         credential = Path(tmp) / ("evidence-lead-" + str(allowed))
-        credential.write_text(lead(ctx, director_client, conv, intent).token)
+        credential.write_text(json.dumps({
+            "director": target.url, "token": lead(ctx, director_client, conv, intent).token,
+        }))
         scoped = Server(target.url, credential, lead_node.name)
         try:
             for name, args in (("run_file", {"path": "check.json"}), ("lane_diff", {})):
@@ -492,9 +541,33 @@ def scenario(server, node, target, token, tmp):
     listed, err = server.tool("list_repos")
     expect(not err and {**repos[0], "node": node.name} in listed.get("repos", []),
            "list_repos returns Director inventory", listed)
+    land, err = server.tool("land_task", repo="contextstack", lane="say-hello", job_id=second["job_id"])
+    expect(err and "POST jobs/" in land.get("error", ""), "land_task relays Director refusal for an unfinished job", land)
     land, err = server.tool("land_task", repo="contextstack", lane="say-hello")
-    expect(not err and (land.get("available") is False or land.get("status") == "refused"),
-           "land_task: cs land refuses an unknown repo, or is not in this release yet", land)
+    expect(not err and land.get("stage") == "pinning", "owner requests land by repo and lane", land)
+    if not err:
+        replay, err = server.tool("land_task", repo="contextstack", lane="say-hello", job_id=job_id)
+        expect(not err and replay == land, "land request replay by job id", replay)
+        status, err = server.tool("task_status", job_id=land["land_request_id"])
+        expect(not err and status == dict(land, progress=None), "owner reads request progress", status)
+        path = "land-requests/" + land["land_request_id"]
+        decision = node.call("POST", path + "/inspect", body={
+            "commit": "1" * 40, "base": "2" * 40, "protected": False, "tracing": False,
+            "land_check": "sandbox", "diff_stat": "1 file changed",
+        })
+        expect(decision.status == 200 and decision.json.get("review_reason") ==
+               "waiting for owner: no approving review from a different vendor",
+               "local MCP land uses the lead policy", decision)
+        paired_token, _ = target.pair("paired-mcp")
+        credential = Path(tmp) / "paired-credential"
+        credential.write_text(paired_token)
+        paired = Server(target.url, credential, node.name)
+        try:
+            request, err = paired.tool("land_task", repo="contextstack", lane="say-hello", job_id=job_id)
+            expect(not err and request.get("land_request_id") == land["land_request_id"],
+                   "paired MCP land reaches the Director", request)
+        finally:
+            paired.close()
     for bad in ({"repo": "contextstack"}, {"repo": "contextstack", "lane": "Bad Name"}):
         refused, err = server.tool("start_task", title="x", goal="x", **bad)
         expect(err and "error" in refused, "start_task refuses %s" % bad, refused)
@@ -516,44 +589,10 @@ def scenario(server, node, target, token, tmp):
     finally:
         fault.close()
 
-    # 8. concurrent land_task on one repo: busy, not wait; another repo is not blocked.
-    stub = Path(tmp) / "slow-land.py"
-    stub.write_text(LAND_STUB)
-    lander = Server(target.url, target.data / "local-credential", node.name, env={"CS_MCP_LAND_STUB": str(stub)})
-    try:
-        lander.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
-        desc = next(t for t in lander.rpc("tools/list")["result"]["tools"] if t["name"] == "land_task")["description"]
-        expect("busy" in desc.lower() and "not wait" in desc.lower(), "land_task documents busy, not wait", desc)
-        slow = lander.send("tools/call", {"name": "land_task", "arguments": {"repo": "contextstack", "lane": "say-hello"}})
-        busy_id = lander.send("tools/call", {"name": "land_task", "arguments": {"repo": "contextstack", "lane": "other"}})
-        other_id = lander.send("tools/call", {"name": "land_task", "arguments": {"repo": "other-repo", "lane": "x"}})
-        t0 = time.time()
-        busy = lander.read(busy_id)
-        busy_took = time.time() - t0
-        busy_body = json.loads(busy["result"]["content"][0]["text"])
-        expect(busy_took < 1 and busy["result"].get("isError") and "busy" in busy_body.get("error", "").lower()
-               and "contextstack" in busy_body.get("error", ""), "a concurrent land on the same repo is busy", busy_body)
-        other = lander.read(other_id)
-        other_took = time.time() - t0
-        expect(other_took < 2.5 and not other["result"].get("isError"),
-               "land_task on a different repo is not blocked (%.2fs)" % other_took, other)
-        lander.read(slow)
-    finally:
-        lander.close()
-
-    paired_credential = Path(tmp) / "paired-credential"
-    paired_credential.write_text(device(Ctx("cs-mcp-land", target)).token)
-    paired = Server(target.url, paired_credential, node.name, env={"CS_MCP_LAND_STUB": str(stub)})
-    try:
-        result, err = paired.tool("land_task", repo="contextstack", lane="say-hello")
-        expect(err and "host owner credential" in result.get("error", ""), "paired owner cannot land", result)
-    finally:
-        paired.close()
-
-    # 9. a long-running server follows ~/.contextstack/current: release A, switch to B, delete A.
+    # 8. a long-running server follows ~/.contextstack/current: release A, switch to B, delete A.
     release_switch(target.url, target.data / "local-credential", node.name, tmp)
 
-    # 10. retry_task: keeps model, allow_fallback for profile chain, previous-attempt goal, refuse pass and third attempt.
+    # 9. retry_task: keeps model, allow_fallback for profile chain, previous-attempt goal, refuse pass and third attempt.
     retry_task_scenario(target, node, token, tmp)
 
     research, err = server.tool("start_task", title="Study the repo", goal="Read the README.",
@@ -640,9 +679,7 @@ def release_switch(director_url, credential, node, tmp):
     lay_b = lay_out_release(root, "rel-b", {"coder": MINI_VERIFIER}, KIT)
     current = root / "current"
     current.symlink_to(releases / "rel-a")
-    stub = Path(tmp) / "rel-land-stub.py"
-    stub.write_text(LAND_STUB)
-    env = {"CS_INSTALL_ROOT": str(root), "CS_MCP_LAND_STUB": str(stub)}
+    env = {"CS_INSTALL_ROOT": str(root)}
     rel_srv = Server(director_url, credential, node, env=env)
     try:
         rel_srv.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
@@ -650,9 +687,6 @@ def release_switch(director_url, credential, node, tmp):
         by = {a["name"]: a for a in listed.get("agents", []) if not a.get("error")}
         expect(not err and by.get("coder", {}).get("description") != "fixture coder",
                "list_agents ignores local release A profiles", listed)
-        land, err = rel_srv.tool("land_task", repo="contextstack", lane="say-hello")
-        expect(not err and land.get("lane") == "say-hello" and land.get("available") is False,
-               "land_task uses release A's cs while current points at A", land)
         current.unlink()
         current.symlink_to(releases / "rel-b")
         shutil.rmtree(releases / "rel-a")
@@ -661,9 +695,6 @@ def release_switch(director_url, credential, node, tmp):
         by = {a["name"]: a for a in listed.get("agents", []) if not a.get("error")}
         expect(not err and by.get("coder", {}).get("description") != "fixture verifier",
                "list_agents stays with Director after local release switch", listed)
-        land, err = rel_srv.tool("land_task", repo="contextstack", lane="lane-b")
-        expect(not err and land.get("lane") == "lane-b" and land.get("available") is False,
-               "land_task resolves cs through current release B", land)
     finally:
         rel_srv.close()
 

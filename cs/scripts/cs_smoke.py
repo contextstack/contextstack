@@ -11,6 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
 
+from cs_director import probe as director_probe
+
 
 SERVICE_WAIT_SECONDS = 60
 PAUSE_REASONS = {
@@ -110,7 +112,7 @@ def agent_check(init, agent):
 def lead_check(cs, init):
     lead = cs.load_script("cs_lead", cs.KIT / "scripts/cs_lead.py")
     record = cs.read_json(cs.CONFIG / "hosted-lead.json", {})
-    owner = lead.OwnerClient(record.get("director") or init.url, init.data / "local-credential")
+    owner = lead.configured_owner(cs.ROOT, record.get("director") or init.url, config=cs.CONFIG)
     deadline = time.monotonic() + 180
     owner.token()  # Missing credentials fail immediately; a restarting Director gets time to listen.
     key = "smoke-" + uuid.uuid4().hex
@@ -195,17 +197,31 @@ def main(cs, args):
     unknown = (selected or set()) - set(module.AGENTS)
     if unknown:
         raise cs.Stop("unknown agents: " + ", ".join(sorted(unknown)), 2)
-    init = module.Init(cs, SimpleNamespace(director_listen=None, verbose=False))
-    if not (init.data / "local-credential").is_file():
-        # Only a machine serving its own Director has one. A first install (before cs init) and a node of another
-        # machine's Director have nothing local to trial; failing here would roll back, or refuse, a release that is fine.
+    record = cs.node_release().load_record()
+    if not record.get("serve_director_rs"):
+        configured = cs.configured_director()
+        if configured:
+            url = configured["url"]
+            result = measured("services", lambda: remote_check(url))
+            if not result["ok"]:
+                result = {**result, "ok": True, "warning": result["reason"]}
+            # A remote Director that is down says nothing about this release: warn, never fail the
+            # trial (which would roll a good release back). cs status and cs doctor report it.
+            if args.json:
+                print(json.dumps({"ok": True, "checks": [result],
+                                  **({"warning": result["warning"]} if "warning" in result else {})}))
+            else:
+                print(f"Director {url}: " + ("warning: " + result["warning"] + " (not counted against this release)"
+                                             if "warning" in result else "reachable"))
+            return 0
         if args.json:
             print(json.dumps({"ok": True, "skipped": "not set up as its own Director", "checks": []}))
         else:
             print("This machine isn't set up as its own Director (cs init); nothing to test.")
         return 0
+    init = module.Init(cs, SimpleNamespace(director_listen=None, verbose=False))
     if selected is None:
-        selected = used_agents(cs, module, init.nr.load_record())
+        selected = used_agents(cs, module, record)
     templates = cs.read_json(cs.KIT / "ops/bin/executor-templates.json", {})
     skipped, names = [], []
     for n, template in module.AGENTS.items():
@@ -258,3 +274,8 @@ def main(cs, args):
             else:
                 print("FAIL %s: %s" % (row["name"], row["reason"]))
     return 0 if ok else 1
+
+
+def remote_check(url):
+    if not director_probe(url)["reachable"]:
+        raise RuntimeError(f"Director API unreachable at {url}")

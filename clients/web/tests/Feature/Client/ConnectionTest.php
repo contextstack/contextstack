@@ -19,9 +19,9 @@ it('sends a device with no credential to the connection page', function () {
 it('pairs this device with a one-time code and then uses the device token, never showing it', function () {
     $directory = connectClientWeb();
     unlink(config('client.local_credential'));
-    meOnDirector(['credential_id' => 'cred_phone', 'owner' => true]);
+    meOnDirector([...meAs('owner'), 'credential_id' => 'cred_phone']);
     Http::fake([
-        'http://other.test/api/v1/pair' => Http::response(['credential_id' => 'cred_phone', 'name' => 'phone', 'token' => 'csd_secret_device_token']),
+        'http://other.test/api/v1/pair' => Http::response(['credential_id' => 'cred_phone', 'name' => 'phone', 'token' => 'csd_secret_device_token', 'installation' => 'inst_fixture']),
         'http://other.test/api/v1/client/intents?*' => Http::response(['intents' => [], 'jobs' => []]),
     ]);
     fakeDirectorBackground();
@@ -42,7 +42,7 @@ it('pairs this device with a one-time code and then uses the device token, never
 
     $settings = $directory.'/settings/connection.json';
     expect(fileperms($settings) & 0777)->toBe(0600)
-        ->and(json_decode((string) file_get_contents($settings), true))->toMatchArray(['mode' => 'device', 'url' => 'http://other.test', 'token' => 'csd_secret_device_token']);
+        ->and(json_decode((string) file_get_contents($settings), true))->toMatchArray(['mode' => 'device', 'url' => 'http://other.test', 'token' => 'csd_secret_device_token', 'installation' => 'inst_fixture']);
 
     $this->get(route('intents.index'))->assertOk();
     Http::assertSent(fn (Request $request) => str_starts_with($request->url(), 'http://other.test/api/v1/client/intents?')
@@ -89,8 +89,8 @@ it('tells the person when the Director no longer accepts the credential', functi
 
 it('forgets a saved device connection', function () {
     $directory = connectClientWeb();
-    app(ConnectionStore::class)->saveDevice('http://other.test', 'csd_x', 'cred_x', 'phone');
-    Http::fake(['*' => Http::response(['credential_id' => 'cred_local', 'owner' => true])]);
+    app(ConnectionStore::class)->saveDevice('http://other.test', 'csd_x', 'cred_x', 'phone', 'inst_fixture');
+    Http::fake(['*' => Http::response([...meAs('owner'), 'credential_id' => 'cred_local'])]);
     fakeDirectorBackground();
 
     Livewire::test('pages::client.connect')->call('forget')->assertSee('the local credential (');

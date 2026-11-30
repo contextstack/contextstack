@@ -21,9 +21,12 @@ request for work, live run events, a status report and schedule reports. §8 say
 - Pull only: the node opens every connection; a Director never calls a node.
 - Every request carries `Authorization: Bearer <node token>`. The token is issued once at registration; a Director
   stores only a hash of it. A token is 1–512 non-space characters.
-- A missing, malformed or unknown token is `401`. Authentication is checked before anything else, so a probe without
-  a token always gets `401` (operators' health checks rely on this).
-- A Director records when it last heard from each node (any authenticated request) and MAY show it.
+- Before repointing an enrolled node, `cs director set-url` checks the new endpoint's installation ID with an
+  unauthenticated probe. The node token belongs to that installation. The service manager restarts the running
+  node listener after the receiver configuration is written.
+- Except for the read-only connectivity probe in §2, a missing, malformed or unknown token is `401`.
+  Authentication is checked before anything else on these routes.
+- A Director records when it last heard from each node and MAY show it.
 
 ## 2. Protocol version and installation ID
 
@@ -63,6 +66,11 @@ A `426` is reported with the Director's supported versions; a `421` tells the op
 the registration output. In every one of these cases the node changes nothing and tries again on its next pass, as
 for an unreachable Director.
 
+`GET /api/v1/nodes/me/status` is a read-only connectivity probe and needs no request protocol or installation
+headers. It returns `schema_version` and the standard installation and supported-protocol response headers.
+With a valid node bearer token, it also returns that node's `last_seen_at` (null if never seen). The probe leaves
+the stored timestamp unchanged. An invalid or revoked token gets `401`.
+
 ## 3. Error answers
 
 Every refusal is JSON `{error, code, detail}`, where `error` is the HTTP reason phrase, `code` is machine-readable
@@ -71,7 +79,8 @@ and `detail` is free text for people. Nodes MUST branch only on the status and `
 | Status | `code` | When |
 | --- | --- | --- |
 | 401 | `unauthenticated` | no valid node token (§1) |
-| 404 | `not_found` | unknown route, malformed sha256 in a path, a job or object this node may not see |
+| 404 | `unknown_route` | no such route |
+| 404 | `not_found` | malformed sha256 in a path, a job or object this node may not see |
 | 409 | `conflict` | `accept` naming a `bundle_sha256` that is not the job's |
 | 421 | `installation_mismatch` | §2 |
 | 422 | `invalid_request` | a body that does not match the call (missing `bundle_sha256`; object bytes that do not hash to the name) |
@@ -155,7 +164,7 @@ Body `{"envelope": {…}, "row_line": "<string>" | null}`. The answer is **alway
 | --- | --- | --- | --- |
 | `acked` | `ack: {event_id, envelope_sha256, verified_at, restored: true}` | verified and recorded | moves the entry to `acked/`; only an ack naming its own `event_id` and `envelope_sha256` counts |
 | `missing` | `missing: [<sha256>, …]` | some listed objects are not stored yet | `PUT`s exactly those (each must be one its envelope lists) and posts again |
-| `rejected` | `error` | the envelope does not verify | keeps the entry; a later resend is judged afresh |
+| `rejected` | `error` | the envelope does not verify | keeps the entry; a later resend is judged afresh (the reference node records the reason in `rejected/` and resends at most hourly) |
 | `conflict` | `error` | the event is already acked with another `envelope_sha256` | keeps the entry; never overwritten |
 
 `verified_at` is UTC `YYYY-MM-DDTHH:MM:SSZ`. A repeat of an acked event with the same `envelope_sha256` from the
@@ -251,10 +260,15 @@ No `usage` here: a job's usage is the sum of its runs' `run_finalized` envelopes
 
 ## 9. Protocol 2
 
+The reference node admits up to three ordinary jobs concurrently by default. Set
+`CS_NODE_MAX_JOBS` in `config/node.env` to change the limit. A separate seat remains available for
+Director-owned conversation turns. The tick records each worker PID before the worker runs the job,
+so node install and switch can wait for all active jobs to drain.
+
 Protocol 2 is protocol 1 plus the seven calls below (Director.Plan step 5; contract outline v1.5 §3–5). A node
 speaking 2 sends `ContextStack-Protocol: 2` on every request, including the five protocol-1 calls, which behave
 exactly as in §4–7. A Director that speaks 2 also speaks 1 and lists `1,2`. The six calls exist only for a request
-that names version 2: the same path under version 1 is `404 not_found`, so a protocol-1 node sees no change.
+that names version 2: the same path under version 1 is `404 unknown_route`.
 
 | Call | What |
 | --- | --- |
@@ -403,7 +417,8 @@ At most 500 events per call, sorted by `seq`. The answer is `200`:
 - An event with `seq` > `confirmed + 1` is past a gap: it and every later event in the call are not recorded, and
   `gap` is `{"expected": confirmed + 1}`.
 - The node resends from `confirmed + 1`: after a gap, after a lost answer and after a reconnect. It keeps an event
-  until a `confirmed` covers it. A call with `"events": []` asks for `confirmed` and records nothing.
+  until a `confirmed` covers it. A call with `"events": []` registers the run with its job and returns
+  its current `confirmed` without recording any events.
 - A body that does not match is `422 invalid_request` and records nothing. A `job_id` that is not this node's is
   `404 not_found`. A `run_id` already used by another job, or by a finished run of another node, is `409 conflict`.
 
@@ -565,6 +580,8 @@ Client API, §7). Body:
 | `repo`, `lane`, `main`, `landed_by` | non-empty strings |
 | `commit` | required when `state` is `landed`; must be null otherwise |
 | `reason` | required when `state` is `failed` or `refused`; must be null when `landed` |
+| `failed` | optional for `failed`, up to 20 failing rule messages of up to 400 UTF-8 bytes each |
+| `output_tail` | optional for `failed`, up to 8192 UTF-8 bytes of diagnostics with URLs and secrets redacted by the reporting node |
 
 **Answer:** `201` with the land record (CLIENT-API.md §6.4); the same key and body answers `200` with
 `Idempotent-Replayed: true`. The run must belong to this node; otherwise `404 not_found`. While the run's record
@@ -617,22 +634,48 @@ follow-up job ID in both the claim route and the body’s `run_id`, and use
 the same follow-up route for the outcome. A consumed claim never requeues,
 including when the node loses the native host’s response.
 
-### Hosted land requests (protocol 2)
+### Land requests (protocol 2)
 
-`GET land-requests` returns `{land_requests: [...]}` with up to 100 pending or
-approved, unclaimed land approvals assigned to the authenticated node. Use
+`GET land-requests` returns `{land_requests: [...]}` with up to 100 land approvals
+assigned to the authenticated node. It lists pending and approved unclaimed
+requests first, followed by active claims with a claim ID. Use
 `POST land-requests/ID/OP` with the following operations. A successful operation
 returns the updated approval. A request assigned to another node returns 404,
 and an invalid state transition returns 409.
 
 | Operation | Body and effect |
 | --- | --- |
-| `inspect` | `{commit, base, protected, tracing}` pins the lane and main commit IDs and reports the path flags. The Director either approves the pin automatically or sends it to the owner. |
-| `unavailable` | `{}` ends a pending request when the node cannot pin it. The client may request a fresh inspection. |
-| `claim` | `{}` acquires the approved pin for execution and records an unknown outcome. Execute only after a successful claim. |
-| `outcome` | `{status, attempts}` records `succeeded`, `failed` or `interrupted` with the associated land attempts. For preflight lock contention, send `{status: "busy", claim_revision}` using the revision from the claim response. This releases that claim for retry and creates no run land record. |
+| `inspect` | `{commit, base, protected, tracing}` pins the lane and main commit IDs and reports the path flags. Job requests also require `land_check` (`host` or `sandbox`) and a `diff_stat` string of up to 4096 bytes. |
+| `unavailable` | `{}` ends a pending request when the node cannot pin it. A hosted conversation may request a fresh inspection. |
+| `claim` | Acquires the approved pin and records an unknown outcome. Send a node-generated `claim_id` (1–128 bytes) and, for a job request, fresh inspection evidence. Changed commit, base, flags, or check mode return 409 and expire the request on first claim. |
+| `progress` | `{claim_revision, progress}` updates the claimed request using the stable `claim_revision` from the claim response. The snapshot is `{step, elapsed_s, rules_failed, rules_done?}`. |
+| `outcome` | `{status, attempts, claim_revision}` records `succeeded`, `failed` or `interrupted` with the associated land attempts. For preflight lock contention, send `{status: "busy", claim_revision}`. This releases that claim for retry and creates no run land record. |
 
-Automatic approval reads the newest gate job's run and its `gate.json` artifact
+Persist the claim ID and evidence before sending the claim. Repeating the same
+ID on an active request returns the existing authorization and claim revision.
+A different ID or a settled claim returns 409. Before executing, check the local
+receipt. Once execution may have started, recover by reporting its recorded
+result or an interruption. The land command checks the pinned Git state and
+rejects an empty merge before running the gate. Use a new ID after a busy release.
+
+An unsettled claim expires after five minutes from the claim or its latest new
+progress snapshot. The request becomes terminal with a lease-expiry reason and
+an eligible job can request a fresh approval. Claim replays and duplicate
+progress snapshots do not extend the lease.
+
+Send progress on each step change and at most once per 15 seconds while a step
+continues. Steps are `inspect`, `merge`, `gate`, and `commit`. Elapsed seconds
+increase within a claim. Counts are nonnegative integers. Count `rules_failed`
+from `check: FAIL — …` lines in the current attempt. The node omits `rules_done`
+because successful rules lack a consistent completion marker. Repeating the
+latest snapshot is idempotent. Stale claims, older snapshots, and changes after
+a final outcome return 409. Releasing a busy claim clears its progress.
+
+Failed outcome attempts can include `failed` and `output_tail` with the same
+limits and redaction as a run land record (§9.6).
+
+Job requests require an owner decision after inspection. For hosted conversation requests,
+automatic approval reads the newest gate job's run and its `gate.json` artifact
 for the inspected commit. The artifact must report `verdict: "pass"`,
 `complete: true` and `uncovered: []`. The newest independent reviewer verdict
 for that commit must also approve it.

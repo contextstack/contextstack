@@ -229,12 +229,12 @@ class Connect extends NativeComponent
     /**
      * Save the new token through the Keychain path, then read who it acts for.
      *
-     * @param  array{credential_id: string, name: string, token: string}  $answer
+     * @param  array{credential_id: string, name: string, token: string, installation: string}  $answer
      */
     private function keep(string $url, array $answer): void
     {
         try {
-            app(ConnectionStore::class)->saveDevice($url, $answer['token'], $answer['credential_id'], $answer['name']);
+            app(ConnectionStore::class)->saveDevice($url, $answer['token'], $answer['credential_id'], $answer['name'], $answer['installation']);
         } catch (RuntimeException) {
             $this->problem = 'Connected, but the token could not be saved in the Keychain. Try again with a new code.';
 

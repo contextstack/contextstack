@@ -59,7 +59,7 @@ fn snapshot(raw: &str) -> rusqlite::Result<Value> {
     })
 }
 
-fn shape(db: &ScopedConnection, row: &Row<'_>) -> rusqlite::Result<Value> {
+fn shape(_: &ScopedConnection, row: &Row<'_>) -> rusqlite::Result<Value> {
     let mut item = snapshot(&row.get::<_, String>(4)?)?;
     for (name, column) in [
         ("item_id", 0),
@@ -75,7 +75,12 @@ fn shape(db: &ScopedConnection, row: &Row<'_>) -> rusqlite::Result<Value> {
     item["priority"] = json!(row.get::<_, i64>(3)?);
     item["revision"] = json!(row.get::<_, i64>(9)?);
     item["assignee_member_id"] = json!(row.get::<_, Option<String>>(10)?);
-    crate::projections::names(db, &mut item)?;
+    Ok(item)
+}
+
+fn client_item(db: &ScopedConnection, row: &Row<'_>) -> rusqlite::Result<Value> {
+    let mut item = shape(db, row)?;
+    crate::projections::record(db, KIND, &mut item)?;
     Ok(item)
 }
 
@@ -131,7 +136,7 @@ fn read(
     let result = match rest {
         ["next_unblocked"] => db.query_row(
             &format!("{SELECT} WHERE project_id = ?1 AND status = 'next' AND {CLEAR} ORDER BY {ORDER} LIMIT 1"),
-            [project], |row| shape(db, row),
+            [project], |row| client_item(db, row),
         ).optional().map(|item| json!({"item": item})),
         [] | ["needs_you"] => {
             if status.is_some_and(|s| !STATUSES.contains(&s)) {
@@ -141,22 +146,19 @@ fn read(
             let mut stmt = db.prepare(&format!(
                 "{SELECT} WHERE project_id = ?1 AND (?2 IS NULL OR status = ?2) AND {filter} ORDER BY {ORDER}"
             )).map_err(|e| No::internal(&e))?;
-            stmt.query_map(params![project, status], |row| shape(db, row))
+            stmt.query_map(params![project, status], |row| client_item(db, row))
                 .and_then(Iterator::collect::<Result<Vec<_>, _>>)
                 .map(|mut items| {
                     if !rest.is_empty() {
                         items.retain(|item| crate::policy::attention_visible(
                             item["assignee_member_id"].as_str(), None,
                         ));
-                        for item in &mut items {
-                            item["actions"] = crate::projections::backlog_actions(db, &item["project_id"], &item["item_id"]);
-                        }
                     }
                     json!({"items": items})
                 })
         }
         [id] => return Ok(json!({"item": item(db, project, id)?, "revisions": history(db, id).map_err(|e| No::internal(&e))?})),
-        _ => return Err(missing()),
+        _ => return Err(No::unknown_route()),
     };
     result.map_err(|e| No::internal(&e))
 }
@@ -334,7 +336,7 @@ fn changed(
     Ok(())
 }
 
-fn owner_blocked(item: &Value) -> bool {
+pub(crate) fn owner_blocked(item: &Value) -> bool {
     matches!(item["status"].as_str(), Some("next" | "now" | "blocked"))
         && item["blocked_on"]
             .as_array()
@@ -348,7 +350,10 @@ fn save(
     id: Option<&str>,
     input: &Map<String, Value>,
 ) -> Result<String, No> {
-    let old = id.map(|id| item(db, project, id)).transpose()?;
+    let mut old = id.map(|id| item(db, project, id)).transpose()?;
+    if let Some(fields) = old.as_mut().and_then(Value::as_object_mut) {
+        fields.remove("actions");
+    }
     if let Some(old) = &old {
         crate::policy::check_backlog_update(client, old, input)?;
     }
@@ -549,7 +554,7 @@ fn write(
             [] => save(&tx, client, project, None, &input)?,
             [id, "update"] => save(&tx, client, project, Some(id), &input)?,
             [id, "answer"] => answer(&tx, client, project, id, &input)?,
-            _ => return Err(missing()),
+            _ => return Err(No::unknown_route()),
         };
         work::remember(&tx, &key, &sha, KIND, &id, client).map_err(|e| No::internal(&e))?;
         id
@@ -639,7 +644,7 @@ pub(crate) fn handle(
         ("POST", [] | ["reorder"] | [_, "update" | "answer"]) => {
             write(state, call, client, project, rest)
         }
-        _ => Err(missing()),
+        _ => Err(No::unknown_route()),
     };
     result.unwrap_or_else(No::reply)
 }

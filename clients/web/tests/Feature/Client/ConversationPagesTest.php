@@ -9,6 +9,8 @@ use Livewire\Livewire;
 beforeEach(fn () => connectClientWeb());
 
 /**
+ * A conversation with the `actions` the Director sends a member who controls it.
+ *
  * @return array<string, mixed>
  */
 function conversationRecord(array $over = []): array
@@ -18,7 +20,8 @@ function conversationRecord(array $over = []): array
         'queued_turn_ids' => [], 'turns' => 0, 'summaries' => 0, 'attention' => null,
         'budget' => ['state' => 'none', 'shown' => 'no budget set', 'usd' => null],
         'compaction' => ['context_window' => 32768, 'window_source' => 'table', 'threshold_tokens' => 19000, 'keep_tokens' => 9500],
-        'created_by' => 'cred_local', 'created_at' => '2026-11-10T10:00:00Z', 'revision' => 10], ...$over];
+        'created_by' => 'cred_local', 'created_at' => '2026-11-10T10:00:00Z', 'revision' => 10,
+        'actions' => ['control' => true, 'archive' => true, 'adopt' => false, 'post' => true, 'brief' => true, 'retry' => true, 'regenerate_summary' => true, 'delete' => true, 'set_budget' => true]], ...$over];
 }
 
 /**
@@ -45,11 +48,14 @@ function summaryRecord(array $over = []): array
 }
 
 /**
+ * Explicit attention, with the `actions.control` that lets this member clear it.
+ *
  * @return array<string, mixed>
  */
 function attentionRecord(array $over = []): array
 {
-    return [...['question' => 'Approve merge?', 'job_id' => 'job_attn', 'set_at' => '2026-11-10T12:00:00Z', 'set_by' => 'cred_lead', 'source_kind' => 'lead'], ...$over];
+    return [...['question' => 'Approve merge?', 'job_id' => 'job_attn', 'set_at' => '2026-11-10T12:00:00Z', 'set_by' => 'cred_lead', 'source_kind' => 'lead',
+        'actions' => ['control' => true]], ...$over];
 }
 
 function fakeThread(array $conversation, array $turns, array $summaries = [], array $more = []): void
@@ -299,6 +305,29 @@ it('sets and clears the conversation\'s budget, with no key since a budget write
         && $request['usd'] === '2' && $request['period'] === 'day' && ! $request->hasHeader('Idempotency-Key'));
     Http::assertSent(fn (Request $request) => $request->method() === 'DELETE' && $request->url() === director('conversations/con_1/budget'));
 });
+
+it('offers the conversation budget only when the conversation\'s actions.set_budget is true, and sends nothing otherwise', function (?bool $allowed) {
+    $conversation = conversationRecord(['budget' => ['state' => 'active', 'shown' => '$2.00 of $2.00 left', 'usd' => 2.0, 'period' => 'total', 'spent_usd' => 0.0, 'reserved_usd' => 0.0, 'remaining_usd' => 2.0, 'resets_at' => null, 'waiting_job_ids' => []]]);
+    if ($allowed === null) {
+        unset($conversation['actions']['set_budget']);
+    } else {
+        $conversation['actions']['set_budget'] = $allowed;
+    }
+    fakeThread($conversation, []);
+
+    $page = Livewire::test('pages::client.conversation', ['conversation' => 'con_1'])->assertSee('$2.00 of $2.00 left');
+    foreach (['set-conversation-budget', 'clear-budget'] as $control) {
+        $allowed === true ? $page->assertSeeHtml('data-test="'.$control.'"') : $page->assertDontSeeHtml('data-test="'.$control.'"');
+    }
+    if ($allowed !== true) {
+        $page->set('budget.usd', '2')->call('setBudget')->call('clearBudget');
+        Http::assertNotSent(fn (Request $request) => str_ends_with($request->url(), 'conversations/con_1/budget'));
+    }
+})->with([
+    'no such key' => [null],
+    'false' => [false],
+    'true' => [true],
+]);
 
 it('relays only this conversation\'s events when the page asks for them', function () {
     Http::fake([director('events*') => Http::response("event: hello\ndata: {\"revision\": 1, \"conversation\": \"con_1\"}\n\n", 200, ['Content-Type' => 'text/event-stream'])]);
@@ -952,13 +981,116 @@ it('shows an approval the conversation\'s attention links, in place of a questio
         'source_kind' => 'action_approval', 'action_approval_id' => 'apr_1', 'question' => 'Pushing leaves the machine.', 'job_id' => 'job_lane',
     ])]), [], [], [
         director('action-approvals/apr_1') => Http::response(['id' => 'apr_1', 'job_id' => 'job_lane', 'status' => 'needs_owner', 'argv' => ['git', 'push', 'origin', 'lane/fix it'],
-            'needs' => ['network'], 'reason' => 'Push the lane branch.', 'verdict' => 'no_go', 'review_reason' => 'Pushing leaves the machine.']),
+            'needs' => ['network'], 'reason' => 'Push the lane branch.', 'verdict' => 'no_go', 'review_reason' => 'Pushing leaves the machine.',
+            'actions' => ['decide' => true, 'answer' => false, 'clear' => false]]),
     ]);
 
     Livewire::test('pages::client.conversation', ['conversation' => 'con_1'])
         ->assertSee("git push origin 'lane/fix it'")
         ->assertSee('Approve')
         ->assertDontSee('Needs your answer');
+});
+
+it('offers no Stop, Resume, Archive or Unarchive on a conversation whose record carries no actions', function (array $over) {
+    $conversation = array_diff_key(conversationRecord($over), ['actions' => true]);
+    fakeThread($conversation, []);
+
+    Livewire::test('pages::client.conversation', ['conversation' => 'con_1'])
+        ->assertDontSeeHtml('data-test="stop"')
+        ->assertDontSeeHtml('data-test="resume"')
+        ->assertDontSeeHtml('data-test="conversation-menu"')
+        ->assertDontSeeHtml('data-test="archived-unarchive"');
+})->with([
+    'running' => [['state' => 'running', 'active_turn_id' => 'trn_1']],
+    'held' => [['state' => 'held', 'held' => true]],
+    'archived' => [['archived_at' => '2026-11-15T00:00:00Z']],
+]);
+
+it('offers no Dismiss on attention without actions.control, and clears nothing when asked anyway', function (array $attention) {
+    fakeThread(conversationRecord(['attention' => $attention]), []);
+
+    Livewire::test('pages::client.conversation', ['conversation' => 'con_1'])
+        ->assertSeeHtml('data-test="attention-message"')
+        ->assertDontSeeHtml('data-test="dismiss-attention"')
+        ->call('dismissAttention');
+
+    Http::assertNotSent(fn (Request $request) => $request->method() === 'DELETE');
+})->with([
+    'no actions' => [array_diff_key(attentionRecord(), ['actions' => true])],
+    'control false' => [attentionRecord(['actions' => ['control' => false]])],
+]);
+
+/**
+ * A thread with one control of each conversation action in reach: a failed turn that may move to another model, a
+ * finished summary, and a peer to brief.
+ */
+function fakeActionThread(?array $actions): void
+{
+    $conversation = conversationRecord(['turns' => 2, 'summaries' => 1]);
+    if ($actions === null) {
+        unset($conversation['actions']);
+    } else {
+        $conversation['actions'] = $actions;
+    }
+    fakeThread($conversation, [
+        turnRecord(),
+        turnRecord(['turn_id' => 'trn_2', 'seq' => 2, 'state' => 'error', 'reply' => null, 'finished_at' => '2026-11-10T10:00:05Z',
+            'failure' => ['code' => 'auth_expired', 'message' => 'Sign in to this model again.', 'model_switch_may_help' => true, 'retryable' => true]]),
+    ], [summaryRecord(['through_seq' => 1])], [
+        director('conversations/con_1/peer-messages') => Http::response(['peers' => ['con_other']]),
+    ]);
+}
+
+it('shows each conversation control only when the conversation\'s own action says so', function (?array $actions, array $shown) {
+    fakeActionThread($actions);
+
+    $page = Livewire::test('pages::client.conversation', ['conversation' => 'con_1']);
+    foreach (['composer', 'peer-send', 'retry-turn', 'retry-turn-model', 'redo-summary', 'delete'] as $control) {
+        in_array($control, $shown, true) ? $page->assertSeeHtml('data-test="'.$control.'"') : $page->assertDontSeeHtml('data-test="'.$control.'"');
+    }
+    in_array('composer', $shown, true) ? $page->assertDontSeeHtml('data-test="read-only"') : $page->assertSeeHtml('data-test="read-only"');
+    if (! in_array('peer-send', $shown, true)) {
+        Http::assertNotSent(fn (Request $request) => str_ends_with($request->url(), '/peer-messages'));
+    }
+})->with([
+    'no actions' => [null, []],
+    'all false' => [['post' => false, 'brief' => false, 'retry' => false, 'regenerate_summary' => false, 'delete' => false], []],
+    'post' => [['post' => true], ['composer']],
+    'brief' => [['brief' => true], ['peer-send']],
+    'retry' => [['retry' => true], ['retry-turn', 'retry-turn-model']],
+    'regenerate_summary' => [['regenerate_summary' => true], ['redo-summary']],
+    'delete' => [['delete' => true], ['delete']],
+]);
+
+it('keeps archive and delete apart in the conversation menu', function () {
+    fakeActionThread(['archive' => true, 'delete' => false]);
+
+    Livewire::test('pages::client.conversation', ['conversation' => 'con_1'])
+        ->assertSeeHtml('data-test="conversation-menu"')
+        ->assertSeeHtml('data-test="archive"')
+        ->assertDontSeeHtml('data-test="delete"');
+});
+
+it('sends nothing for a conversation write its actions do not allow', function () {
+    fakeActionThread(['post' => false, 'brief' => false, 'retry' => false, 'regenerate_summary' => false, 'delete' => false]);
+
+    Livewire::test('pages::client.conversation', ['conversation' => 'con_1'])
+        ->set('message', 'Hello?')->call('post')
+        ->set('peerTo', 'con_other')->set('peerText', 'News.')->call('sendPeer')
+        ->call('retryTurn', 'trn_2')
+        ->set('retryModel.trn_2', 'codex')->call('retryTurnWithModel', 'trn_2')
+        ->call('redo', 'sum_1')
+        ->call('deleteConversation');
+
+    Http::assertNotSent(fn (Request $request) => in_array($request->method(), ['POST', 'DELETE'], true));
+});
+
+it('still offers Stop to a member who may control the conversation but not post to it', function () {
+    fakeThread(conversationRecord(['state' => 'running', 'active_turn_id' => 'trn_1', 'actions' => ['control' => true]]), []);
+
+    Livewire::test('pages::client.conversation', ['conversation' => 'con_1'])
+        ->assertSeeHtml('data-test="read-only"')
+        ->assertSeeHtml('data-test="stop"');
 });
 
 it('says a turn is waiting for its machine or held, instead of waiting for the reply, and polls while it is', function () {

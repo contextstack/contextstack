@@ -83,53 +83,14 @@ final class NeedsYou
     }
 
     /**
-     * Whether this device may answer: the Director advertises the capability and the item's assignment allows it.
-     * An owner may take over an assigned approval by deciding it; only an owner decides a land. The Director decides
-     * in the end: a refusal shows the item as unavailable.
+     * Whether this device may answer: the item's `actions.answer` (CLIENT-API.md §3). An item without it shows no
+     * answer. The Director decides in the end: a refusal shows the item as unavailable.
      *
-     * When the item carries `actions`, its `answer` alone decides.
-     *
-     * @param  array{approval: ?string, backlog: ?string, assignee: ?string, kind?: ?string, actions?: array<string, mixed>|null}  $needs
-     * @param  array<string, mixed>|null  $approval  the approval record, when the item is one; null while it is not loaded
+     * @param  array{actions?: array<string, mixed>|null}  $needs
      */
-    public static function answerable(array $needs, ?array $approval = null): bool
+    public static function answerable(array $needs): bool
     {
-        return RecordActions::allows(['actions' => $needs['actions'] ?? null], 'answer', fn (): bool => self::answerableByRule($needs, $approval));
-    }
-
-    /**
-     * Today's rule, for a Director that sends no `actions`.
-     *
-     * @param  array{approval: ?string, backlog: ?string, assignee: ?string, kind?: ?string}  $needs
-     * @param  array<string, mixed>|null  $approval
-     */
-    private static function answerableByRule(array $needs, ?array $approval): bool
-    {
-        $identity = app(Identity::class);
-        $owner = (bool) ($identity->me()['owner'] ?? false);
-
-        if ($needs['approval'] !== null) {
-            // Until the approval itself is read (or the item names its kind), it is not known to be a land (owner
-            // only) or still open.
-            $kind = $needs['kind'] ?? null;
-            if ($kind === null && (! is_array($approval) || ($approval['status'] ?? null) !== 'needs_owner')) {
-                return false;
-            }
-            if (is_array($approval) && ($approval['status'] ?? null) !== 'needs_owner') {
-                return false;
-            }
-            if (in_array($approval['kind'] ?? $kind, ['land', BrowserApproval::Kind, ...ReleaseApproval::Kinds], true)) {
-                return $identity->legacy() || $owner;
-            }
-
-            return $identity->can('approve_action') && ($identity->legacy() || $owner || $needs['assignee'] === null || $identity->isMe($needs['assignee']));
-        }
-
-        if ($needs['backlog'] !== null) {
-            return $identity->can('edit_backlog');
-        }
-
-        return false;
+        return RecordActions::allows(['actions' => $needs['actions'] ?? null], 'answer');
     }
 
     /**

@@ -18,6 +18,7 @@ function backlogItem(array $over = []): array
         'status' => 'next', 'priority' => 10, 'blocked_on' => [], 'blocked_reason' => '', 'stop' => false,
         'intent_ids' => [], 'job_ids' => [], 'decision_log_entry_ids' => [], 'revision' => 100,
         'created_at' => '2026-11-21T10:00:00Z', 'created_by' => 'owner', 'updated_at' => '2026-11-21T10:00:00Z', 'updated_by' => 'owner',
+        'actions' => ['edit' => true, 'start' => true, 'done' => true, 'reopen' => false, 'drop' => true, 'answer' => true],
     ], ...$over];
 }
 
@@ -186,19 +187,100 @@ it('shows the item as it now is when an edit is stale', function () {
         ->assertSee('Renamed by the lead');
 });
 
-it('turns the project heartbeat on and off', function () {
+it('shows each item control only when the item\'s own action says so', function (?array $actions, array $shown) {
+    $item = backlogItem(['status' => 'blocked', 'blocked_on' => [['kind' => 'owner', 'ref' => 'owner']]]);
+    if ($actions === null) {
+        unset($item['actions']);
+    } else {
+        $item['actions'] = $actions;
+    }
     Http::fake([
-        director('projects/prj_1/heartbeat') => Http::sequence()
-            ->push(['project_id' => 'prj_1', 'interval_seconds' => null, 'conversation_id' => null])
-            ->push(['project_id' => 'prj_1', 'interval_seconds' => 1800, 'conversation_id' => 'conv_lead'])
-            ->push(['project_id' => 'prj_1', 'interval_seconds' => null, 'conversation_id' => null]),
-        director('projects/prj_1') => Http::response(['project' => ['project_id' => 'prj_1', 'name' => 'ContextStack', 'budget' => ['state' => 'none']]]),
+        director('projects/prj_1') => Http::response(['project' => ['project_id' => 'prj_1', 'name' => 'ContextStack']]),
+        director('projects/prj_1/backlog/bli_1') => Http::response(['item' => $item, 'revisions' => []]),
+    ]);
+
+    $page = Livewire::test('pages::client.backlog-item', ['project' => 'prj_1', 'item' => 'bli_1'])->assertSee('This waits on you');
+    foreach (['edit-item', 'start-item', 'done-item', 'reopen-item', 'drop-item', 'clear-owner-blocker'] as $control) {
+        in_array($control, $shown, true) ? $page->assertSeeHtml('data-test="'.$control.'"') : $page->assertDontSeeHtml('data-test="'.$control.'"');
+    }
+})->with([
+    'no actions' => [null, []],
+    'all false' => [['edit' => false, 'start' => false, 'done' => false, 'reopen' => false, 'drop' => false, 'answer' => false], []],
+    'edit' => [['edit' => true], ['edit-item']],
+    'start alone (a non-assignee may start an owner-blocked item but not close it)' => [['start' => true], ['start-item']],
+    'done alone' => [['done' => true], ['done-item']],
+    'reopen alone' => [['reopen' => true], ['reopen-item']],
+    'drop alone' => [['drop' => true], ['drop-item']],
+    'the retired set_status key' => [['set_status' => true], []],
+    'answer' => [['answer' => true], ['clear-owner-blocker']],
+]);
+
+it('sends no item write the item\'s actions do not allow', function () {
+    $item = backlogItem(['status' => 'blocked', 'blocked_on' => [['kind' => 'owner', 'ref' => 'owner']], 'actions' => ['edit' => false, 'start' => true, 'done' => false, 'reopen' => false, 'drop' => false, 'answer' => false]]);
+    Http::fake([
+        director('projects/prj_1') => Http::response(['project' => ['project_id' => 'prj_1', 'name' => 'ContextStack']]),
+        director('projects/prj_1/backlog/bli_1') => Http::response(['item' => $item, 'revisions' => []]),
+    ]);
+
+    Livewire::test('pages::client.backlog-item', ['project' => 'prj_1', 'item' => 'bli_1'])
+        ->call('edit')->assertSet('editing', false)
+        ->call('setStatus', 'done')
+        ->call('setStatus', 'dropped')
+        ->call('setStatus', 'next')
+        ->call('setStatus', 'blocked')
+        ->call('clearOwnerBlocker');
+
+    Http::assertNotSent(fn (Request $request) => $request->method() === 'POST');
+});
+
+it('lets only items with actions.edit be dragged on the plain list, and sends no reorder that moves any other', function () {
+    $a = backlogItem(['item_id' => 'bli_a', 'title' => 'A', 'priority' => 10, 'revision' => 1]);
+    $b = backlogItem(['item_id' => 'bli_b', 'title' => 'B', 'priority' => 20, 'revision' => 2, 'actions' => ['edit' => false, 'start' => true, 'done' => true, 'drop' => true, 'answer' => true]]);
+    $c = backlogItem(['item_id' => 'bli_c', 'title' => 'C', 'priority' => 30, 'revision' => 3]);
+    unset($c['actions']);
+    Http::fake([...backlogDirector([]), director('projects/prj_1/backlog*') => Http::response(['items' => [$a, $b, $c]])]);
+
+    Livewire::test('pages::client.backlog', ['project' => 'prj_1'])
+        ->assertSeeHtml('wire:sort:item="bli_a"')
+        ->assertDontSeeHtml('wire:sort:item="bli_b"')
+        ->assertDontSeeHtml('wire:sort:item="bli_c"')
+        ->call('reorder', 'bli_a', 2)
+        ->assertSee('You can\'t change the order');
+
+    Http::assertNotSent(fn (Request $request) => str_ends_with($request->url(), 'backlog/reorder'));
+});
+
+/**
+ * The fakes for a project page with a hosted lead to beat in, the project carrying these actions.
+ *
+ * @param  array<string, bool>|null  $actions
+ * @return array<string, mixed>
+ */
+function heartbeatProject(?array $actions): array
+{
+    $project = ['project_id' => 'prj_1', 'name' => 'ContextStack', 'budget' => ['state' => 'none']];
+    if ($actions !== null) {
+        $project['actions'] = $actions;
+    }
+
+    return [
+        director('projects/prj_1') => Http::response(['project' => $project]),
         director('intents*') => Http::response(['intents' => [], 'jobs' => []]),
         director('conversations*') => Http::response(['conversations' => [
             ['conversation_id' => 'conv_lead', 'project_id' => 'prj_1', 'title' => 'Release lead', 'lead' => true, 'archived_at' => null],
             ['conversation_id' => 'conv_chat', 'project_id' => 'prj_1', 'title' => 'Chat', 'lead' => false, 'archived_at' => null],
         ]]),
         director('usage*') => Http::response([]),
+    ];
+}
+
+it('turns the project heartbeat on and off', function () {
+    Http::fake([
+        director('projects/prj_1/heartbeat') => Http::sequence()
+            ->push(['project_id' => 'prj_1', 'interval_seconds' => null, 'conversation_id' => null])
+            ->push(['project_id' => 'prj_1', 'interval_seconds' => 1800, 'conversation_id' => 'conv_lead'])
+            ->push(['project_id' => 'prj_1', 'interval_seconds' => null, 'conversation_id' => null]),
+        ...heartbeatProject(['heartbeat' => true]),
     ]);
 
     Livewire::test('pages::client.project', ['project' => 'prj_1'])
@@ -212,3 +294,23 @@ it('turns the project heartbeat on and off', function () {
     Http::assertSent(fn (Request $request) => $request->method() === 'PUT' && $request['interval_seconds'] === 1800 && $request['conversation_id'] === 'conv_lead');
     Http::assertSent(fn (Request $request) => $request->method() === 'PUT' && $request->data() === ['interval_seconds' => null]);
 });
+
+it('offers the heartbeat controls only when the project\'s actions.heartbeat is true, and sends nothing otherwise', function (?array $actions, bool $shown) {
+    Http::fake([
+        director('projects/prj_1/heartbeat') => Http::response(['project_id' => 'prj_1', 'interval_seconds' => 1800, 'conversation_id' => 'conv_lead']),
+        ...heartbeatProject($actions),
+    ]);
+
+    $page = Livewire::test('pages::client.project', ['project' => 'prj_1'])->assertSee('On: every 30 min, in Release lead.');
+    foreach (['set-heartbeat', 'save-heartbeat', 'stop-heartbeat'] as $control) {
+        $shown ? $page->assertSeeHtml('data-test="'.$control.'"') : $page->assertDontSeeHtml('data-test="'.$control.'"');
+    }
+    if (! $shown) {
+        $page->call('saveHeartbeat')->call('stopHeartbeat');
+        Http::assertNotSent(fn (Request $request) => $request->method() === 'PUT');
+    }
+})->with([
+    'no actions' => [null, false],
+    'false' => [['heartbeat' => false], false],
+    'true' => [['heartbeat' => true], true],
+]);

@@ -6,8 +6,8 @@
 //! cs-director serve [--data-dir D] [--owner-name NAME] [--listen ADDR]... [--tls-cert PEM --tls-key PEM] [--allow-origin O]...
 //! cs-director node register NAME          prints {"node", "token", "installation"} once
 //! cs-director node revoke NAME
+//! cs-director node rotate NAME [--immediate]
 //! cs-director job create --node NAME --bundle DIR [--task tasks/x] [--trials N] [--grant ID] [--meta k=v]...
-//! cs-director ui-link [--listen ADDR]     prints a five-minute browser login URL
 //! cs-director pair NAME                   prints a one-time pairing code for a device
 //! cs-director credential list | credential revoke ID
 //! cs-director installation                prints this Director's installation ID
@@ -65,8 +65,6 @@ mod stamp;
 mod store;
 mod thread;
 mod turns;
-mod ui;
-mod ui_auth;
 mod usage;
 mod util;
 mod work;
@@ -78,8 +76,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use store::Store;
 
-const USAGE: &str = "usage: cs-director --schema-version | serve [--owner-name NAME] | node register NAME | node revoke NAME | \
-job create --node NAME --bundle DIR | ui-link [--listen ADDR] | pair NAME | credential list | credential revoke ID | installation \
+const USAGE: &str = "usage: cs-director --schema-version | serve [--owner-name NAME] | node register NAME | node revoke NAME | node rotate NAME [--immediate] | \
+job create --node NAME --bundle DIR | pair NAME | credential list | credential revoke ID | installation \
 (all take --data-dir DIR)";
 
 fn main() -> ExitCode {
@@ -110,6 +108,16 @@ fn run(raw: &[String]) -> Result<(), String> {
     }
     let args = Args::parse(raw)?;
     let words: Vec<&str> = args.words.iter().map(String::as_str).collect();
+    if args.has("help") && words.starts_with(&["node", "rotate"]) {
+        println!(
+            "usage: cs-director node rotate NAME [--immediate] [--data-dir PATH]\n\
+                  By default, the active token remains valid until the replacement is used.\n\
+                  An unused replacement expires after 24 hours.\n\
+                  For a suspected leak, use --immediate to revoke the active token at once.\n\
+                  This can strand the node if activation then refuses."
+        );
+        return Ok(());
+    }
     if args.has("help") || words.is_empty() {
         println!("{USAGE}");
         return Ok(());
@@ -132,10 +140,10 @@ fn run(raw: &[String]) -> Result<(), String> {
             "reservation-stale-after",
             "reservation-timeout",
         ],
-        ["ui-link"] => &["data-dir", "listen"],
         ["job", "create"] => &[
             "data-dir", "node", "bundle", "task", "trials", "grant", "meta",
         ],
+        ["node", "rotate", _] => &["data-dir", "immediate"],
         _ => &["data-dir"],
     };
     if let Some(flag) = args.unknown(known) {
@@ -151,8 +159,13 @@ fn run(raw: &[String]) -> Result<(), String> {
     let note_usage = matches!(words.as_slice(), ["pair", _] | ["credential", "revoke", _]);
     let actor = local_actor(&store, capability, note_usage)?;
     match words.as_slice() {
-        ["node", "register", name] => {
-            let token = access::register_node(&store, name)?;
+        ["node", action @ ("register" | "rotate"), name] => {
+            let token = if *action == "register" {
+                access::register_node(&store, name)?
+            } else {
+                access::rotate_node(&store, name, args.has("immediate"))?
+                    .ok_or_else(|| format!("no live node named {name}"))?
+            };
             print(&json!({"node": name, "token": token, "installation": store.installation}));
         }
         ["node", "revoke", name] => {
@@ -172,9 +185,6 @@ fn run(raw: &[String]) -> Result<(), String> {
         ["credential", "revoke", id] => {
             access::revoke_credential(&store, id, &actor)?;
             print(&json!({"id": id, "revoked": true}));
-        }
-        ["ui-link"] => {
-            println!("{}", ui::link(&store, &args)?);
         }
         ["installation"] => println!("{}", store.installation),
         _ => return Err(USAGE.into()),

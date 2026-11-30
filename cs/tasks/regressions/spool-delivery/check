@@ -12,12 +12,15 @@
 Isolated estates only; cs/ledger is never written.
 """
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -54,9 +57,85 @@ def outbox(root):
     return sorted(p.name for p in (root / "ledger/outbox").glob("*.json"))
 
 
+def director_rejections(root):
+    calls = []
+    reason = "job unknown is not a job of this node"
+
+    class Director(BaseHTTPRequestHandler):
+        def do_POST(self):
+            entry = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            event = entry["envelope"]["event_id"]
+            calls.append(event)
+            status = {"missing": 404, "large": 413, "offline": 503}.get(event.split(":")[-1], 200)
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("ContextStack-Protocol", self.headers["ContextStack-Protocol"])
+            self.end_headers()
+            answer = ({"code": "not_found", "detail": "unknown job"} if status == 404
+                      else {"status": "rejected", "error": reason})
+            if event.endswith(":conflict"):
+                answer = {"status": "conflict", "error": "another hash"}
+            if status == 413:
+                answer = {"code": "payload_too_large", "detail": "envelope exceeds limit"}
+            if event.endswith(":mismatch"):
+                answer = {"status": "acked", "ack": {"event_id": event, "envelope_sha256": "wrong"}}
+            self.wfile.write(json.dumps(answer).encode())
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Director) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            te.set_spool(root, {"version": 1, "receiver": {
+                "kind": "director", "url": "http://127.0.0.1:%d" % server.server_port,
+                "node": "fixture", "token_env": "CS_FIXTURE_TOKEN"}})
+            box = root / "ledger/outbox"
+            box.mkdir(exist_ok=True)
+            entries = (("a", "unknown"), ("b", "missing"), ("c", "conflict"), ("d", "mismatch"),
+                       ("e", "large"), ("f", "offline"))
+            for name, job in entries:
+                (box / (name + ".json")).write_text(json.dumps({
+                    "event_id": "job_terminal:" + job, "envelope_sha256": "fixture", "files": []}))
+            def send():
+                # Inject a fixture token while exercising the real HTTP client and CLI.
+                script = ("import runpy, _director_client; "
+                          "_director_client.node_env = lambda: {'CS_FIXTURE_TOKEN': 'fixture'}; "
+                          "runpy.run_path('ops/bin/spool-send', run_name='__main__')")
+                result = subprocess.run([sys.executable, "-c", script], cwd=root, input="{}",
+                                        env=te.git_env(root, PYTHONPATH=str(root / "ops/bin")),
+                                        capture_output=True, text=True, timeout=10, check=True)
+                return json.loads(result.stdout)
+
+            first = send()
+            assert first["pending"] == 6 and len(first["failed"]) == 6, first
+            assert all((box / (name + ".json")).is_file() for name, _ in entries)
+            assert reason in json.loads((box / "rejected/a.reason.json").read_text())["error"]
+            assert json.loads((box / "rejected/b.reason.json").read_text())["error"] == "unknown job"
+            conflict = box / "rejected/c.reason.json"
+            assert "conflict: another hash" in json.loads(conflict.read_text())["error"]
+            assert "ack mismatch" in json.loads((box / "rejected/d.reason.json").read_text())["error"]
+            assert json.loads((box / "rejected/e.reason.json").read_text())["error"] == "envelope exceeds limit"
+            original = (box / "c.json").read_bytes()
+            second = send()
+            assert second["pending"] == 6 and [f["event_id"] for f in second["failed"]] == ["f"], second
+            assert calls == ["job_terminal:" + job for _, job in entries] + ["job_terminal:offline"], calls
+            expired = conflict.stat().st_mtime - 3600
+            os.utime(conflict, (expired, expired))
+            third = send()
+            assert [f["event_id"] for f in third["failed"]] == ["job_terminal:conflict", "f"], third
+            assert calls.count("job_terminal:conflict") == 2 and (box / "c.json").read_bytes() == original
+            expect(True, "Director refusals and ack mismatches are throttled while HTTP 503 remains pending")
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def main():
     scratch = Path(tempfile.mkdtemp(prefix="spool-delivery-", suffix=".noindex"))
     try:
+        director_rejections(te.build(scratch / "director"))
         root = te.build(scratch / "code_root")
         run = finalized_run(root, "fx-a")
         entry = run.name + ".json"

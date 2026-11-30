@@ -40,7 +40,7 @@ class AppServiceProvider extends ServiceProvider
         Date::use(CarbonImmutable::class);
 
         // @capable('start_work') … @endcapable: show a control only when the Director advertises the capability
-        // (Identity::can; a Director from before teams advertises none, and everything shows as before).
+        // (Identity::can; a `me` without capabilities grants none).
         // A DirectorPage learns which action a request runs, so a refused write (not a read) refreshes the page.
         \Livewire\on('call', function (mixed $component, string $method): void {
             if ($component instanceof DirectorPage) {
@@ -50,8 +50,8 @@ class AppServiceProvider extends ServiceProvider
 
         Blade::if('capable', fn (string $capability): bool => app(Identity::class)->can($capability));
 
-        // @allowed($record, 'cancel', 'control_work') … @endallowed: the record's own `actions` decide when it has
-        // them; otherwise the capability does, as @capable (RecordActions).
-        Blade::if('allowed', fn (mixed $record, string $action, string $capability): bool => RecordActions::allowsOr($record, $action, $capability));
+        // @allowed($record, 'cancel') … @endallowed: the record's own `actions` decide; without them nothing shows
+        // (RecordActions).
+        Blade::if('allowed', fn (mixed $record, string $action): bool => RecordActions::allows($record, $action));
     }
 }

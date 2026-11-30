@@ -1,10 +1,7 @@
 @use('App\Native\ReleaseApprovals')
-{{-- The owner's controls on a release request besides approve and deny: acknowledge a rollback still waiting on jobs, and clear a stuck request after a warning and the device unlock. --}}
-@if (($approval['status'] ?? null) === 'needs_owner' && $screen->mayDecideApproval($approval))
-    <native:text class="text-xs text-theme-on-surface-variant">Approving or denying asks for Face ID, Touch ID or your passcode first.</native:text>
-@endif
+{{-- The owner's controls on a release request besides approve and deny: acknowledge a rollback still waiting on jobs, and clear a stuck request after a warning. --}}
 
-@if (ReleaseApprovals::acknowledgeable($approval) && \App\Native\DirectorScreen::action($approval, 'answer') !== false)
+@if (ReleaseApprovals::acknowledgeable($approval) && \App\Native\DirectorScreen::action($approval, 'answer'))
     <native:text class="text-sm text-theme-on-surface">Acknowledging takes this off your needs-you list. Intake stays frozen until the previous release is restored.</native:text>
     <native:button label="Acknowledge rollback is waiting" variant="secondary" @tap="acknowledgeRollback('{{ $approval['id'] }}')" />
 @endif

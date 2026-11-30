@@ -6,11 +6,10 @@
     supplies answerChoice(). A land approval shows its facts; only its owner answers it.
 --}}
 @php
-    $answerable = \App\Client\NeedsYou::answerable($needs, is_array($approval) ? $approval : null);
+    // The item's own `actions.answer` decides (it already says whether a land can be decided now).
+    $answerable = \App\Client\NeedsYou::answerable($needs);
     $isLand = ((is_array($approval) ? ($approval['kind'] ?? null) : null) ?? $needs['kind']) === 'land';
     $pinned = is_array($approval) && filled($approval['commit'] ?? null);
-    // The item's own `actions.answer`, when sent, already says whether a land can be decided now.
-    $decidedByDirector = is_array($needs['actions']) && array_key_exists('answer', $needs['actions']);
 @endphp
 <article class="space-y-3 rounded-xl border border-amber-500/30 bg-amber-500/[.06] px-4 py-3" data-test="needs-you-choices">
     <div class="flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400">
@@ -41,7 +40,7 @@
         </p>
     @endif
 
-    @if ($answerable && (! $isLand || $pinned || $decidedByDirector))
+    @if ($answerable)
         <div class="flex flex-wrap gap-2" data-test="needs-you-options">
             @foreach ($needs['options'] as $option)
                 <flux:button size="sm" :variant="$option['id'] === $needs['default'] ? 'primary' : 'outline'"
@@ -51,7 +50,7 @@
                 </flux:button>
             @endforeach
         </div>
-    @elseif ($isLand && ! $pinned && ! $decidedByDirector)
+    @elseif ($isLand && ! $pinned)
         <p class="text-xs text-zinc-500" data-test="land-not-pinned">{{ __('Waiting for its machine to pin the commit before it can be decided.') }}</p>
     @else
         <p class="text-xs text-zinc-500" data-test="needs-you-read-only">{{ __('You can read this; the person it is assigned to answers it.') }}</p>

@@ -3,6 +3,7 @@
 use App\Client\DirectorClient;
 use App\Client\Exceptions\DirectorRefused;
 use App\Client\Exceptions\DirectorUnavailable;
+use App\Client\RecordActions;
 use App\Livewire\DirectorPage;
 use App\Livewire\Forms\BudgetForm;
 use Livewire\Attributes\Layout;
@@ -11,7 +12,8 @@ use Livewire\Attributes\Title;
 
 /*
  * One project (CLIENT-API.md §12): its budget as the Director shows it ("no budget set", "active", "reserved",
- * "budget used up" each distinct), set or cleared; the jobs its budget holds back, each with its reason; and the
+ * "budget used up" each distinct), set or cleared when the project's `actions.set_budget` is true; its heartbeat, configured or stopped when
+ * `actions.heartbeat` is true; the jobs its budget holds back, each with its reason; and the
  * intents and conversations that name it. Work is attached to a project when it is created (it names the
  * project_id), so this page starts new work in it.
  */
@@ -108,16 +110,25 @@ new #[Layout('layouts::client')] #[Title('Project')] class extends DirectorPage
 
     public function setBudget(): void
     {
+        if (! RecordActions::allows($this->project(), 'set_budget')) {
+            return;
+        }
         $this->take($this->attempt(fn () => $this->budget->put($this->director(), 'projects/'.rawurlencode($this->projectId).'/budget')));
     }
 
     public function clearBudget(): void
     {
+        if (! RecordActions::allows($this->project(), 'set_budget')) {
+            return;
+        }
         $this->take($this->attempt(fn () => $this->budget->clear($this->director(), 'projects/'.rawurlencode($this->projectId).'/budget')));
     }
 
     public function saveHeartbeat(): void
     {
+        if (! RecordActions::allows($this->project(), 'heartbeat')) {
+            return;
+        }
         $this->heartbeatProblem = '';
         $leads = array_keys($this->leadConversations());
         $this->validate([
@@ -130,6 +141,9 @@ new #[Layout('layouts::client')] #[Title('Project')] class extends DirectorPage
 
     public function stopHeartbeat(): void
     {
+        if (! RecordActions::allows($this->project(), 'heartbeat')) {
+            return;
+        }
         $this->heartbeatProblem = '';
         $this->writeHeartbeat(['interval_seconds' => null]);
     }
@@ -294,8 +308,8 @@ new #[Layout('layouts::client')] #[Title('Project')] class extends DirectorPage
                     <p class="text-xs leading-5 text-zinc-500">{{ __('Dollars of actual pay-as-you-go spending, on top of the gateway\'s source budgets. A job is given what its spec states or what is left, whichever is less; with nothing left it waits.') }}</p>
                     <x-client.budget :budget="$project['budget'] ?? null" />
                     <x-client.waiting-jobs :jobs="$this->waitingJobs()" />
-                    @capable('manage_director_budgets')
-                    <form wire:submit="setBudget" class="flex flex-wrap items-end gap-2">
+                    @allowed($project, 'set_budget')
+                    <form wire:submit="setBudget" class="flex flex-wrap items-end gap-2" data-test="set-project-budget">
                         <flux:input size="sm" wire:model="budget.usd" :label="__('Dollars')" type="number" step="0.01" min="0" class="w-24" />
                         <flux:select size="sm" wire:model="budget.period" :label="__('Per')" class="w-28">
                             <flux:select.option value="total">{{ __('total') }}</flux:select.option>
@@ -307,7 +321,7 @@ new #[Layout('layouts::client')] #[Title('Project')] class extends DirectorPage
                             <flux:button size="sm" type="button" variant="ghost" wire:click="clearBudget" data-test="clear-budget">{{ __('Clear budget') }}</flux:button>
                         @endif
                     </form>
-                    @endcapable
+                    @endallowed
                 </x-client.section>
 
                 @if ($heartbeat !== null)
@@ -324,8 +338,8 @@ new #[Layout('layouts::client')] #[Title('Project')] class extends DirectorPage
                         @if ($this->leadConversations() === [])
                             <p class="text-sm text-zinc-500">{{ __('Start a hosted lead conversation in this project to give the heartbeat somewhere to run.') }}</p>
                         @else
-                            @capable('edit_projects')
-                            <form wire:submit="saveHeartbeat" class="flex flex-wrap items-end gap-2">
+                            @allowed($project, 'heartbeat')
+                            <form wire:submit="saveHeartbeat" class="flex flex-wrap items-end gap-2" data-test="set-heartbeat">
                                 <flux:input size="sm" wire:model="heartbeatMinutes" :label="__('Every (minutes)')" type="number" min="1" class="w-28" data-test="heartbeat-minutes" />
                                 <flux:select size="sm" wire:model="heartbeatConversation" :label="__('Lead')" class="min-w-0 flex-1" data-test="heartbeat-conversation">
                                     @foreach ($this->leadConversations() as $id => $title)
@@ -337,7 +351,7 @@ new #[Layout('layouts::client')] #[Title('Project')] class extends DirectorPage
                                     <flux:button size="sm" type="button" variant="ghost" wire:click="stopHeartbeat" data-test="stop-heartbeat">{{ __('Turn off') }}</flux:button>
                                 @endif
                             </form>
-                            @endcapable
+                            @endallowed
                         @endif
                         @error('heartbeatMinutes') <flux:text class="text-sm text-red-600">{{ $message }}</flux:text> @enderror
                         @error('heartbeatConversation') <flux:text class="text-sm text-red-600">{{ $message }}</flux:text> @enderror

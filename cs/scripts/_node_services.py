@@ -141,7 +141,8 @@ def node_args_env(rec, code, op):
 
 def node_service(rec, code):
     args, env = node_args_env(rec, code, "tick")
-    return Service(NODE_LABEL, args, env, str(CURRENT / code), "node", StartInterval=60, RunAtLoad=True)
+    return Service(NODE_LABEL, args + ["--dispatch"], env, str(CURRENT / code), "node",
+                   StartInterval=60, RunAtLoad=True)
 
 
 def listen_service(rec, code):
@@ -250,6 +251,9 @@ def render_unit(svc):
     args = [":" + str(svc.args[0]), *svc.args[1:]]
     lines.append("ExecStart=" + " ".join(systemd_quote(a, "ExecStart") for a in args))
     lines.append("Type=oneshot" if svc.label == BACKUP_LABEL else "Restart=on-failure")
+    if svc.label == NODE_LABEL:
+        # The admission tick exits while its separately supervised jobs drain.
+        lines.append("KillMode=process")
     lines.extend(("StandardOutput=journal", "StandardError=journal"))
     if svc.label != BACKUP_LABEL:
         lines.extend(("", "[Install]", "WantedBy=default.target"))
@@ -396,7 +400,14 @@ class LaunchdBackend:
             raise Refused(f"could not stop {label}")
 
     def restart(self, label):
-        launchctl("kickstart", "-k", "gui/%d/%s" % (os.getuid(), label))
+        target = "gui/%d/%s" % (os.getuid(), label)
+        result = launchctl("kickstart", "-k", target, timeout=10)
+        if result.returncode:
+            raise Refused("launchctl kickstart %s failed: %s" % (target, (result.stderr or result.stdout).strip()))
+
+    def restart_if_loaded(self, label):
+        if launchctl("print", "gui/%d/%s" % (os.getuid(), label), timeout=10).returncode == 0:
+            self.restart(label)
 
     def control(self, action, label, path):
         if action == "stop":
@@ -509,6 +520,9 @@ class SystemdBackend:
 
     def restart(self, label):
         self.command("restart", unit_name(label))
+
+    def restart_if_loaded(self, label):
+        self.command("try-restart", unit_name(label))
 
     def control(self, action, label, path):
         self.command(action, unit_name(label))

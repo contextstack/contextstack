@@ -4,7 +4,8 @@
  *
  * The reconnect order, also used at first load:
  *   1. open the stream and wait for `hello`;
- *   2. hold the `change` and `run_event` events that arrive from then on;
+ *   2. hold the `change`, `run_event` and `land_request.updated` events that arrive from then on (the last as a
+ *      change of kind `land_request`);
  *   3. refetch the page's state ($wire.refetch());
  *   4. apply the held events, then the live ones ($wire.applyStream()); the page applies a change only when its
  *      revision is newer than the record it holds, and live output only above the last seq shown.
@@ -239,6 +240,12 @@ export class SharedStream {
         } else if (name === 'change' || name === 'run_event') {
             for (const scope of this.scopes) {
                 scope.receive(name, payload);
+            }
+        } else if (name === 'land_request.updated' && payload && typeof payload === 'object') {
+            // A land request moved (CLIENT-API.md §8): it goes to the page as a change of kind `land_request`
+            // carrying {id, job_id, revision, stage, progress}; the page reads the request again when it follows it.
+            for (const scope of this.scopes) {
+                scope.receive('change', { ...payload, kind: 'land_request' });
             }
         } else if (name === 'director_error') {
             this.refusedLast = true;

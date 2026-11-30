@@ -5,7 +5,6 @@ namespace App\NativeComponents;
 use App\Client\DirectorClient;
 use App\Client\Exceptions\DirectorRefused;
 use App\Client\Exceptions\DirectorUnavailable;
-use App\Client\IdentityStore;
 use App\Client\Json;
 use App\Native\AnswersNeedsYou;
 use App\Native\BrowserActions;
@@ -15,15 +14,13 @@ use App\Native\ReleaseApprovals;
 use App\Native\ShowsBrowserScreenshot;
 use App\Native\When;
 use Illuminate\View\View;
-use Native\Mobile\Attributes\On;
 use Native\Mobile\Attributes\Poll;
-use Native\Mobile\Events\Biometric\Completed;
-use Native\Mobile\Facades\Biometrics;
 
 /**
  * One conversation's thread (CLIENT-API.md §11): every turn with its reply, newest first so the latest reply and
  * the message box are what the screen opens on; post a message (queued behind a running turn, from any device),
- * stop the conversation or let it go on. The handlers are named stopConversation/resumeConversation because
+ * stop the conversation or let it go on. Each control shows only when the conversation's `actions` offers it: `post`
+ * the message box, `control` stop and go on, `archive`, `adopt`. The handlers are named stopConversation/resumeConversation because
  * NativeComponent::stop() ends the screen's run loop, and back() calls it: overriding it sent a conversation stop
  * on every back press and left the screen stuck. Each message keeps one Idempotency-Key until the Director has recorded it,
  * so sending again after a lost answer replays it instead of posting it twice.
@@ -45,14 +42,6 @@ class Conversation extends DirectorScreen
 
     public string $message = '';
 
-    /**
-     * The approval the attention links, read on its own so its kind is known before a choice is offered: only an
-     * owner decides a land approval. [] when there is none or this credential may not see it.
-     *
-     * @var array<string, mixed>
-     */
-    public array $linkedApproval = [];
-
     public string $notice = '';
 
     public string $postKey = '';
@@ -69,9 +58,6 @@ class Conversation extends DirectorScreen
 
     /** The browser action approval an answer is on its way for, or ''. */
     private string $answeringBrowser = '';
-
-    /** A release approval's Go or No-go waiting on the device unlock. */
-    public string $pendingChoice = '';
 
     /** Archive was tapped and waits for the person to confirm it. */
     public bool $confirmingArchive = false;
@@ -118,30 +104,8 @@ class Conversation extends DirectorScreen
         $turns = Json::records($thread['turns'] ?? null);
         usort($turns, fn (array $a, array $b): int => self::seq($b) <=> self::seq($a));
         $this->turns = $turns;
-        $this->linkedApproval = $this->readLinkedApproval($director);
         $this->loadScreenshot($this->attention());
         $this->loaded = true;
-    }
-
-    /**
-     * @return array<string, mixed>
-     */
-    private function readLinkedApproval(DirectorClient $director): array
-    {
-        // The attention says the approval's kind (or what may be done) itself on newer Directors: no read needed.
-        $attention = $this->attention();
-        $id = NeedsYou::links($attention)['approval'] ?? null;
-        if ($id === null || isset($attention['kind']) || self::action($attention, 'answer') !== null) {
-            return [];
-        }
-
-        try {
-            $approval = $director->find('action-approvals/'.rawurlencode($id));
-        } catch (DirectorRefused|DirectorUnavailable) {
-            return [];
-        }
-
-        return $approval === null ? [] : Json::record($approval['action_approval'] ?? $approval);
     }
 
     /**
@@ -163,8 +127,19 @@ class Conversation extends DirectorScreen
         $this->attempt(fn (DirectorClient $director) => $this->reload($director));
     }
 
+    /**
+     * Whether to offer the message box and Send: the conversation's `actions.post`.
+     */
+    public function mayPost(): bool
+    {
+        return self::action($this->conversation, 'post');
+    }
+
     public function post(): void
     {
+        if (! $this->mayPost()) {
+            return;
+        }
         $message = trim($this->message);
         if ($message === '') {
             $this->problem = 'Write a message first.';
@@ -222,26 +197,12 @@ class Conversation extends DirectorScreen
     }
 
     /**
-     * Whether this credential may press one of the attention's options: an approval's choice needs `approve_action`
-     * and the assignment (or an owner's takeover), a backlog item's `edit_backlog`. The Director still decides.
+     * Whether this credential may press one of the attention's options: the attention's `actions.answer`, for an
+     * approval's choice or a backlog item's.
      */
     public function mayAnswer(): bool
     {
-        $attention = $this->attention();
-        $told = self::action($attention, 'answer');
-        if ($told !== null) {
-            return $told;
-        }
-        $links = NeedsYou::links($attention);
-        if (isset($links['approval'])) {
-            if (isset($attention['kind'])) {
-                return $this->mayDecideApproval($attention);
-            }
-
-            return $this->linkedApproval !== [] && $this->mayDecideApproval(array_merge($attention, ['kind' => $this->linkedApproval['kind'] ?? null]));
-        }
-
-        return isset($links['backlog']) && Json::string($attention['project_id'] ?? null) !== '' && $this->can('edit_backlog');
+        return self::action($this->attention(), 'answer');
     }
 
     /**
@@ -256,15 +217,7 @@ class Conversation extends DirectorScreen
         }
 
         if (isset($links['approval'])) {
-            // Deciding an install, rollback or browser action asks for the device unlock first; acknowledging a
-            // waiting rollback does not.
-            if (($this->releaseAttention() || BrowserActions::is($attention)) && $choice !== 'acknowledge') {
-                $this->problem = '';
-                $this->pendingChoice = $choice;
-                Biometrics::prompt()->id('release-answer')->prompt();
-
-                return;
-            }
+            $this->problem = '';
             $this->sendApprovalChoice($links['approval'], $choice);
 
             return;
@@ -296,7 +249,7 @@ class Conversation extends DirectorScreen
     {
         $attention = $this->attention();
 
-        return ReleaseApprovals::isRelease(['kind' => $attention['kind'] ?? $this->linkedApproval['kind'] ?? null]);
+        return ReleaseApprovals::isRelease(['kind' => $attention['kind'] ?? null]);
     }
 
     /**
@@ -340,57 +293,23 @@ class Conversation extends DirectorScreen
     }
 
     /**
-     * Whether to offer adoption: a hosted lead sponsored by someone else, and a credential that may adopt. The contract
-     * makes adoption owner/admin-only without naming a capability for it, so it follows `manage_members`, which only
-     * owners and admins hold. The Director decides.
+     * Whether to offer adoption: the conversation's `actions.adopt`, for a caller with a member ID to adopt it as.
      */
     public function mayAdopt(): bool
     {
-        $told = self::action($this->conversation, 'adopt');
-        if ($told !== null) {
-            return $told && $this->identity()?->memberId !== null;
-        }
-        $identity = $this->identity();
-        $sponsor = Json::nullableString($this->conversation['sponsor_member_id'] ?? null);
-
-        if (($this->conversation['lead'] ?? false) !== true || $identity === null || $identity->memberId === null
-            || $identity->isMe($sponsor) || ! $this->can('manage_members')) {
-            return false;
-        }
-
-        // An admin lists only members and viewers: a sponsor missing from that list is an owner or admin, whose
-        // conversation the Director will not let an admin adopt.
-        return $identity->owner || ($sponsor !== null && isset(app(IdentityStore::class)->memberNames()[$sponsor]));
+        return self::action($this->conversation, 'adopt') && $this->identity()?->memberId !== null;
     }
 
     /**
-     * Adopt the conversation as its sponsor, after the device unlock. It revokes the lead's current credentials.
+     * Adopt the conversation as its sponsor. It revokes the lead's current credentials.
      */
     public function adopt(): void
     {
-        if ($this->mayAdopt()) {
-            $this->problem = '';
-            Biometrics::prompt()->id('adopt')->prompt();
-        }
-    }
-
-    #[On(Completed::class)]
-    public function unlocked(bool $success, ?string $id = null): void
-    {
-        if ($id === 'release-answer') {
-            $this->releaseUnlocked($success);
-
-            return;
-        }
-        if ($id !== 'adopt') {
-            return;
-        }
         $me = $this->identity()?->memberId;
-        if (! $success || $me === null || ! $this->mayAdopt()) {
-            $this->problem = $success ? '' : 'Not unlocked, so the conversation was not adopted.';
-
+        if ($me === null || ! $this->mayAdopt()) {
             return;
         }
+        $this->problem = '';
 
         try {
             $this->director()->put('conversations/'.rawurlencode($this->conversationId), ['sponsor_member_id' => $me], $this->keyFor('adopt:'.$me), 'PATCH');
@@ -412,22 +331,6 @@ class Conversation extends DirectorScreen
         $this->answered('adopt:'.$me);
         $this->problem = '';
         $this->reloadNow();
-    }
-
-    private function releaseUnlocked(bool $success): void
-    {
-        $choice = $this->pendingChoice;
-        $this->pendingChoice = '';
-        $approval = NeedsYou::links($this->attention())['approval'] ?? null;
-        if ($choice === '' || $approval === null) {
-            return;
-        }
-        if (! $success) {
-            $this->problem = 'Not unlocked, so nothing was sent.';
-
-            return;
-        }
-        $this->sendApprovalChoice($approval, $choice);
     }
 
     private function sendApprovalChoice(string $approvalId, string $choice): void
@@ -458,12 +361,11 @@ class Conversation extends DirectorScreen
     }
 
     /**
-     * Whether to offer a control on this thread: the capability, and the thread is this member's (or this credential
-     * manages members).
+     * Whether to offer stop and go on: the conversation's `actions.control`.
      */
-    public function drives(string $capability): bool
+    public function drives(): bool
     {
-        return self::action($this->conversation, 'control') ?? ($this->can($capability) && $this->mine($this->conversation));
+        return self::action($this->conversation, 'control');
     }
 
     /**
@@ -478,12 +380,11 @@ class Conversation extends DirectorScreen
     }
 
     /**
-     * Whether to offer archive and unarchive: the record's `actions.archive` when the Director sends it, otherwise
-     * `control_work` on this member's thread.
+     * Whether to offer archive and unarchive: the conversation's `actions.archive`.
      */
     public function mayArchive(): bool
     {
-        return self::action($this->conversation, 'archive') ?? ($this->can('control_work') && $this->mine($this->conversation));
+        return self::action($this->conversation, 'archive');
     }
 
     public function archived(): bool

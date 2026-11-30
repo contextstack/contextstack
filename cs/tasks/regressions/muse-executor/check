@@ -15,7 +15,7 @@ if os.environ.get('CS_SANDBOXED_LAND_CHECK') == '1':
     raise SystemExit(0)
 ROOT = Path(__file__).resolve().parents[3]
 HERE = Path(__file__).resolve().parent
-names = ('_executor.py', '_toolchains.py', '_lanes.py', '_lane_policy.py', '_job_memory.py', '_proc.py', '_vitals.py', 'executor-templates.json', '_muse.py', '_agent_stream.py', '_cli_native.py', '_muse_adapter.py',
+names = ('_executor.py', '_toolchains.py', '_lanes.py', '_lane_policy.py', '_land_prefetch.py', '_job_memory.py', '_proc.py', '_vitals.py', 'executor-templates.json', '_muse.py', '_agent_stream.py', '_cli_native.py', '_muse_adapter.py',
          'muse-profile.json', '_est.py', '_grant.py', '_workspace_setup.py',
          '_frozen_inputs.py', 'capture-stimulus', 'capture-stimulus.json',
          'publish-evidence', '_harvest_git.py', 'harvest', 'finalize-run')

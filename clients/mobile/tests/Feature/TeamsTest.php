@@ -31,7 +31,7 @@ function inviteLink(string $url = DirectorUrl, string $code = InviteCode): strin
 }
 
 /**
- * `GET me` from a Director with teams.
+ * `GET me` from a Director with teams, with the roles CLIENT-API.md gives each role to assign and invite.
  *
  * @param  list<string>  $capabilities
  * @return array<string, mixed>
@@ -39,13 +39,19 @@ function inviteLink(string $url = DirectorUrl, string $code = InviteCode): strin
 function meAs(string $role, array $capabilities, string $memberId = 'mem_me', string $name = 'Sam'): array
 {
     return ['credential_id' => 'cred_ipad', 'owner' => $role === 'owner', 'member' => ['id' => $memberId, 'display_name' => $name],
-        'role' => $role, 'capabilities' => $capabilities];
+        'role' => $role, 'capabilities' => $capabilities,
+        'assignable_roles' => match ($role) {
+            'owner' => ['owner', 'admin', 'member', 'viewer'], 'admin' => ['member', 'viewer'], default => []
+        },
+        'invitable_roles' => match ($role) {
+            'owner' => ['admin', 'member', 'viewer'], 'admin' => ['member', 'viewer'], default => []
+        }];
 }
 
 function fakeAccept(): void
 {
     Http::fake([
-        DirectorUrl.'/api/v1/invites/accept' => Http::response(['credential_id' => 'cred_new', 'name' => 'iPad', 'token' => 'csd_invited',
+        DirectorUrl.'/api/v1/invites/accept' => Http::response(['credential_id' => 'cred_new', 'name' => 'iPad', 'token' => 'csd_invited', 'installation' => 'inst_fixture',
             'member' => ['id' => 'mem_me', 'display_name' => 'Sam'], 'role' => 'member'], 201),
         DirectorUrl.'/api/v1/client/me' => Http::response(meAs('member', ['read_work', 'start_work'])),
     ]);
@@ -100,7 +106,8 @@ it('reads an invite link pasted into the code field, and joins only after confir
         && $request['code'] === InviteCode && $request['name'] === 'iPad' && ! $request->hasHeader('Authorization'));
     Http::assertSent(fn (Request $request) => $request->url() === DirectorUrl.'/api/v1/client/me' && $request->header('Authorization') === ['Bearer csd_invited']);
     $connection = app(ConnectionStore::class)->resolve();
-    expect($connection->token)->toBe('csd_invited')->and($connection->credentialId)->toBe('cred_new');
+    expect($connection->token)->toBe('csd_invited')->and($connection->credentialId)->toBe('cred_new')
+        ->and(json_decode((string) file_get_contents(config('client.settings_path')), true))->toMatchArray(['installation' => 'inst_fixture']);
     Native::fakeBridge()->assertStored(ConnectionStore::TokenKey, 'csd_invited');
     $saved = (string) file_get_contents(config('client.settings_path'));
     expect($saved)->not->toContain('csd_invited')->not->toContain(InviteCode);
@@ -145,7 +152,7 @@ it('says how long to wait when invites are throttled', function () {
 
 it('keeps pairing links pairing at once from the scanner, with the code only in the body', function () {
     Http::fake([
-        DirectorUrl.'/api/v1/pair' => Http::response(['credential_id' => 'cred_ipad', 'name' => 'ipad', 'token' => 'csd_scanned',
+        DirectorUrl.'/api/v1/pair' => Http::response(['credential_id' => 'cred_ipad', 'name' => 'ipad', 'token' => 'csd_scanned', 'installation' => 'inst_fixture',
             'member' => ['id' => 'mem_me', 'display_name' => 'Sam'], 'role' => 'admin']),
         DirectorUrl.'/api/v1/client/me' => Http::response(meAs('admin', ['read_work'])),
     ]);
@@ -218,13 +225,57 @@ function fakeInbox(array $approvals, array $conversations = []): void
     ]);
 }
 
-it('offers everything, as before, when the Director sends no capabilities', function () {
+/**
+ * Pair with a Director whose `me` has no `capabilities` (and no roles): too old for this app.
+ */
+function pairTooOld(): void
+{
+    Http::fake([DirectorUrl.'/api/v1/client/me' => Http::response(['credential_id' => 'cred_ipad', 'owner' => true,
+        'member' => ['id' => 'mem_me', 'display_name' => 'Sam'], 'role' => 'owner'])]);
     pairDevice();
-    fakeThread();
+}
 
-    Native::test(Settings::class)->assertSee('Source budgets')->assertDontSee('You are');
-    Native::visit('/conversations/con_1')->assertNavAction('stop')->assertSee('Send');
-    expect(app(IdentityStore::class)->current()?->legacy())->toBeTrue();
+it('offers no capability when me has no capabilities, and says the Director is too old', function () {
+    pairTooOld();
+    fakeThread(['actions' => ['control' => true, 'post' => true, 'archive' => false, 'adopt' => false]]);
+    Http::fake([DirectorUrl.'/api/v1/client/conversations?*' => Http::response(['conversations' => []])]);
+
+    Native::test(Settings::class)->assertSee('This Director is too old for this app. Update it.')
+        ->assertDontSee('Source budgets')->assertDontSee('Members')->assertDontSee('Advertised URL');
+    Native::test(Conversations::class)->assertSee('This Director is too old for this app. Update it.')->assertMissingNavAction('new');
+    // A record's own actions still decide its controls.
+    Native::visit('/conversations/con_1')->assertNavAction('stop');
+    expect(app(IdentityStore::class)->can('read_work'))->toBeFalse()
+        ->and(app(IdentityStore::class)->current()?->directorTooOld())->toBeTrue();
+    Http::assertNotSent(fn (Request $request) => str_ends_with($request->url(), '/client/advertised-url'));
+});
+
+it('does not say the Director is too old when me says what it may do', function () {
+    pairAs('member', Member);
+    Native::test(Settings::class)->assertSee('Sam · Member')->assertDontSee('too old');
+});
+
+it('does not say the Director is too old when me could not be read', function () {
+    Http::fake([DirectorUrl.'/api/v1/client/me' => Http::response(['error' => 'Unavailable', 'code' => 'unavailable'], 503)]);
+    pairDevice();
+    Native::test(Settings::class)->assertDontSee('too old')->assertDontSee('Source budgets');
+    expect(app(IdentityStore::class)->current())->toBeNull();
+});
+
+it('offers no invite role when me sends no invitable roles, and no role change for a row without assignable_roles', function () {
+    Http::fake([DirectorUrl.'/api/v1/client/me' => Http::response(['credential_id' => 'cred_ipad', 'owner' => true,
+        'member' => ['id' => 'mem_me', 'display_name' => 'Sam'], 'role' => 'owner', 'capabilities' => Everything])]);
+    pairDevice();
+    // Registered before fakeMembers(), so this members list wins: Riley may have her role changed but the row lists no roles.
+    Http::fake([DirectorUrl.'/api/v1/client/members' => Http::response(['members' => [
+        ['id' => 'mem_riley', 'display_name' => 'Riley', 'role' => 'member', 'status' => 'active', 'actions' => ['set_role' => true]],
+    ]])]);
+    fakeMembers();
+
+    $screen = Native::test(Members::class);
+    expect($screen->instance()->roleChoices('mem_riley'))->toBe([])->and($screen->instance()->inviteRoleChoices())->toBe([]);
+    $screen->call('changeRole', 'mem_riley', 'viewer');
+    Http::assertNotSent(fn (Request $request) => $request->method() === 'PATCH');
 });
 
 it('shows a viewer who they are and offers nothing that changes work', function () {
@@ -245,7 +296,7 @@ it('shows a viewer who they are and offers nothing that changes work', function 
 
 it('lets a member start and drive work but not read source budgets', function () {
     pairAs('member', Member);
-    fakeThread();
+    fakeThread(['actions' => ['control' => true, 'post' => true, 'archive' => false, 'adopt' => false]]);
     Http::fake([DirectorUrl.'/api/v1/client/conversations?*' => Http::response(['conversations' => []])]);
 
     Native::test(Settings::class)->assertSee('Sam · Member')->assertDontSee('Source budgets');
@@ -264,13 +315,13 @@ it('lets an admin read source budgets but not change them', function () {
     Native::test(Budgets::class)->assertSee('Only an owner changes source budgets')->call('edit', '*')->assertSet('editing', '');
 });
 
-it('labels needs-you items by assignment and offers the decision only to the assignee', function () {
+it('labels needs-you items by assignment and offers the decision only where its actions say so', function () {
     pairAs('admin', Admin);
     Http::fake([DirectorUrl.'/api/v1/client/members' => Http::response(['members' => [
         ['id' => 'mem_me', 'display_name' => 'Sam', 'role' => 'admin', 'status' => 'active'],
         ['id' => 'mem_riley', 'display_name' => 'Riley', 'role' => 'admin', 'status' => 'active'],
     ]])]);
-    fakeInbox([approval(), approval(['id' => 'aa_2', 'assignee_member_id' => 'mem_riley'])], [
+    fakeInbox([approval(['actions' => ['decide' => true]]), approval(['id' => 'aa_2', 'assignee_member_id' => 'mem_riley', 'actions' => ['decide' => false]])], [
         ['conversation_id' => 'con_1', 'title' => 'Release', 'attention' => ['question' => 'Ship?', 'assignee_member_id' => 'mem_riley'], 'archived_at' => null],
     ]);
 
@@ -288,7 +339,7 @@ it('labels needs-you items by assignment and offers the decision only to the ass
 it('lets an owner take over an approval assigned to someone else', function () {
     pairAs('owner', Everything);
     Http::fake([DirectorUrl.'/api/v1/client/members' => Http::response(['members' => []])]);
-    fakeInbox([approval(['assignee_member_id' => 'mem_riley'])]);
+    fakeInbox([approval(['assignee_member_id' => 'mem_riley', 'actions' => ['decide' => true]])]);
 
     Native::test(Waiting::class)->call('select', 'aa_1')->assertSee('Assigned to mem_riley')->assertSee('Approve');
 });
@@ -299,7 +350,7 @@ it('shows a land approval with its repo, lane, full commit and both path flags',
     $commit = str_repeat('a1b2c3d4e5', 4);
     fakeInbox([approval(['kind' => 'land', 'job_id' => null, 'run_id' => null, 'conversation_id' => 'con_1', 'repo' => 'contextstack',
         'lane' => 'fix-widget', 'target_run_id' => 'run_9', 'commit' => $commit, 'base' => 'b0', 'protected' => true, 'tracing' => false,
-        'argv' => ['cs', 'land', 'contextstack', 'fix-widget'], 'reason' => 'Lane passed its check'])]);
+        'argv' => ['cs', 'land', 'contextstack', 'fix-widget'], 'reason' => 'Lane passed its check', 'actions' => ['decide' => true]])]);
 
     Native::test(Waiting::class)
         ->assertSee('Land contextstack · fix-widget')
@@ -317,7 +368,8 @@ it('offers no approval on a land whose commit is not pinned, and refreshes on a 
         DirectorUrl.'/api/v1/client/members' => Http::response(['members' => []]),
         DirectorUrl.'/api/v1/client/action-approvals/aa_1/decide' => Http::response(['error' => 'Conflict', 'code' => 'already_decided', 'detail' => 'decided'], 409),
     ]);
-    fakeInbox([approval(['kind' => 'land', 'repo' => 'contextstack', 'lane' => 'fix-widget', 'commit' => null])]);
+    fakeInbox([approval(['kind' => 'land', 'job_id' => null, 'run_id' => null, 'conversation_id' => 'con_1', 'repo' => 'contextstack', 'lane' => 'fix-widget', 'commit' => null,
+        'actions' => ['decide' => true]])]);
 
     $screen = Native::test(Waiting::class)->call('select', 'aa_1')
         ->assertSee('The commit is not pinned yet')
@@ -334,7 +386,7 @@ it('reads me again and refreshes when the Director no longer lets this member de
         DirectorUrl.'/api/v1/client/members' => Http::response(['members' => []]),
         DirectorUrl.'/api/v1/client/action-approvals/aa_1/decide' => Http::response(['error' => 'Forbidden', 'code' => 'forbidden', 'detail' => 'not assigned'], 403),
     ]);
-    fakeInbox([approval()]);
+    fakeInbox([approval(['actions' => ['decide' => true]])]);
 
     Native::test(Waiting::class)->call('select', 'aa_1')->tap('Approve')
         ->assertSee('This request is no longer yours to decide')
@@ -375,7 +427,7 @@ it('shows needs-you options with the default highlighted, and answers an approva
     ]);
     fakeThread(['attention' => ['question' => 'Let it push?', 'assignee_member_id' => 'mem_me', 'action_approval_id' => 'aa_1',
         'options' => [['id' => 'go', 'label' => 'Go'], ['id' => 'no_go', 'label' => 'No go']], 'default' => 'no_go',
-        'links' => ['approval' => 'aa_1', 'job' => 'job_1']]]);
+        'links' => ['approval' => 'aa_1', 'job' => 'job_1'], 'actions' => ['decide' => true, 'answer' => true, 'clear' => false]]]);
 
     $screen = Native::visit('/conversations/con_1')
         ->assertSee('Needs you')
@@ -400,7 +452,7 @@ it('answers a backlog choice with the revision, and refreshes on a 409', functio
     ]);
     fakeThread(['attention' => ['question' => 'Which database?', 'assignee_member_id' => 'mem_me', 'project_id' => 'prj_1', 'revision' => 12,
         'options' => [['id' => 'pg', 'label' => 'Postgres'], ['id' => 'sqlite', 'label' => 'SQLite']], 'default' => 'pg',
-        'links' => ['backlog' => 'bli_4']]]);
+        'links' => ['backlog' => 'bli_4'], 'actions' => ['answer' => true]]]);
 
     Native::visit('/conversations/con_1')
         ->tap('SQLite')
@@ -476,22 +528,38 @@ it('opens an approval from a needs-you link with a back button, even when it is 
 /**
  * The Members screen's reads, as an admin or owner sees them.
  *
+ * Riley and Kai may be given $assignable (their rows' `assignable_roles`; an admin's by default), this member none.
+ *
  * @param  list<array<string, mixed>>  $invites
+ * @param  list<string>  $assignable
  */
-function fakeMembers(array $invites = []): void
+function fakeMembers(array $invites = [], array $assignable = ['member', 'viewer']): void
 {
     Http::fake([
         DirectorUrl.'/api/v1/client/members' => Http::response(['members' => [
-            ['id' => 'mem_me', 'display_name' => 'Sam', 'role' => 'admin', 'status' => 'active'],
-            ['id' => 'mem_riley', 'display_name' => 'Riley', 'role' => 'member', 'status' => 'active'],
-            ['id' => 'mem_kai', 'display_name' => 'Kai', 'role' => 'viewer', 'status' => 'pending'],
+            ['id' => 'mem_me', 'display_name' => 'Sam', 'role' => 'admin', 'status' => 'active', 'actions' => ['rename' => true], 'assignable_roles' => []],
+            ['id' => 'mem_riley', 'display_name' => 'Riley', 'role' => 'member', 'status' => 'active',
+                'actions' => ['rename' => true, 'set_role' => true, 'disable' => true, 'reactivate' => false, 'reissue' => false, 'recovery_codes' => true],
+                'assignable_roles' => $assignable],
+            ['id' => 'mem_kai', 'display_name' => 'Kai', 'role' => 'viewer', 'status' => 'pending',
+                'actions' => ['rename' => true, 'set_role' => true, 'disable' => false, 'reactivate' => false, 'reissue' => true, 'recovery_codes' => false],
+                'assignable_roles' => $assignable],
         ]]),
         DirectorUrl.'/api/v1/client/invites' => Http::response(['invites' => $invites]),
         DirectorUrl.'/api/v1/client/credentials' => Http::response(['credentials' => [
-            ['id' => 'cred_riley', 'kind' => 'device', 'name' => 'riley-laptop', 'member_id' => 'mem_riley', 'created_at' => '2026-11-22T11:00:00Z', 'revoked_at' => null],
-            ['id' => 'cred_ipad', 'kind' => 'device', 'name' => 'ipad', 'member_id' => 'mem_me', 'created_at' => '2026-11-21T10:00:00Z', 'revoked_at' => null],
+            ['id' => 'cred_riley', 'kind' => 'device', 'name' => 'riley-laptop', 'member_id' => 'mem_riley', 'created_at' => '2026-11-22T11:00:00Z', 'revoked_at' => null, 'actions' => ['revoke' => true]],
+            ['id' => 'cred_ipad', 'kind' => 'device', 'name' => 'ipad', 'member_id' => 'mem_me', 'created_at' => '2026-11-21T10:00:00Z', 'revoked_at' => null, 'actions' => ['revoke' => false]],
         ], 'pairings' => []]),
     ]);
+}
+
+/**
+ * A list item headed $headline that offers (or not) a Revoke swipe action.
+ */
+function revokable(string $headline): Closure
+{
+    return fn (array $node): bool => ($node['props']['headline'] ?? null) === $headline
+        && str_contains((string) ($node['props']['trailing_actions_json'] ?? ''), '"Revoke"');
 }
 
 function sentTo(string $method, string $suffix): bool
@@ -510,7 +578,7 @@ it('does not offer Members to a member', function () {
     Native::test(Settings::class)->assertDontSee('Members');
 });
 
-it('creates an invite after the device unlock and shows its code and link once', function () {
+it('creates an invite with no unlock prompt and shows its code and link once', function () {
     pairAs('admin', Admin);
     Http::fake([DirectorUrl.'/api/v1/client/invites' => Http::sequence()
         ->push(['invites' => []])
@@ -525,10 +593,7 @@ it('creates an invite after the device unlock and shows its code and link once',
         ->assertDontSee('Owner')
         ->input('inviteName', 'Jo')
         ->tap('Create invite')
-        ->assertNativeCalled('Biometric.Prompt');
-    expect(sentTo('POST', '/client/invites'))->toBeFalse();
-
-    $screen->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'invite'])
+        ->assertNativeNotCalled('Biometric.Prompt')
         ->assertSee(InviteCode)
         ->assertSee(inviteLink())
         ->assertSee('Shown once')
@@ -541,20 +606,7 @@ it('creates an invite after the device unlock and shows its code and link once',
     expect((string) @file_get_contents(config('client.settings_path')))->not->toContain(InviteCode);
 });
 
-it('changes nothing when the unlock fails', function () {
-    pairAs('admin', Admin);
-    fakeMembers();
-
-    Native::test(Members::class)
-        ->call('select', 'mem_riley')
-        ->call('changeRole', 'mem_riley', 'viewer')
-        ->emitNative(BiometricCompleted::class, ['success' => false, 'id' => 'member-role'])
-        ->assertSee('Not unlocked, so nothing changed.');
-
-    expect(sentTo('PATCH', '/members/mem_riley'))->toBeFalse();
-});
-
-it('changes a role and disables a member with keyed PATCHes after the unlock, and explains a protected change', function () {
+it('changes a role and disables a member with keyed PATCHes with no unlock prompt, and explains a protected change', function () {
     pairAs('admin', Admin);
     Http::fake([DirectorUrl.'/api/v1/client/members/mem_riley' => Http::sequence()
         ->push(['member' => ['id' => 'mem_riley', 'role' => 'viewer', 'status' => 'active']])
@@ -562,8 +614,8 @@ it('changes a role and disables a member with keyed PATCHes after the unlock, an
     fakeMembers();
 
     $screen = Native::test(Members::class)->call('select', 'mem_riley')->assertSee('riley-laptop');
-    $screen->call('changeRole', 'mem_riley', 'viewer')->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'member-role']);
-    $screen->tap('Disable')->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'member-status'])
+    $screen->call('changeRole', 'mem_riley', 'viewer');
+    $screen->tap('Disable')
         ->assertSee('The Director refused the change: the last owner cannot be disabled');
 
     Http::assertSent(fn (Request $request) => $request->method() === 'PATCH' && str_ends_with($request->url(), '/members/mem_riley')
@@ -576,17 +628,30 @@ it('reissues a pending member\'s invite and revokes an open one', function () {
     Http::fake([
         DirectorUrl.'/api/v1/client/invites/inv_2' => Http::response(['id' => 'inv_2', 'revoked' => true]),
     ]);
-    fakeMembers([['id' => 'inv_2', 'member_id' => 'mem_kai', 'role' => 'viewer', 'status' => 'pending', 'expires_at' => '2026-11-28T10:00:00Z']]);
+    fakeMembers([['id' => 'inv_2', 'member_id' => 'mem_kai', 'role' => 'viewer', 'status' => 'pending', 'expires_at' => '2026-11-28T10:00:00Z', 'actions' => ['revoke' => true]]]);
     Http::fake([DirectorUrl.'/api/v1/client/invites' => Http::response(['id' => 'inv_3', 'member_id' => 'mem_kai', 'role' => 'viewer', 'code' => 'NEW-CODE',
         'expires_at' => '2026-11-28T11:00:00Z', 'link' => inviteLink(code: 'NEW-CODE')], 201)]);
 
     $screen = Native::test(Members::class)->call('select', 'mem_kai')->tap('Reissue invite')
-        ->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'invite-reissue']);
+        ->assertNativeNotCalled('Biometric.Prompt');
     Http::assertSent(fn (Request $request) => $request->method() === 'POST' && str_ends_with($request->url(), '/client/invites') && $request['member_id'] === 'mem_kai');
 
-    $screen->call('revokeInvite', 'inv_2')->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'invite-revoke']);
+    $screen->call('revokeInvite', 'inv_2');
     expect(sentTo('DELETE', '/invites/inv_2'))->toBeTrue();
 });
+
+it('offers no invite Revoke and sends nothing without actions.revoke', function (array $invite) {
+    pairAs('admin', Admin);
+    fakeMembers([['id' => 'inv_2', 'member_id' => 'mem_kai', 'role' => 'viewer', 'status' => 'pending', 'expires_at' => '2026-11-28T10:00:00Z', ...$invite]]);
+
+    Native::test(Members::class)->assertSee('Invites')->assertDontSee('Revoke')
+        ->call('revokeInvite', 'inv_2')->assertNativeNotCalled('Biometric.Prompt');
+
+    expect(sentTo('DELETE', '/invites/inv_2'))->toBeFalse();
+})->with([
+    'no actions' => [[]],
+    'revoke false' => [['actions' => ['revoke' => false]]],
+]);
 
 it('revokes a member\'s device and issues a recovery pairing for them', function () {
     pairAs('admin', Admin);
@@ -598,11 +663,10 @@ it('revokes a member\'s device and issues a recovery pairing for them', function
 
     $screen = Native::test(Members::class)->call('select', 'mem_riley')
         ->call('revokeDevice', 'cred_riley')
-        ->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'device-revoke']);
+        ->assertNativeNotCalled('Biometric.Prompt');
     expect(sentTo('DELETE', '/credentials/cred_riley'))->toBeTrue();
 
     $screen->call('select', 'mem_riley')->input('recoveryName', 'riley-ipad')->tap('Get a recovery pairing code')
-        ->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'recovery-pair'])
         ->assertSee('RCV-1234')
         ->assertSee('Recovery pairing for riley-ipad');
     Http::assertSent(fn (Request $request) => str_ends_with($request->url(), '/client/pairings') && $request['member_id'] === 'mem_riley' && $request['name'] === 'riley-ipad');
@@ -611,24 +675,22 @@ it('revokes a member\'s device and issues a recovery pairing for them', function
 
 it('offers an owner the owner role', function () {
     pairAs('owner', Everything);
-    fakeMembers();
+    fakeMembers(assignable: ['owner', 'admin', 'member', 'viewer']);
 
     Native::test(Members::class)->call('select', 'mem_riley')->assertSee('Owner');
 });
 
-it('adopts a conversation after the unlock, warning that it revokes the old lead credentials', function () {
+it('adopts a conversation with no unlock prompt, warning that it revokes the old lead credentials', function () {
     pairAs('admin', Admin);
     Http::fake([DirectorUrl.'/api/v1/client/members' => Http::response(['members' => [['id' => 'mem_riley', 'display_name' => 'Riley', 'role' => 'member', 'status' => 'active']]])]);
-    fakeThread(['sponsor_member_id' => 'mem_riley']);
-
-    $screen = Native::visit('/conversations/con_1')
-        ->assertSee('revokes its current lead credentials')
-        ->tap('Adopt this conversation')
-        ->assertNativeCalled('Biometric.Prompt');
-    expect(sentTo('PATCH', '/conversations/con_1'))->toBeFalse();
+    fakeThread(['sponsor_member_id' => 'mem_riley', 'actions' => ['control' => true, 'post' => true, 'archive' => false, 'adopt' => true]]);
 
     Http::fake([DirectorUrl.'/api/v1/client/conversations/con_1' => Http::response(['conversation' => ['conversation_id' => 'con_1', 'sponsor_member_id' => 'mem_me']])]);
-    $screen->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'adopt']);
+
+    Native::visit('/conversations/con_1')
+        ->assertSee('revokes its current lead credentials')
+        ->tap('Adopt this conversation')
+        ->assertNativeNotCalled('Biometric.Prompt');
 
     Http::assertSent(fn (Request $request) => $request->method() === 'PATCH' && str_ends_with($request->url(), '/conversations/con_1')
         && $request['sponsor_member_id'] === 'mem_me' && $request->hasHeader('Idempotency-Key'));
@@ -642,33 +704,41 @@ it('does not offer adoption to a member', function () {
 });
 
 /**
- * A running lane whose intent is attributed to a member, with a reported run waiting for a decision.
+ * A running lane whose intent is attributed to a member, with a reported run waiting for a decision. `$allowed` is
+ * what the job's `actions.cancel` and the run's `actions.decide` say for this caller; null sends no `actions`.
  */
-function fakeColleagueLane(string $responsible): void
+function fakeColleagueLane(string $responsible, ?bool $allowed = false): void
 {
+    $job = ['job_id' => 'job_9', 'intent_id' => 'int_9', 'node' => 'studio', 'state' => 'running',
+        'created_at' => '2026-11-27T09:00:00Z', 'meta' => ['phase' => 'coding'], 'run_id' => 'run_9', 'run_ids' => ['run_9'], 'cancel' => null,
+        'land' => null, 'responsible_member_id' => $responsible];
+    $run = ['run_id' => 'run_9', 'job_id' => 'job_9', 'verdict' => 'pass', 'decision' => null];
+    if ($allowed !== null) {
+        $job['actions'] = ['cancel' => $allowed, 'land' => false];
+        $run['actions'] = ['decide' => $allowed];
+    }
     Http::fake([
-        DirectorUrl.'/api/v1/client/jobs/job_9' => Http::response(['job_id' => 'job_9', 'intent_id' => 'int_9', 'node' => 'studio', 'state' => 'running',
-            'created_at' => '2026-11-27T09:00:00Z', 'meta' => ['phase' => 'coding'], 'run_id' => 'run_9', 'run_ids' => ['run_9'], 'cancel' => null,
-            'land' => null, 'responsible_member_id' => $responsible]),
+        DirectorUrl.'/api/v1/client/jobs/job_9' => Http::response($job),
         DirectorUrl.'/api/v1/client/intents/int_9' => Http::response(['intent' => ['intent_id' => 'int_9', 'title' => 'Their lane',
             'responsible_member_id' => $responsible, 'meta' => ['repo' => 'contextstack', 'lane' => 'theirs']], 'jobs' => [],
-            'runs' => [['run_id' => 'run_9', 'job_id' => 'job_9', 'verdict' => 'pass', 'decision' => null]]]),
+            'runs' => [$run]]),
         DirectorUrl.'/api/v1/client/runs/*/decision' => Http::response(['error' => 'Not found', 'code' => 'not_found'], 404),
     ]);
 }
 
-it('offers role changes and invites only the roles the Director accepts from each role', function () {
+it('offers an admin the member and viewer roles the rows list for a change, and member or viewer for an invite', function () {
     pairAs('admin', Admin);
     fakeMembers();
     $admin = Native::test(Members::class)->instance();
-    expect($admin->roleChoices())->toBe(['member', 'viewer'])->and($admin->inviteRoleChoices())->toBe(['member', 'viewer']);
+    expect($admin->roleChoices('mem_riley'))->toBe(['member', 'viewer'])->and($admin->roleChoices('mem_me'))->toBe([])
+        ->and($admin->inviteRoleChoices())->toBe(['member', 'viewer']);
 });
 
-it('offers an owner every role for a change and admin, member or viewer for an invite', function () {
+it('offers an owner every role the rows list for a change and admin, member or viewer for an invite', function () {
     pairAs('owner', Everything);
-    fakeMembers();
+    fakeMembers(assignable: ['owner', 'admin', 'member', 'viewer']);
     $owner = Native::test(Members::class)->instance();
-    expect($owner->roleChoices())->toBe(['owner', 'admin', 'member', 'viewer'])->and($owner->inviteRoleChoices())->toBe(['admin', 'member', 'viewer']);
+    expect($owner->roleChoices('mem_riley'))->toBe(['owner', 'admin', 'member', 'viewer'])->and($owner->inviteRoleChoices())->toBe(['admin', 'member', 'viewer']);
 });
 
 it('does not invite again after a lost reply, and points to the Invites list instead', function () {
@@ -687,7 +757,6 @@ it('does not invite again after a lost reply, and points to the Invites list ins
     Native::test(Members::class)
         ->input('inviteName', 'Jo')
         ->tap('Create invite')
-        ->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'invite'])
         ->assertSee('the invite may have been created without reaching you')
         ->assertSee('reissue it from there')
         ->assertDontSee('Doing it again is safe');
@@ -699,7 +768,7 @@ it('does not invite again after a lost reply, and points to the Invites list ins
 it('does not offer a member controls on a colleague\'s lane or conversation', function () {
     pairAs('member', Member);
     fakeColleagueLane('mem_riley');
-    fakeThread(['responsible_member_id' => 'mem_riley', 'lead' => false]);
+    fakeThread(['responsible_member_id' => 'mem_riley', 'lead' => false, 'actions' => ['control' => false, 'archive' => false, 'adopt' => false]]);
 
     Native::visit('/lanes/job_9')->assertSee('Their lane')->assertDontSee('Approve')->assertDontSee('Cancel this job');
     Native::visit('/conversations/con_1')->assertMissingNavAction('stop')->assertDontSee('Send');
@@ -707,8 +776,8 @@ it('does not offer a member controls on a colleague\'s lane or conversation', fu
 
 it('offers a member controls on their own lane and conversation, and an admin on anyone\'s', function () {
     pairAs('member', Member);
-    fakeColleagueLane('mem_me');
-    fakeThread(['responsible_member_id' => 'mem_me']);
+    fakeColleagueLane('mem_me', true);
+    fakeThread(['responsible_member_id' => 'mem_me', 'actions' => ['control' => true, 'post' => true, 'archive' => false, 'adopt' => false]]);
 
     Native::visit('/lanes/job_9')->assertSee('Approve')->assertSee('Cancel this job');
     Native::visit('/conversations/con_1')->assertNavAction('stop')->assertSee('Send');
@@ -717,30 +786,55 @@ it('offers a member controls on their own lane and conversation, and an admin on
 it('lets an admin act on a colleague\'s lane', function () {
     pairAs('admin', Admin);
     Http::fake([DirectorUrl.'/api/v1/client/members' => Http::response(['members' => []])]);
-    fakeColleagueLane('mem_riley');
+    fakeColleagueLane('mem_riley', true);
 
     Native::visit('/lanes/job_9')->assertSee('Approve')->assertSee('Cancel this job');
 });
 
-it('stays read-only while me cannot be read, and offers controls once it can', function () {
-    Http::fake([DirectorUrl.'/api/v1/client/me' => Http::sequence()
-        ->push(['error' => 'Server Error'], 500)
-        ->push(meAs('member', Member))]);
-    pairDevice();
-    fakeThread(['revision' => 5]);
+it('offers an owner no cancel or decision on a job or run that carries no actions', function () {
+    pairAs('owner', Everything);
+    Http::fake([DirectorUrl.'/api/v1/client/members' => Http::response(['members' => []])]);
+    fakeColleagueLane('mem_me', null);
 
-    $screen = Native::visit('/conversations/con_1')->assertDontSee('Send')->assertMissingNavAction('stop');
-    expect(app(IdentityStore::class)->current())->toBeNull();
-
-    $screen->call('refresh')->assertSee('Send')->assertNavAction('stop');
+    Native::visit('/lanes/job_9')->assertSee('Their lane')->assertDontSee('Approve')->assertDontSee('Cancel this job');
 });
 
-it('offers a land approval only to an owner', function () {
-    pairAs('admin', Admin);
-    Http::fake([
-        DirectorUrl.'/api/v1/client/members' => Http::response(['members' => []]),
-        DirectorUrl.'/api/v1/client/action-approvals/aa_1' => Http::response(approval(['kind' => 'land', 'commit' => str_repeat('a', 40)])),
-    ]);
+it('offers an owner no control, archive or adoption on a conversation that carries no actions', function () {
+    pairAs('owner', Everything);
+    Http::fake([DirectorUrl.'/api/v1/client/members' => Http::response(['members' => []])]);
+    fakeThread(['sponsor_member_id' => 'mem_riley', 'responsible_member_id' => 'mem_me']);
+
+    Native::visit('/conversations/con_1')->assertSee('Release')
+        ->assertMissingNavAction('stop')->assertMissingNavAction('archive')
+        ->assertDontSee('Send')->assertDontSee('Adopt this conversation');
+});
+
+it('offers an owner no answer on backlog attention that carries no actions', function () {
+    pairAs('owner', Everything);
+    Http::fake([DirectorUrl.'/api/v1/client/members' => Http::response(['members' => []])]);
+    fakeThread(['attention' => ['question' => 'Which database?', 'assignee_member_id' => 'mem_me', 'project_id' => 'prj_1', 'revision' => 12,
+        'options' => [['id' => 'pg', 'label' => 'Postgres'], ['id' => 'sqlite', 'label' => 'SQLite']], 'default' => 'pg',
+        'links' => ['backlog' => 'bli_4']]]);
+
+    Native::visit('/conversations/con_1')
+        ->assertSee('Which database?')
+        ->assertMissingElement('button', fn (array $node): bool => ($node['props']['label'] ?? null) === 'SQLite')
+        ->call('choose', 'sqlite');
+    Http::assertNotSent(fn (Request $request) => str_ends_with($request->url(), '/answer'));
+});
+
+it('offers a conversation\'s controls from its actions even while me cannot be read', function () {
+    Http::fake([DirectorUrl.'/api/v1/client/me' => Http::response(['error' => 'Server Error'], 500)]);
+    pairDevice();
+    fakeThread(['revision' => 5, 'actions' => ['control' => true, 'post' => true, 'archive' => false, 'adopt' => false]]);
+
+    Native::visit('/conversations/con_1')->assertSee('Send')->assertNavAction('stop');
+    expect(app(IdentityStore::class)->current())->toBeNull();
+});
+
+it('offers no decision or answer on an approval or its attention that carries no actions', function () {
+    pairAs('owner', Everything);
+    Http::fake([DirectorUrl.'/api/v1/client/members' => Http::response(['members' => []])]);
     fakeInbox([approval(['kind' => 'land', 'repo' => 'contextstack', 'lane' => 'fix', 'commit' => str_repeat('a', 40)])]);
 
     Native::test(Waiting::class)->call('select', 'aa_1')
@@ -820,13 +914,11 @@ it('signs Members out on a 401 and refreshes on a 403 from a change', function (
 
     $screen = Native::test(Members::class)->call('select', 'mem_riley')
         ->call('changeRole', 'mem_riley', 'viewer')
-        ->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'member-role'])
         ->assertSee('Your role on this Director does not allow that')
         ->assertSet('signedOut', false);
     expect(collect(Http::recorded())->filter(fn (array $pair): bool => $pair[0]->method() === 'GET' && str_ends_with($pair[0]->url(), '/client/members'))->count())->toBe(2);
 
     $screen->call('changeRole', 'mem_riley', 'viewer')
-        ->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'member-role'])
         ->assertSet('signedOut', true)
         ->assertSet('members', [])
         ->assertSee('Pair again');
@@ -884,13 +976,38 @@ it('names members from the directory for a role that cannot list members', funct
     Http::assertNotSent(fn (Request $request) => str_ends_with($request->url(), '/client/members'));
 });
 
-it('takes the role pickers from me when the Director sends them', function () {
-    Http::fake([DirectorUrl.'/api/v1/client/me' => Http::response(meAs('admin', Admin) + ['assignable_roles' => ['viewer'], 'invitable_roles' => ['member']])]);
+it('takes the invite picker from me and each role picker from the member row', function () {
+    Http::fake([DirectorUrl.'/api/v1/client/me' => Http::response(array_merge(meAs('admin', Admin), ['assignable_roles' => ['viewer'], 'invitable_roles' => ['member']]))]);
     pairDevice();
     fakeMembers();
 
     $screen = Native::test(Members::class)->instance();
-    expect($screen->roleChoices())->toBe(['viewer'])->and($screen->inviteRoleChoices())->toBe(['member']);
+    expect($screen->roleChoices('mem_riley'))->toBe(['member', 'viewer'])->and($screen->inviteRoleChoices())->toBe(['member']);
+});
+
+it('offers only the roles the member row lists, whatever me.assignable_roles says', function () {
+    pairAs('owner', Everything);
+    fakeMembers(assignable: ['viewer']);
+    $headed = fn (string $headline): Closure => fn (array $node): bool => ($node['props']['headline'] ?? null) === $headline;
+
+    $screen = Native::test(Members::class)->call('select', 'mem_riley')
+        ->assertElement('list_item', $headed('Viewer'))
+        ->assertMissingElement('list_item', $headed('Owner'))
+        ->assertMissingElement('list_item', $headed('Admin'))
+        ->assertMissingElement('list_item', $headed('Member'));
+    expect($screen->instance()->roleChoices('mem_riley'))->toBe(['viewer']);
+});
+
+it('sends nothing when a role change asks for a role the member row does not list', function () {
+    pairAs('owner', Everything);
+    Http::fake([DirectorUrl.'/api/v1/client/members/mem_riley' => Http::response(['member' => ['id' => 'mem_riley', 'role' => 'admin', 'status' => 'active']])]);
+    fakeMembers(assignable: ['viewer']);
+
+    Native::test(Members::class)->call('select', 'mem_riley')
+        ->call('changeRole', 'mem_riley', 'admin')
+        ->call('changeRole', 'mem_riley', 'owner');
+
+    Http::assertNotSent(fn (Request $request) => $request->method() === 'PATCH');
 });
 
 it('says why a conversation is paused from paused_reason', function () {
@@ -900,13 +1017,13 @@ it('says why a conversation is paused from paused_reason', function () {
     Native::visit('/conversations/con_1')->assertSee('Paused: its sponsor can no longer run work');
 });
 
-it('lets an owner set and clear the advertised URL after the unlock, and shows an invalid origin\'s refusal', function () {
-    pairAs('owner', Everything);
+it('lets an owner set and clear the advertised URL with no unlock prompt, and shows an invalid origin\'s refusal', function () {
     Http::fake([DirectorUrl.'/api/v1/client/advertised-url' => Http::sequence()
         ->push(['url' => null])
         ->push(['error' => 'Unprocessable', 'code' => 'invalid_request', 'detail' => 'url must be an http or https origin'], 422)
         ->push(['url' => 'https://director.example.ts.net'])
         ->push(['url' => null])]);
+    pairAs('owner', Everything);
 
     $screen = Native::test(Settings::class)
         ->assertSee('Advertised URL')
@@ -914,18 +1031,13 @@ it('lets an owner set and clear the advertised URL after the unlock, and shows a
         ->assertDontSee('Clear advertised URL')
         ->input('advertisedInput', 'ftp://nope')
         ->tap('Save advertised URL')
-        ->assertNativeCalled('Biometric.Prompt');
-    expect(sentTo('PUT', '/client/advertised-url'))->toBeFalse();
-
-    $screen->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'advertised-url'])
+        ->assertNativeNotCalled('Biometric.Prompt')
         ->assertSee('url must be an http or https origin');
 
     $screen->input('advertisedInput', ' https://director.example.ts.net ')->tap('Save advertised URL')
-        ->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'advertised-url'])
         ->assertSet('advertisedUrl', 'https://director.example.ts.net')
         ->assertDontSee('url must be')
         ->tap('Clear advertised URL')
-        ->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'advertised-url'])
         ->assertSet('advertisedUrl', null)
         ->assertSee('Not set');
 
@@ -935,28 +1047,18 @@ it('lets an owner set and clear the advertised URL after the unlock, and shows a
         && array_key_exists('url', $request->data()) && $request->data()['url'] === null);
 });
 
-it('changes no advertised URL when the unlock fails', function () {
-    pairAs('owner', Everything);
-    Http::fake([DirectorUrl.'/api/v1/client/advertised-url' => Http::response(['url' => 'https://old.example.ts.net'])]);
-
-    Native::test(Settings::class)
-        ->assertSee('https://old.example.ts.net')
-        ->tap('Clear advertised URL')
-        ->emitNative(BiometricCompleted::class, ['success' => false, 'id' => 'advertised-url'])
-        ->assertSee('Not unlocked, so the advertised URL did not change.');
-
-    expect(sentTo('PUT', '/client/advertised-url'))->toBeFalse();
-});
-
 it('hides the advertised URL from anyone without manage_org_settings', function () {
+    Http::fake([DirectorUrl.'/api/v1/client/members/directory' => Http::response([
+        ['id' => 'mem_me', 'display_name' => 'Sam', 'role' => 'member', 'active' => true, 'actions' => ['rename' => true]],
+    ])]);
     pairAs('admin', Admin);
     Native::test(Settings::class)->assertDontSee('Advertised URL')->assertSee('Your name');
 
     Http::assertNotSent(fn (Request $request) => str_ends_with($request->url(), '/client/advertised-url'));
 });
 
-it('offers neither the advertised URL nor a rename on a Director before teams', function () {
-    pairDevice();
+it('offers neither the advertised URL nor a rename when me has no capabilities', function () {
+    pairTooOld();
     Native::test(Settings::class)->assertDontSee('Advertised URL')->assertDontSee('Your name');
 
     Http::assertNotSent(fn (Request $request) => str_ends_with($request->url(), '/client/advertised-url'));
@@ -972,7 +1074,6 @@ it('shows the Director\'s pairing link and its QR code when it sends one', funct
     ]);
 
     $screen = Native::test(Devices::class)->input('name', 'phone2')->tap('Get a pairing code')
-        ->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'pair'])
         ->assertSee('K7QM-2XPA')
         ->assertSee($link)
         ->assertElement('image', fn (array $node): bool => str_starts_with((string) ($node['props']['src'] ?? ''), 'data:image/png;base64,'));
@@ -988,7 +1089,6 @@ it('shows no pairing link when the Director sends none', function () {
     ]);
 
     Native::test(Devices::class)->input('name', 'phone2')->tap('Get a pairing code')
-        ->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'pair'])
         ->assertSee('K7QM-2XPA')
         ->assertDontSee('contextstack://')
         ->assertMissingElement('image', fn (array $node): bool => true);
@@ -1002,12 +1102,11 @@ it('uses the Director\'s link for a recovery pairing when it sends one', functio
     fakeMembers();
 
     $screen = Native::test(Members::class)->call('select', 'mem_riley')->input('recoveryName', 'riley-ipad')->tap('Get a recovery pairing code')
-        ->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'recovery-pair'])
         ->assertSee($link);
     expect($screen->get('issued')['link'])->toBe($link);
 });
 
-it('renames another member after the unlock with display_name alone, and shows a refusal', function () {
+it('renames another member with no unlock prompt, with display_name alone, and shows a refusal', function () {
     pairAs('admin', Admin);
     Http::fake([DirectorUrl.'/api/v1/client/members/mem_riley' => Http::sequence()
         ->push(['error' => 'Forbidden', 'code' => 'forbidden', 'detail' => 'outside your hierarchy'], 403)
@@ -1018,14 +1117,10 @@ it('renames another member after the unlock with display_name alone, and shows a
         ->assertSet('renameName', 'Riley')
         ->input('renameName', "  Riley Q\n")
         ->tap('Rename')
-        ->assertNativeCalled('Biometric.Prompt');
-    expect(sentTo('PATCH', '/members/mem_riley'))->toBeFalse();
-
-    $screen->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'member-rename'])
+        ->assertNativeNotCalled('Biometric.Prompt')
         ->assertSee('Your role on this Director does not allow that.');
 
     $screen->call('select', 'mem_riley')->input('renameName', 'Riley Q')->tap('Rename')
-        ->emitNative(BiometricCompleted::class, ['success' => true, 'id' => 'member-rename'])
         ->assertSet('problem', '');
 
     Http::assertSent(fn (Request $request) => $request->method() === 'PATCH' && str_ends_with($request->url(), '/members/mem_riley')
@@ -1045,6 +1140,9 @@ it('refuses an empty, too long or control-character name before sending it', fun
 });
 
 it('lets a member rename themselves in Settings without the unlock, and shows a 422', function () {
+    Http::fake([DirectorUrl.'/api/v1/client/members/directory' => Http::response([
+        ['id' => 'mem_me', 'display_name' => 'Sam', 'role' => 'member', 'active' => true, 'actions' => ['rename' => true]],
+    ])]);
     pairAs('member', Member);
     Http::fake([DirectorUrl.'/api/v1/client/members/mem_me' => Http::sequence()
         ->push(['error' => 'Unprocessable', 'code' => 'invalid_request', 'detail' => 'display_name is invalid'], 422)
@@ -1064,9 +1162,21 @@ it('lets a member rename themselves in Settings without the unlock, and shows a 
         && $request->data() === ['display_name' => 'Sam R'] && $request->hasHeader('Idempotency-Key'));
 });
 
+it('offers no rename in Settings unless the member\'s own directory row allows it', function (array $row) {
+    Http::fake([DirectorUrl.'/api/v1/client/members/directory' => Http::response([['id' => 'mem_me', 'display_name' => 'Sam', 'role' => 'member', 'active' => true, ...$row]])]);
+    pairAs('member', Member);
+
+    Native::test(Settings::class)->assertDontSee('Save name')->call('renameMe');
+
+    expect(sentTo('PATCH', '/members/mem_me'))->toBeFalse();
+})->with([
+    'no actions' => [[]],
+    'rename false' => [['actions' => ['rename' => false]]],
+]);
+
 it('archives a conversation only after confirming, when its actions allow it', function () {
     pairAs('member', Member);
-    fakeThread(['actions' => ['control' => true, 'archive' => true, 'adopt' => false]]);
+    fakeThread(['actions' => ['control' => true, 'post' => true, 'archive' => true, 'adopt' => false]]);
     Http::fake([DirectorUrl.'/api/v1/client/conversations/con_1/archive' => Http::response(['conversation' => ['conversation_id' => 'con_1', 'archived_at' => '2026-11-27T10:00:00Z']])]);
 
     $screen = Native::visit('/conversations/con_1')
@@ -1085,13 +1195,13 @@ it('archives a conversation only after confirming, when its actions allow it', f
 
 it('does not offer archive when the conversation\'s actions say no', function () {
     pairAs('member', Member);
-    fakeThread(['actions' => ['control' => true, 'archive' => false, 'adopt' => false]]);
+    fakeThread(['actions' => ['control' => true, 'post' => true, 'archive' => false, 'adopt' => false]]);
     Native::visit('/conversations/con_1')->assertMissingNavAction('archive');
 });
 
 it('offers unarchive instead of the message box on an archived conversation', function () {
     pairAs('member', Member);
-    fakeThread(['actions' => ['control' => true, 'archive' => true, 'adopt' => false], 'archived_at' => '2026-11-27T10:00:00Z']);
+    fakeThread(['actions' => ['control' => true, 'post' => false, 'archive' => true, 'adopt' => false], 'archived_at' => '2026-11-27T10:00:00Z']);
     Http::fake([DirectorUrl.'/api/v1/client/conversations/con_1/unarchive' => Http::response(['conversation' => ['conversation_id' => 'con_1', 'archived_at' => null]])]);
 
     Native::visit('/conversations/con_1')
@@ -1114,4 +1224,63 @@ it('renames this member from Members without the unlock', function () {
 
     Http::assertSent(fn (Request $request) => $request->method() === 'PATCH' && str_ends_with($request->url(), '/members/mem_me')
         && $request->data() === ['display_name' => 'Sam R']);
+});
+
+it('offers a member\'s controls only where the member\'s actions say so, and sends nothing otherwise', function () {
+    pairAs('owner', Everything);
+    Http::fake([
+        DirectorUrl.'/api/v1/client/members' => Http::response(['members' => [
+            ['id' => 'mem_bare', 'display_name' => 'Bare', 'role' => 'member', 'status' => 'active'],
+            ['id' => 'mem_no', 'display_name' => 'No', 'role' => 'member', 'status' => 'disabled',
+                'actions' => ['rename' => false, 'set_role' => false, 'disable' => false, 'reactivate' => false, 'reissue' => false, 'recovery_codes' => false]],
+            ['id' => 'mem_off', 'display_name' => 'Off', 'role' => 'member', 'status' => 'disabled', 'actions' => ['reactivate' => true]],
+        ]]),
+        DirectorUrl.'/api/v1/client/invites' => Http::response(['invites' => []]),
+        DirectorUrl.'/api/v1/client/credentials' => Http::response(['credentials' => [
+            ['id' => 'cred_bare', 'kind' => 'device', 'name' => 'bare-laptop', 'member_id' => 'mem_bare', 'created_at' => '2026-11-22T11:00:00Z', 'revoked_at' => null],
+        ], 'pairings' => []]),
+        DirectorUrl.'/api/v1/client/members/mem_off' => Http::response(['member' => ['id' => 'mem_off', 'status' => 'active']]),
+    ]);
+
+    $roleChoice = fn (array $node): bool => ($node['props']['headline'] ?? null) === 'Viewer';
+    foreach (['mem_bare', 'mem_no'] as $id) {
+        $screen = Native::test(Members::class)->call('select', $id)
+            ->assertDontSee('Rename')->assertMissingElement('list_item', $roleChoice)->assertDontSee('Disable')->assertDontSee('Reactivate')
+            ->assertDontSee('Reissue invite')->assertDontSee('Get a recovery pairing code')
+            ->assertMissingElement('list_item', revokable('bare-laptop'));
+        $screen->set('renameName', 'New')->call('renameMember', $id)
+            ->call('changeRole', $id, 'viewer')
+            ->call('disableMember', $id)
+            ->call('reactivateMember', $id)
+            ->call('reissue', $id)
+            ->set('recoveryName', 'ipad')->call('recoveryPairing', $id)
+            ->call('revokeDevice', 'cred_bare')
+            ->assertNativeNotCalled('Biometric.Prompt');
+    }
+    expect(collect(Http::recorded())->contains(fn (array $pair): bool => $pair[0]->method() !== 'GET'))->toBeFalse();
+
+    Native::test(Members::class)->call('select', 'mem_off')
+        ->assertDontSee('Disable')->assertDontSee('Rename')
+        ->tap('Reactivate')
+        ->assertNativeNotCalled('Biometric.Prompt');
+    Http::assertSent(fn (Request $request) => $request->method() === 'PATCH' && str_ends_with($request->url(), '/members/mem_off')
+        && $request->data() === ['status' => 'active']);
+});
+
+it('offers each member control and device Revoke when its action is true', function () {
+    pairAs('admin', Admin);
+    fakeMembers();
+    $roleChoice = fn (array $node): bool => ($node['props']['headline'] ?? null) === 'Viewer';
+
+    Native::test(Members::class)->call('select', 'mem_riley')
+        ->assertSee('Rename')->assertElement('list_item', $roleChoice)->assertSee('Disable')->assertSee('Get a recovery pairing code')
+        ->assertDontSee('Reactivate')->assertDontSee('Reissue invite')
+        ->assertElement('list_item', revokable('riley-laptop'));
+
+    Native::test(Members::class)->call('select', 'mem_kai')
+        ->assertSee('Reissue invite')->assertDontSee('Disable')->assertDontSee('Get a recovery pairing code');
+
+    Native::test(Members::class)->call('select', 'mem_me')
+        ->assertSee('Rename')->assertMissingElement('list_item', $roleChoice)->assertDontSee('Disable')
+        ->assertMissingElement('list_item', revokable('ipad'));
 });

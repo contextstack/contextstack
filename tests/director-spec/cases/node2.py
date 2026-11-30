@@ -60,6 +60,7 @@ def running(rig, job_id, pid=None, *, stale=False):
     """job_id as tick leaves it while a trial runs: a running row under a live process (this one, or `pid`)."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cs/ops/bin"))
     try:
+        from _estate_io import worker_boot_id
         from _job_identity import _pid_identity
     finally:
         sys.path.pop(0)
@@ -69,7 +70,7 @@ def running(rig, job_id, pid=None, *, stale=False):
         identity = (*identity[:-1], identity[-1] - 1) if isinstance(identity, tuple) else identity - 1
     with open(rig.state / "dispatch.jsonl", "a") as shelf:
         shelf.write(json.dumps({"ts": ts(-5), "id": job_id, "job": job_id, "state": "running", "pid": pid,
-                                "pid_identity": identity,
+                                "pid_identity": identity, "pid_boot_id": worker_boot_id(),
                                 "director_job": job_id, "origin": "dispatch", "spec": "spec.yaml"}) + "\n")
 
 

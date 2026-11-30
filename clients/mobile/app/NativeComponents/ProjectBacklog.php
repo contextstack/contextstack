@@ -17,7 +17,10 @@ use Native\Mobile\Attributes\Poll;
  * One project's backlog: what waits on you, then the items in priority order (open ones, or all). Choosing an item
  * shows it beside the list on an iPad and in its place on a phone, with the quick changes a phone is for: start,
  * done, drop, and clearing the owner blocker once you have answered. Each change is sent against the revision shown,
- * so a stale one is refused (409) and the backlog is fetched again. Reordering and full editing stay on the desktop.
+ * so a stale one is refused (409) and the backlog is fetched again. Each item's `actions` alone decides what it offers:
+ * `start`, `done`, `reopen` and `drop` each its own status button, judged by the Director against the item as it is
+ * now; `answer` its needs-you options and clearing the owner blocker. Reordering and full
+ * editing (`edit`) stay on the desktop.
  */
 class ProjectBacklog extends DirectorScreen
 {
@@ -80,7 +83,7 @@ class ProjectBacklog extends DirectorScreen
     public function choose(string $itemId, string $choice): void
     {
         $item = $this->items[$itemId] ?? null;
-        if ($item === null || ! $this->can('edit_backlog')
+        if ($item === null || ! self::action($item, 'answer')
             || ! in_array($choice, array_column(NeedsYou::options(NeedsYou::ofBacklogItem($item)), 'id'), true)) {
             return;
         }
@@ -103,10 +106,30 @@ class ProjectBacklog extends DirectorScreen
         $this->selected = null;
     }
 
+    /** The status each transition action submits (CLIENT-API.md "Project backlog and heartbeat"). */
+    public const array StatusActions = ['now' => 'start', 'done' => 'done', 'next' => 'reopen', 'dropped' => 'drop'];
+
+    /**
+     * Whether any status button shows for this item.
+     *
+     * @param  array<string, mixed>  $item
+     */
+    public static function mayChangeStatus(array $item): bool
+    {
+        foreach (self::StatusActions as $action) {
+            if (self::action($item, $action)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public function setStatus(string $id, string $status): void
     {
         $item = $this->items[$id] ?? null;
-        if ($item === null || ! in_array($status, ['next', 'now', 'blocked', 'done', 'dropped'], true)) {
+        $action = self::StatusActions[$status] ?? null;
+        if ($item === null || $action === null || ! self::action($item, $action) || ($item['status'] ?? null) === $status) {
             return;
         }
         $this->update($id, ['status' => $status, 'revision' => $item['revision'] ?? null]);
@@ -118,7 +141,7 @@ class ProjectBacklog extends DirectorScreen
     public function clearOwnerBlocker(string $id): void
     {
         $item = $this->items[$id] ?? null;
-        if ($item === null) {
+        if ($item === null || ! self::action($item, 'answer')) {
             return;
         }
         $remaining = array_values(array_filter(Json::records($item['blocked_on'] ?? null), fn (array $blocker): bool => ($blocker['kind'] ?? null) !== 'owner'));

@@ -18,7 +18,7 @@ function decisionEntry(array $over = []): array
         'decision' => 'The Director is the single source of record', 'why' => 'Private client state drifts.',
         'alternatives' => [], 'reopen_when' => ['A client needs to work offline'], 'sources' => ['ADR 0012'],
         'created_at' => '2026-11-21T10:00:00Z', 'created_by' => 'cred_local', 'updated_at' => '2026-11-21T10:00:00Z', 'updated_by' => 'cred_local',
-        'revision' => 4,
+        'revision' => 4, 'actions' => ['edit' => true],
     ], ...$over];
 }
 
@@ -181,6 +181,35 @@ it('retires an entry', function () {
 
     Http::assertSent(fn (Request $request) => $request->url() === director('projects/prj_cs/decision_log/dle_1/retire') && $request->data() === ['revision' => 4]);
 });
+
+it('offers revise, supersede and retire only when the entry\'s actions.edit is true, and sends nothing otherwise', function (?array $actions, bool $shown) {
+    $entry = decisionEntry();
+    if ($actions === null) {
+        unset($entry['actions']);
+    } else {
+        $entry['actions'] = $actions;
+    }
+    Http::fake([
+        ...decisionProject(),
+        director('projects/prj_cs/decision_log/dle_1') => Http::response(['entry' => $entry, 'revisions' => [], 'markdown' => '']),
+        director('projects/prj_cs/decision_log?*') => Http::response(['entries' => [$entry, decisionEntry(['entry_id' => 'dle_9', 'number' => 'D9'])], 'markdown' => '']),
+    ]);
+
+    $page = Livewire::test('pages::client.decision', ['project' => 'prj_cs', 'entry' => 'dle_1']);
+    foreach (['edit-decision', 'supersede-decision', 'retire-decision', 'add-alternatives'] as $control) {
+        $shown ? $page->assertSeeHtml('data-test="'.$control.'"') : $page->assertDontSeeHtml('data-test="'.$control.'"');
+    }
+    if (! $shown) {
+        $page->call('edit')->assertSet('editing', false)
+            ->set('supersededBy', 'dle_9')->call('supersede')
+            ->call('retire');
+        Http::assertNotSent(fn (Request $request) => $request->method() === 'POST');
+    }
+})->with([
+    'no actions' => [null, false],
+    'edit false' => [['edit' => false], false],
+    'edit true' => [['edit' => true], true],
+]);
 
 it('attaches the project\'s decision log to a new task lane', function () {
     Http::fake([

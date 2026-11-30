@@ -73,8 +73,8 @@ def _(ctx):
         refused(ctx, post(o, item_path + "/update", {"revision": first["revision"], "title": "stale"}),
                 409, "conflict", "stale update")
         dropped = change(ctx, o, path, now, status="dropped")
-        refused(ctx, o.call("DELETE", item_path), 404, "not_found", "no hard delete")
-        ctx.expect(o.call("GET", item_path).json == {"item": dropped, "revisions": [first, now]},
+        refused(ctx, o.call("DELETE", item_path), 404, "unknown_route", "no hard delete")
+        ctx.expect(o.call("GET", item_path).json == {"item": dropped, "revisions": [{k: v for k, v in row.items() if k != "actions"} for row in (first, now)]},
                    "dropped item retains history")
     finally:
         stream.close()
@@ -178,8 +178,11 @@ def _(ctx):
     question = {"options": [{"id": "small", "label": "Small rollout"}]}
     asked = tool("backlog_update", item_id=updated["item_id"], revision=updated["revision"], status="blocked",
                  blocked_on=blockers, needs_you=question)["item"]
+    owner_actions = {"edit": True, "start": True, "done": True, "reopen": True, "drop": True, "answer": True}
+    lead_actions = {"edit": True, "start": True, "done": False, "reopen": True, "drop": False, "answer": False}
     ctx.expect(asked["blocked_on"] == blockers and asked["needs_you"] == question
-               and read(o, path, "/needs_you") == [{**asked, "actions": {"answer": True}}],
+               and asked["actions"] == lead_actions
+               and read(o, path, "/needs_you") == [{**asked, "actions": owner_actions}],
                "lead asks through backlog_update and owner can answer")
 
 
@@ -223,7 +226,7 @@ def _(ctx):
     member_lead = lead(ctx, member, own)
     viewer_lead = lead(ctx, future_viewer, hosted(other, future_viewer))
     admin_lead = lead(ctx, admin, hosted(other, admin))
-    lead_caps = set("read_work start_work control_work decide_run edit_backlog edit_decision_log".split())
+    lead_caps = set("read_work start_work control_work decide_run edit_backlog edit_decision_log land".split())
     for actor in (bound, admin_lead, member_lead):
         ctx.expect(set(actor.call("GET", "me").json["capabilities"]) == lead_caps, "full active lead capabilities")
     config = {"interval_seconds": 900, "conversation_id": own["conversation_id"]}
@@ -282,7 +285,7 @@ def _(ctx):
             422, "invalid_request", "requires hosted lead")
     blocked = add(ctx, o, path, "Owner decision", status="blocked", blocked_on=[{"kind": "owner", "ref": "owner"}],
                   blocked_reason="Approve the rollout?", stop=True)
-    ctx.expect(read(o, path, "/needs_you") == [{**blocked, "actions": {"answer": True}}], "owner blocker is on needs-you")
+    ctx.expect(read(o, path, "/needs_you") == [blocked], "owner blocker is on needs-you")
     attention = o.call("GET", conv_path).json["conversation"]["attention"]
     ctx.expect(attention["backlog_item_id"] == blocked["item_id"] and attention["question"] == "Approve the rollout?",
                "conversation attention exposes the owner blocker", attention)
@@ -353,7 +356,7 @@ def _(ctx):
                  {"needs_you_answer": {"choice": "full"}}):
         refused(ctx, post(bound, update_path, {"revision": item["revision"], **edit}),
                 403, "forbidden", "lead cannot change an owner decision")
-    ctx.expect(read(o, path, "/needs_you") == [{**item, "actions": {"answer": True}}], "lead refusals preserve the item")
+    ctx.expect(read(o, path, "/needs_you") == [item], "lead refusals preserve the item")
     ctx.expect(o.call("GET", item_path).json == before, "lead refusals preserve revision history")
     ctx.expect(o.call("GET", conv_path).json["conversation"]["attention"] == attention,
                "lead refusals preserve attention")

@@ -1240,7 +1240,12 @@ pub(crate) fn reserve_run(
         let id = format!("{time}-{label}-{task}-t{trial}");
         let dir = runs.join(id);
         match fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
+            Ok(()) => {
+                if let Some(job) = process::env("CS_JOB_ID").filter(|job| !job.is_empty()) {
+                    fs::write(dir.join(".dispatch-job"), job).map_err(|e| e.to_string())?;
+                }
+                return Ok(dir);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 stamp += chrono::TimeDelta::nanoseconds(1);
             }
@@ -1259,7 +1264,7 @@ pub async fn run(
     mut control: Control,
 ) -> ResultRow {
     let clock = Clock::start();
-    let lane: Option<Value> =
+    let mut lane: Option<Value> =
         process::env("CS_HARNESS_LANE").and_then(|value| serde_json::from_str(&value).ok());
     let bound = match (&sp.repo, &sp.lane, &lane) {
         (None, None, None) => !sp.repo_read_only,
@@ -1283,13 +1288,8 @@ pub async fn run(
         Err(error) => return ResultRow::void(error),
     };
     let trace = Trace::new(&dir);
-    let (repo_view, lane) = if sp.repo_read_only {
-        (lane, None)
-    } else {
-        (None, lane)
-    };
-    let run_name = dir.file_name().unwrap_or_default();
-    let fallback = || workspaces.join(run_name).join("workspace");
+    let repo_view = lane.take_if(|_| sp.repo_read_only);
+    let fallback = || workspaces.join(&trace.run).join("workspace");
     let workspace = lane.as_ref().and_then(|lane| lane["path"].as_str());
     let workspace = workspace.map_or_else(fallback, PathBuf::from);
     let mut cell = Cell {
@@ -1581,10 +1581,12 @@ mod tests {
         )?;
         let spec = crate::spec::load(spec_path.to_str().ok_or("non-UTF8 path")?)?;
         let stamp = Utc::now();
+        let _env = process::ScopedEnv::set([("CS_JOB_ID".into(), "job-1".into())]);
         let first = reserve_run(scratch.path(), &spec.id, "task", 1, stamp)?;
         let second = reserve_run(scratch.path(), &spec.id, "task", 1, stamp)?;
         assert_ne!(first, second);
         assert!(first.is_dir() && second.is_dir());
+        assert_eq!(fs::read_to_string(first.join(".dispatch-job"))?, "job-1");
         Ok(())
     }
     #[test]

@@ -49,6 +49,13 @@ pub fn schedule_can_fire(db: &ScopedConnection, key: &str) -> rusqlite::Result<b
     }
 }
 
+pub fn can_reassign_schedule(db: &ScopedConnection, client: &Client, key: &str) -> bool {
+    schedule_owner(db, key)
+        .ok()
+        .flatten()
+        .is_some_and(|previous| assignment_authority(db, client, &previous).is_ok())
+}
+
 pub fn reassign_schedule(state: &State, call: &Call, client: &Client, id: &str) -> Reply {
     let mut db = state.store.db();
     let result = (|| -> Result<Value, No> {
@@ -389,21 +396,33 @@ fn require_assignment(
     previous: &str,
     next: &str,
 ) -> Result<(), No> {
-    let actor = crate::members::actor_role(db, client)?;
-    let role = |id: &str| {
-        Member::load(db, id.to_owned())
-            .map_err(|e| No::internal(&e))?
-            .and_then(|member| member.scope.role)
-            .ok_or_else(missing)
-    };
-    let destination = role(next)?;
-    if (actor != Role::Owner && !crate::members::manages(actor, role(previous)?))
-        || (next != client.member_id() && !crate::members::manages(actor, destination))
+    let actor = assignment_authority(db, client, previous)?;
+    let destination = assignment_role(db, next)?;
+    if (next != client.member_id() && !crate::members::manages(actor, destination))
         || !crate::policy::eligible_sponsor(db, next).map_err(|e| No::internal(&e))?
     {
         return Err(forbidden());
     }
     Ok(())
+}
+
+fn assignment_role(db: &ScopedConnection, id: &str) -> Result<Role, No> {
+    Member::load(db, id.to_owned())
+        .map_err(|e| No::internal(&e))?
+        .and_then(|member| member.scope.role)
+        .ok_or_else(missing)
+}
+
+fn assignment_authority(
+    db: &ScopedConnection,
+    client: &Client,
+    previous: &str,
+) -> Result<Role, No> {
+    let actor = crate::members::actor_role(db, client)?;
+    if actor != Role::Owner && !crate::members::manages(actor, assignment_role(db, previous)?) {
+        return Err(forbidden());
+    }
+    Ok(actor)
 }
 
 pub fn resume_member(store: &Store, db: &ScopedConnection, member: &str) -> Result<(), No> {
@@ -499,7 +518,7 @@ mod tests {
 
     #[test]
     fn adoption_revokes_a_concurrent_mint_or_makes_it_use_the_new_sponsor() -> TestResult {
-        let (_temp, state, owner, _) = crate::events::tests::fixture()?;
+        let (_temp, state, owner) = crate::events::tests::fixture()?;
         state.store.db().fixture_batch(
             "INSERT INTO members (org_id,id,display_name,role,status)
              VALUES (:org_id,'former','Former','member','active');
@@ -550,7 +569,7 @@ mod tests {
 
     #[test]
     fn needs_you_reroutes_and_audits_the_specific_item() -> TestResult {
-        let (_temp, state, owner, _) = crate::events::tests::fixture()?;
+        let (_temp, state, owner) = crate::events::tests::fixture()?;
         let mut db = state.store.db();
         db.fixture_batch(
             "INSERT INTO members (org_id,id,display_name,role,status)

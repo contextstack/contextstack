@@ -7,6 +7,7 @@ use App\Client\DirectorClient;
 use App\Client\Exceptions\DirectorRefused;
 use App\Client\Exceptions\DirectorUnavailable;
 use App\Client\Exceptions\NotConnected;
+use App\Client\LandRequest;
 use App\Client\ReleaseApproval;
 use Flux\Flux;
 use Livewire\Attributes\Locked;
@@ -42,9 +43,14 @@ abstract class ApprovalsPage extends DirectorPage
         }
     }
 
+    /**
+     * Read one approval again. A land requested from a job is read from `land-requests/{id}`, which carries its
+     * `stage` and pin (CLIENT-API.md "Request landing from a job").
+     */
     protected function loadApproval(string $id): void
     {
-        $record = $this->fetchApprovals('action-approvals/'.rawurlencode($id));
+        $path = LandRequest::is($this->approvals[$id] ?? null) ? 'land-requests/' : 'action-approvals/';
+        $record = $this->fetchApprovals($path.rawurlencode($id));
         if ($record !== null && is_string($record['id'] ?? null)) {
             $this->approvals[$record['id']] = $record;
         }
@@ -56,13 +62,23 @@ abstract class ApprovalsPage extends DirectorPage
             return;
         }
 
+        // A land requested from a job is confirmed against the pin the owner saw: its revision goes with the
+        // decision, and a 409 means the pin moved. A conversation land keeps the body it always had.
+        $jobLand = LandRequest::is($this->approvals[$id]);
+        $body = ['decision' => $decision];
+        if ($jobLand && is_int($this->approvals[$id]['revision'] ?? null)) {
+            $body['revision'] = $this->approvals[$id]['revision'];
+        }
+
         try {
-            $this->director()->write('action-approvals/'.rawurlencode($id).'/decide', ['decision' => $decision], DirectorClient::newKey());
+            $this->director()->write('action-approvals/'.rawurlencode($id).'/decide', $body, DirectorClient::newKey());
             $this->problem = '';
         } catch (DirectorRefused $refused) {
-            $this->problem = $refused->status === 409
-                ? __('This request was already decided, or it no longer waits on you. It shows its latest state below.')
-                : $refused->explain();
+            $this->problem = match (true) {
+                $refused->status === 409 && $jobLand => __('The lane changed since this was pinned; review the new pin.'),
+                $refused->status === 409 => __('This request was already decided, or it no longer waits on you. It shows its latest state below.'),
+                default => $refused->explain(),
+            };
             if ($refused->status !== 409) {
                 // 401: nothing stays on screen. 403/404: the role or assignment changed; ask again and refresh.
                 $this->refused($refused);
@@ -165,6 +181,19 @@ abstract class ApprovalsPage extends DirectorPage
         $changed = [];
         $rest = [];
         foreach ($changes as $change) {
+            if (is_array($change) && ($change['kind'] ?? null) === 'land_request') {
+                // `land_request.updated` (CLIENT-API.md §8), relayed as a change: {id, job_id, revision, stage, progress}.
+                $id = $change['id'] ?? null;
+                $jobId = $change['job_id'] ?? null;
+                if (is_string($id) && is_string($jobId) && ! $this->holdsLandUpdate($id, $change)
+                    && (isset($this->approvals[$id]) || $this->followsApproval(['id' => $id, 'record' => ['job_id' => $jobId]]))) {
+                    // Held as a job-linked land, so it is read from land-requests/{id}.
+                    $this->approvals[$id] = [...($this->approvals[$id] ?? []), 'id' => $id, 'kind' => 'land', 'job_id' => $jobId];
+                    $changed[$id] = true;
+                }
+
+                continue;
+            }
             if (is_array($change) && ($change['kind'] ?? null) === 'action_approval') {
                 if (is_string($change['id'] ?? null) && $this->followsApproval($change)) {
                     $changed[$change['id']] = true;
@@ -176,8 +205,26 @@ abstract class ApprovalsPage extends DirectorPage
         }
         foreach (array_keys($changed) as $id) {
             $this->loadApproval((string) $id);
+            if (! isset($this->approvals[$id]['status']) && ! isset($this->approvals[$id]['stage'])) {
+                // Not readable: hold nothing rather than an empty request.
+                unset($this->approvals[$id]);
+            }
         }
         parent::applyStream($rest, $runEvents);
+    }
+
+    /**
+     * Whether the held land request already is what a `land_request.updated` event describes: same revision, stage
+     * and progress.
+     *
+     * @param  array<string, mixed>  $update
+     */
+    private function holdsLandUpdate(string $id, array $update): bool
+    {
+        $held = $this->approvals[$id] ?? null;
+
+        return LandRequest::is($held) && is_int($held['revision'] ?? null) && $held['revision'] === ($update['revision'] ?? null)
+            && LandRequest::stage($held) === ($update['stage'] ?? null) && ($held['progress'] ?? null) == ($update['progress'] ?? null);
     }
 
     /**
@@ -191,13 +238,26 @@ abstract class ApprovalsPage extends DirectorPage
     }
 
     /**
+     * Whether an approval waits on the owner: `needs_owner`, or for a land requested from a job, its `waiting_on_owner`
+     * stage.
+     *
+     * @param  array<string, mixed>  $approval
+     */
+    public static function waits(array $approval): bool
+    {
+        return LandRequest::is($approval)
+            ? LandRequest::stage($approval) === 'waiting_on_owner'
+            : ($approval['status'] ?? null) === 'needs_owner';
+    }
+
+    /**
      * The held approvals that wait on the owner, oldest first.
      *
      * @return list<array<string, mixed>>
      */
     public function approvalsWaiting(): array
     {
-        $waiting = array_values(array_filter($this->approvals, fn (array $approval): bool => ($approval['status'] ?? null) === 'needs_owner'));
+        $waiting = array_values(array_filter($this->approvals, fn (array $approval): bool => self::waits($approval)));
         usort($waiting, fn (array $a, array $b): int => strcmp((string) ($a['created_at'] ?? ''), (string) ($b['created_at'] ?? '')));
 
         return $waiting;

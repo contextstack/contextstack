@@ -11,7 +11,7 @@
             @if ($problem !== '')
                 <native:text ref="problem" class="text-sm text-theme-destructive">{{ $problem }}</native:text>
             @endif
-            @include('native.partials.signed-out')
+            @include('native.partials.signed-out', ['screen' => $this])
 
             @if ($issued !== [])
                 <native:text class="text-sm font-bold text-theme-on-surface">{{ $issued['kind'] === 'invite' ? 'Invite for '.$issued['name'] : 'Recovery pairing for '.$issued['name'] }}</native:text>
@@ -51,7 +51,7 @@
                     <native:text class="mt-4 text-sm font-bold text-theme-on-surface">Invites</native:text>
                     @foreach ($invites as $row)
                         @php($inviteId = (string) ($row['id'] ?? ''))
-                        @php($open = in_array($row['status'] ?? '', ['pending', 'open', 'active'], true))
+                        @php($open = $this->action($row, 'revoke'))
                         <native:list-item native:key="invite-{{ $inviteId }}"
                             headline="{{ (string) ($row['display_name'] ?? $members[$row['member_id'] ?? '']['display_name'] ?? ($row['member_id'] ?? $inviteId)) }}"
                             supporting="{{ trim(Members::roleWords((string) ($row['role'] ?? '')).' · '.(string) ($row['status'] ?? '').' · until '.(string) ($row['expires_at'] ?? '—'), ' ·') }}"
@@ -72,44 +72,45 @@
                 <native:text ref="member-name" class="text-xl font-bold text-theme-on-surface">{{ (string) ($member['display_name'] ?? $memberId) }}</native:text>
                 <native:text class="text-sm text-theme-on-surface-variant">{{ Members::summary($member) }} · {{ $memberId }}</native:text>
 
-                <native:outlined-text-input label="Display name" ref="rename-name" native:model.debounce.300ms="renameName" />
-                <native:button label="Rename" variant="secondary" class="w-full" @tap="renameMember('{{ $memberId }}')" />
+                @if (Members::action($member, 'rename'))
+                    <native:outlined-text-input label="Display name" ref="rename-name" native:model.debounce.300ms="renameName" />
+                    <native:button label="Rename" variant="secondary" class="w-full" @tap="renameMember('{{ $memberId }}')" />
+                @endif
 
-                <native:text class="text-sm font-bold text-theme-on-surface">Role</native:text>
-                @foreach ($this->roleChoices() as $role)
-                    <native:list-item native:key="role-{{ $role }}" headline="{{ Members::roleWords($role) }}"
-                        leadingIcon="{{ ($member['role'] ?? '') === $role ? 'checkmark.circle.fill' : 'circle' }}"
-                        @press="changeRole('{{ $memberId }}', '{{ $role }}')" />
-                @endforeach
+                @if (Members::action($member, 'set_role') && $this->roleChoices($memberId) !== [])
+                    <native:text class="text-sm font-bold text-theme-on-surface">Role</native:text>
+                    @foreach ($this->roleChoices($memberId) as $role)
+                        <native:list-item native:key="role-{{ $role }}" headline="{{ Members::roleWords($role) }}"
+                            leadingIcon="{{ ($member['role'] ?? '') === $role ? 'checkmark.circle.fill' : 'circle' }}"
+                            @press="changeRole('{{ $memberId }}', '{{ $role }}')" />
+                    @endforeach
+                @endif
 
-                @if (($member['status'] ?? 'active') === 'disabled')
+                @if (Members::action($member, 'reactivate'))
                     <native:button label="Reactivate" variant="secondary" class="w-full" @tap="reactivateMember('{{ $memberId }}')" />
-                @elseif (($member['status'] ?? 'active') === 'pending')
+                @endif
+                @if (Members::action($member, 'reissue'))
                     <native:button label="Reissue invite" variant="secondary" class="w-full" @tap="reissue('{{ $memberId }}')" />
-                @else
+                @endif
+                @if (Members::action($member, 'disable'))
                     <native:text class="text-xs text-theme-on-surface-variant">Disabling revokes their devices and open invites and ends their streams.</native:text>
                     <native:button label="Disable" variant="destructive" class="w-full" @tap="disableMember('{{ $memberId }}')" />
                 @endif
 
-                @if ($this->can('manage_member_devices'))
+                @if ($this->devicesOf($member) !== [])
                     <native:text class="mt-2 text-sm font-bold text-theme-on-surface">Devices</native:text>
-                    @foreach ($this->devicesOf($member) as $device)
-                        @php($deviceId = (string) ($device['id'] ?? ''))
-                        @if ($deviceId === $thisDevice)
-                            <native:list-item native:key="device-{{ $deviceId }}" headline="{{ (string) ($device['name'] ?? $deviceId) }}" supporting="This device" leadingIcon="ipad" />
-                        @elseif (! empty($device['revoked_at']))
-                            <native:list-item native:key="device-{{ $deviceId }}" headline="{{ (string) ($device['name'] ?? $deviceId) }}" supporting="Revoked" leadingIcon="xmark.circle" />
-                        @else
-                            <native:list-item native:key="device-{{ $deviceId }}" headline="{{ (string) ($device['name'] ?? $deviceId) }}" supporting="Paired"
-                                leadingIcon="laptopcomputer.and.iphone"
-                                :trailing-actions="[['method' => 'revokeDevice(\''.$deviceId.'\')', 'label' => 'Revoke', 'icon' => 'trash', 'role' => 'destructive']]" />
-                        @endif
-                    @endforeach
-                    @if (($member['status'] ?? 'active') === 'active')
-                        <native:outlined-text-input label="Recovery device name" placeholder="ipad" ref="recovery-name"
-                            native:model.debounce.300ms="recoveryName" autocapitalize="none" />
-                        <native:button label="Get a recovery pairing code" variant="secondary" class="w-full" @tap="recoveryPairing('{{ $memberId }}')" />
-                    @endif
+                @endif
+                @foreach ($this->devicesOf($member) as $device)
+                    @php($deviceId = (string) ($device['id'] ?? ''))
+                    <native:list-item native:key="device-{{ $deviceId }}" headline="{{ (string) ($device['name'] ?? $deviceId) }}"
+                        supporting="{{ $deviceId === $thisDevice ? 'This device' : (! empty($device['revoked_at']) ? 'Revoked' : 'Paired') }}"
+                        leadingIcon="{{ $deviceId === $thisDevice ? 'ipad' : (! empty($device['revoked_at']) ? 'xmark.circle' : 'laptopcomputer.and.iphone') }}"
+                        :trailing-actions="Members::action($device, 'revoke') ? [['method' => 'revokeDevice(\''.$deviceId.'\')', 'label' => 'Revoke', 'icon' => 'trash', 'role' => 'destructive']] : []" />
+                @endforeach
+                @if (Members::action($member, 'recovery_codes'))
+                    <native:outlined-text-input label="Recovery device name" placeholder="ipad" ref="recovery-name"
+                        native:model.debounce.300ms="recoveryName" autocapitalize="none" />
+                    <native:button label="Get a recovery pairing code" variant="secondary" class="w-full" @tap="recoveryPairing('{{ $memberId }}')" />
                 @endif
             </native:column>
         @else

@@ -1,6 +1,6 @@
 # 0022 — Embed a loopback web UI in the Director with one-time browser pairing
 
-Status: Accepted
+Status: Superseded by 0023
 Date: 2026-11-11
 
 ## Context

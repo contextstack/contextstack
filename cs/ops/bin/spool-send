@@ -21,7 +21,9 @@ POST api/v1/nodes/me/envelopes {envelope, row_line} (row_line: the entry's own, 
 events tick writes, else the state ledger's line for the envelope's transcript, which must hash to
 row_sha256); PUT objects/<sha256> for every file the director lists missing, from the run dir; POST
 again. Only an `acked` answer naming the same envelope_sha256 writes outbox/acked/<entry>.ack.json and
-moves the entry to outbox/acked/. Unreachable, `missing` after upload, or `rejected` leave the entry.
+moves the entry to outbox/acked/. A refusal, conflict, or mismatched ack leaves the entry in place and records its reason
+under outbox/rejected/; the entry is resent at most hourly, and each resend is judged afresh.
+Transport failures and `missing` after upload leave the entry pending.
 Under protocol 2 a run's live events (<run>/events.jsonl, _node_events) are flushed before its envelope.
 A run_finalized envelope of a Director job carries `job_id` (additive; the run's stimulus names its job).
 policy `retention`: "keep" (default) or "prune_acked": after an ack with restored true, the run's
@@ -32,6 +34,7 @@ Exit 0 {"ok": true, receiver, sent, acked_before, failed: [{event_id, error}], p
 oldest_age_s, bytes, pruned}; exit 2 a malformed policy. SPOOL_SEND_CRASH_AFTER=copy is TEST-ONLY
 fault injection: os._exit(137) after the first envelope's files are copied, before any ack.
 """
+import fcntl
 import hashlib
 import json
 import os
@@ -42,11 +45,16 @@ from pathlib import Path
 
 from _estate_io import write_atomic
 from _harvest_git import host_git
+from _job_reason import clip
 
 from _director_client import Client, DirectorUnreachable, receiver_config
 from _roots import RootsError, ledger_path, outbox_dir, roots, workspace_dir
 
 CRASH_AFTER = os.environ.get("SPOOL_SEND_CRASH_AFTER", "")
+
+
+class EnvelopeRejected(ValueError):
+    pass
 
 
 def emit(value, code):
@@ -177,8 +185,21 @@ def director_job(state, run):
     return job if job and "/" not in job and (Path(state) / "jobs" / job / "job.json").is_file() else None
 
 
+def envelope_call(client, method, path, **kwargs):
+    try:
+        return client.call(method, path, **kwargs)
+    except DirectorUnreachable as error:
+        answer = error.answer if isinstance(error.answer, dict) else {}
+        # Authentication, installation and protocol failures affect the receiver.
+        # These codes on the envelope and object endpoints are entry refusals.
+        if (error.status == 413 or (error.status, answer.get("code")) in
+                ((404, "not_found"), (422, "invalid_request"), (403, "not_this_node"))):
+            raise EnvelopeRejected(answer.get("detail") or str(error)) from error
+        raise
+
+
 def send_director(entry, runs, client):
-    """One entry to the director; returns the ack, or raises (the entry then stays for the next pass)."""
+    """One entry to the director. Return its ack or raise a delivery error."""
     envelope = json.loads(entry.read_text(encoding="utf-8"))
     line = row_line_for(envelope, envelope.pop("row_line", None))
     run = runs / str(envelope.get("run_id") or "")
@@ -193,7 +214,7 @@ def send_director(entry, runs, client):
     if client.protocol >= 2 and envelope.get("run_id") and (run / "events.jsonl").is_file():
         from _node_events import send as send_events  # protocol 2: the run's live events first, then its result
         send_events(client, runs.parent, run)
-    answer = client.call("POST", "envelopes", body)
+    answer = envelope_call(client, "POST", "envelopes", body=body)
     if answer.get("status") == "missing":
         by_sha = {f["sha256"]: f["path"] for f in envelope.get("files") or []}
         for sha in answer.get("missing") or []:
@@ -203,13 +224,20 @@ def send_director(entry, runs, client):
             data = (run / path).read_bytes()
             if hashlib.sha256(data).hexdigest() != sha:
                 raise ValueError("%s: %s sha256 differs from the envelope" % (envelope["event_id"], path))
-            client.call("PUT", "objects/" + sha, raw=data)
-        answer = client.call("POST", "envelopes", body)
-    ack = answer.get("ack") or {}
-    if answer.get("status") != "acked" or ack.get("envelope_sha256") != envelope["envelope_sha256"] \
-            or ack.get("event_id") != envelope["event_id"]:
-        raise ValueError("%s: director answered %s %s" % (envelope["event_id"], answer.get("status"),
+            envelope_call(client, "PUT", "objects/" + sha, raw=data)
+        answer = envelope_call(client, "POST", "envelopes", body=body)
+    status = answer.get("status")
+    if status == "rejected":
+        raise EnvelopeRejected(answer.get("error") or "envelope refused")
+    if status == "conflict":
+        raise EnvelopeRejected("conflict: " + (answer.get("error") or "event already acknowledged with another hash"))
+    if status != "acked":
+        raise ValueError("%s: director answered %s %s" % (envelope["event_id"], status,
                                                            answer.get("error") or answer.get("missing") or ""))
+    ack = answer.get("ack")
+    if (not isinstance(ack, dict) or ack.get("envelope_sha256") != envelope["envelope_sha256"]
+            or ack.get("event_id") != envelope["event_id"]):
+        raise EnvelopeRejected("ack mismatch: event ID or envelope hash differs")
     acked = entry.parent / "acked"
     acked.mkdir(exist_ok=True)
     write_atomic(acked / (entry.stem + ".ack.json"), (json.dumps(ack, sort_keys=True) + "\n").encode("utf-8"))
@@ -249,21 +277,48 @@ def main_director(state, receiver, outbox):
         client = Client(receiver)
     except ValueError as error:
         emit({"ok": False, "error": str(error)}, 2)
-    sent, failed, pruned = 0, [], 0
+    outbox.mkdir(parents=True, exist_ok=True)
+    with (outbox / ".send.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            emit({"ok": True, "skip": "sending", **outbox_stats(outbox)}, 0)
+        deliver_director(state, receiver, outbox, client)
+
+
+REJECTED_RESEND_S = 3600
+
+
+def deliver_director(state, receiver, outbox, client):
+    sent, failed, rejected, pruned = 0, [], [], 0
     entries = sorted(outbox.glob("*.json"), key=lambda entry: (entry.name.startswith("job_"), entry.name))
     for entry in entries:
+        reason_path = outbox / "rejected" / (entry.stem + ".reason.json")
+        # The contract keeps a rejected entry and judges a later resend afresh (NODE-PROTOCOL): resend it,
+        # but at most once per REJECTED_RESEND_S, so a lasting refusal is not retried on every tick.
+        try:
+            if time.time() - reason_path.stat().st_mtime < REJECTED_RESEND_S:
+                continue
+        except FileNotFoundError:
+            pass
         try:
             envelope, ack = send_director(entry, state["state"] / "runs", client)
             sent += 1
             if receiver["retention"] == "prune_acked" and prune_acked(envelope, ack, outbox):
                 pruned += 1
+        except EnvelopeRejected as error:
+            event = json.loads(entry.read_text(encoding="utf-8")).get("event_id") or entry.stem
+            record = {"event_id": event, "error": clip(error)}
+            write_atomic(reason_path, json.dumps(record) + "\n")
+            rejected.append(record)
+            failed.append({**record, "error": "director answered rejected: " + record["error"]})
         except DirectorUnreachable as error:
             failed.append({"event_id": entry.stem, "error": str(error)})
             break  # the director is not answering: the rest wait for the next pass, in order
         except (OSError, ValueError, KeyError) as error:
             failed.append({"event_id": entry.stem, "error": "%s: %s" % (type(error).__name__, error)})
     emit({"ok": True, "receiver": receiver["url"], "node": receiver["node"], "sent": sent, "failed": failed,
-          "pruned": pruned, **outbox_stats(outbox)}, 0)
+          "rejected": rejected, "pruned": pruned, **outbox_stats(outbox)}, 0)
 
 
 def main():

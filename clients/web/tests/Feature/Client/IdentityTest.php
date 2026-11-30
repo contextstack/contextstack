@@ -10,15 +10,37 @@ use Livewire\Livewire;
 
 beforeEach(fn () => connectClientWeb());
 
-it('treats a me without capabilities as a Director from before teams: everything shows as before', function () {
+it('grants nothing to a me without capabilities, and says once that the Director is too old', function () {
     meOnDirector(['credential_id' => 'cred_local', 'owner' => true]);
+    Http::fake([director('intents?*') => Http::response(['intents' => [], 'jobs' => []])]);
+    fakeDirectorBackground();
 
     $identity = app(Identity::class);
-
-    expect($identity->legacy())->toBeTrue()
-        ->and($identity->can('manage_members'))->toBeTrue()
-        ->and($identity->can('start_work'))->toBeTrue()
+    expect($identity->tooOld())->toBeTrue()
+        ->and($identity->can('manage_members'))->toBeFalse()
+        ->and($identity->can('start_work'))->toBeFalse()
         ->and($identity->role())->toBeNull();
+
+    $page = $this->get(route('intents.index'))->assertOk()
+        ->assertSee('data-test="director-too-old"', false)
+        ->assertDontSee('New task');
+    expect(substr_count($page->getContent(), 'This Director is too old for this app. Update it.'))->toBe(1);
+});
+
+it('shows no too-old line when me could not be read at all, and no capability-gated control either', function () {
+    meOnDirector(['unreachable']);
+    Http::fake([director('intents?*') => Http::response(['intents' => [], 'jobs' => []])]);
+    fakeDirectorBackground();
+
+    expect(app(Identity::class)->tooOld())->toBeFalse()->and(app(Identity::class)->can('start_work'))->toBeFalse();
+    $this->get(route('intents.index'))->assertOk()->assertDontSee('data-test="director-too-old"', false)->assertDontSee('New task');
+});
+
+it('shows no too-old line for a Director that advertises capabilities', function () {
+    Http::fake([director('intents?*') => Http::response(['intents' => [], 'jobs' => []])]);
+    fakeDirectorBackground();
+
+    $this->get(route('intents.index'))->assertOk()->assertDontSee('data-test="director-too-old"', false)->assertSee('New task');
 });
 
 it('answers capabilities from the Director, not from the role name', function () {
@@ -82,7 +104,7 @@ it('joins with an invite code and keeps the token like a pairing, never showing 
     unlink(config('client.local_credential'));
     meOnDirector(meAs('member', 'mem_alex', 'Alex'));
     Http::fake([
-        'http://other.test/api/v1/invites/accept' => Http::response(['credential_id' => 'cred_new', 'name' => 'office-mac', 'token' => 'csd_invited_token',
+        'http://other.test/api/v1/invites/accept' => Http::response(['credential_id' => 'cred_new', 'name' => 'office-mac', 'token' => 'csd_invited_token', 'installation' => 'inst_fixture',
             'member' => ['id' => 'mem_alex', 'display_name' => 'Alex'], 'role' => 'member'], 201),
     ]);
     fakeDirectorBackground();
@@ -101,13 +123,35 @@ it('joins with an invite code and keeps the token like a pairing, never showing 
     Http::assertSent(fn (Request $request) => $request->url() === 'http://other.test/api/v1/invites/accept'
         && $request->data() === ['code' => 'csi_abc', 'name' => 'office-mac'] && ! $request->hasHeader('Authorization'));
     $connection = app(ConnectionStore::class)->resolve();
-    expect($connection->token)->toBe('csd_invited_token')->and($connection->credentialId)->toBe('cred_new');
+    expect($connection->token)->toBe('csd_invited_token')->and($connection->credentialId)->toBe('cred_new')
+        ->and(json_decode((string) file_get_contents((string) config('client.settings_path')), true))
+        ->toMatchArray(['installation' => 'inst_fixture']);
 });
+
+it('refuses a pairing or invite answer that names no installation, and saves nothing', function (string $path, string $method) {
+    unlink(config('client.local_credential'));
+    Http::fake(['http://other.test/api/v1/'.$path => Http::response(['credential_id' => 'cred_new', 'name' => 'mac', 'token' => 'csd_no_installation',
+        'member' => [], 'role' => 'member'], $path === 'pair' ? 200 : 201)]);
+    fakeDirectorBackground();
+
+    $page = Livewire::test('pages::client.connect')->set('url', 'http://other.test')
+        ->set($method === 'pair' ? 'code' : 'inviteCode', 'ABCDE-FGHIJ');
+    if ($method === 'acceptInvite') {
+        $page->set('inviteDevice', 'mac');
+    }
+    $page->call($method)->assertDontSee('csd_no_installation');
+
+    $settings = (string) config('client.settings_path');
+    expect(is_file($settings) ? (string) file_get_contents($settings) : '')->not->toContain('csd_no_installation');
+})->with([
+    'pair' => ['pair', 'pair'],
+    'invite' => ['invites/accept', 'acceptInvite'],
+]);
 
 it('takes the Director URL and code from a pasted invite link', function () {
     meOnDirector(meAs('viewer'));
     Http::fake([
-        'http://invited.test:8780/api/v1/invites/accept' => Http::response(['credential_id' => 'cred_new', 'name' => 'mac', 'token' => 'csd_t', 'member' => [], 'role' => 'viewer'], 201),
+        'http://invited.test:8780/api/v1/invites/accept' => Http::response(['credential_id' => 'cred_new', 'name' => 'mac', 'token' => 'csd_t', 'installation' => 'inst_fixture', 'member' => [], 'role' => 'viewer'], 201),
     ]);
     fakeDirectorBackground();
 
@@ -172,7 +216,7 @@ it('asks an unreachable Director who this device is once per request, however ma
     Http::fake([director('intents?*') => Http::response(['intents' => [], 'jobs' => []])]);
     fakeDirectorBackground();
 
-    $this->get(route('intents.index'))->assertOk()->assertSee('New task');
+    $this->get(route('intents.index'))->assertOk();
 
     expect(Http::recorded(fn (Request $request) => str_ends_with($request->url(), '/me')))->toHaveCount(1);
 });

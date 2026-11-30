@@ -180,7 +180,8 @@ def write_machine(home, client_url, node_url):
     config = root / "config"
     (config / "policy").mkdir(parents=True)
     (root / "state/director").mkdir(parents=True)
-    (config / "install.json").write_text(json.dumps({"director": client_url, "node": "n1"}) + "\n")
+    (config / "install.json").write_text(json.dumps({"director": client_url, "node": "n1",
+        "serve_director_rs": True, "director_rs_listen": [client_url.split("://", 1)[1]]}) + "\n")
     (config / "policy/spool.json").write_text(json.dumps({"receiver": {
         "kind": "director", "url": node_url, "node": "n1", "token_env": "CONTEXTSTACK_NODE_TOKEN",
         "installation": "inst-land", "protocol": 2}}) + "\n")
@@ -276,28 +277,36 @@ def call_land_id(call):
 def check_mcp():
     sys.path.insert(0, str(KIT / "scripts"))
     import cs_mcp
-    from unittest.mock import patch
     schema = next(tool for tool in cs_mcp.TOOLS if tool[0] == "land_task")
     expect("job_id" in schema[2] and "job_id" not in schema[3], "MCP land_task job_id is optional", schema[3])
-    captured = {}
 
-    class FakeLand:  # land_task runs `cs land` with Popen (so a timeout can stop it gracefully); record its argv
-        def __init__(self, argv, **_kwargs):
-            captured["argv"] = list(argv)
-            self.pid, self.returncode = 0, 2
+    class Director:
+        def __init__(self):
+            self.calls = []
 
-        def communicate(self, timeout=None):
-            return '{"status": "refused", "reason": "stub"}\n', ""
+        def get(self, path, *, timeout):
+            self.calls.append(("GET", path))
+            return {"jobs": [
+                job("job_open", "run_open", "demo", "fix", "running", "2026-11-03"),
+                job("job_new", "run_new", "demo", "fix", "done", "2026-11-02"),
+                job("job_old", "run_old", "demo", "fix", "done", "2026-11-01"),
+            ]}
 
-    tools = cs_mcp.Tools(None, "n1")
-    with patch.object(cs_mcp.subprocess, "Popen", FakeLand), patch.object(cs_mcp.agents, "kit_dir", return_value=KIT):
-        out = tools.land_task("demo", "fix", job_id="job_abc")
-    argv = captured.get("argv") or []
-    expect(out.get("exit") == 2 and "--job" in argv and argv[argv.index("--job") + 1] == "job_abc",
-           "land_task passes --job JOB_ID", argv)
-    with patch.object(cs_mcp.subprocess, "Popen", FakeLand), patch.object(cs_mcp.agents, "kit_dir", return_value=KIT):
-        tools.land_task("demo", "fix")
-    expect("--job" not in (captured.get("argv") or []), "land_task omits --job when no job is given", captured.get("argv"))
+        def post(self, path, body, *, timeout):
+            self.calls.append(("POST", path, body))
+            return {"id": "act_record", "stage": "pinning", "revision": 1}
+
+    director = Director()
+    tools = cs_mcp.Tools(director, "n1")
+    out = tools.land_task("demo", "fix", job_id="job_old")
+    expect(out == {"land_request_id": "act_record", "stage": "pinning", "revision": 1}
+           and director.calls == [("POST", "jobs/job_old/land", {"requested_by": "lead"})],
+           "Explicit job_id files a land request without a lookup", (out, director.calls))
+    director.calls.clear()
+    tools.land_task("demo", "fix")
+    expect(director.calls == [("GET", "intents?lanes=1&order=latest_job&node=n1"),
+                             ("POST", "jobs/job_new/land", {"requested_by": "lead"})],
+           "Omitted job_id looks up the newest finished job", director.calls)
     try:
         tools.land_task("demo", "fix", job_id="not a job")
         expect(False, "land_task refuses a malformed job_id")

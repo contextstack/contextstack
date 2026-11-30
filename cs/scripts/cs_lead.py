@@ -44,8 +44,12 @@ def bundle_dir() -> Path:
     return kit_root() / "lead"
 
 
+def sessions_dir(root: Path) -> Path:
+    return root / "state" / "lead-sessions"
+
+
 def session_dir(root: Path, conversation_id: str) -> Path:
-    return root / "state" / "lead-sessions" / conversation_id
+    return sessions_dir(root) / conversation_id
 
 
 def session_credential_path(root: Path, conversation_id: str) -> Path:
@@ -57,7 +61,7 @@ def save_session_meta(root: Path, record: dict) -> None:
     if not cid:
         return
     path = session_dir(root, cid) / "meta.json"
-    payload = {k: record[k] for k in ("director", "node", "model", "title", "conversation_id") if record.get(k)}
+    payload = {k: record[k] for k in ("director", "installation", "node", "model", "title", "conversation_id") if record.get(k)}
     write_atomic(path, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode(), 0o600)
 
 
@@ -149,16 +153,21 @@ def write_atomic(path: Path, data: bytes, mode: int = 0o600) -> None:
 class OwnerClient:
     """Small Client API client for the local owner credential."""
 
-    def __init__(self, url: str, credential_file: Path):
+    def __init__(self, url: str, credential_file: Path | None = None, *, token=None):
         import urllib.error
         import urllib.request
+        from cs_pair import director_opener
 
         self.base = url.rstrip("/") + "/api/v1/client/"
         self.credential_file = credential_file
+        self._token = token
+        self._opener = director_opener(url)
         self._request = urllib.request
         self._error = urllib.error
 
     def token(self) -> str:
+        if self._token is not None:
+            return self._token
         try:
             return self.credential_file.read_text(encoding="utf-8").strip()
         except OSError as e:
@@ -176,7 +185,7 @@ class OwnerClient:
             headers["Idempotency-Key"] = key or str(uuid.uuid4())
         req = self._request.Request(self.base + path, data=data, method=method, headers=headers)
         try:
-            with self._request.urlopen(req, timeout=timeout) as answer:
+            with self._opener.open(req, timeout=timeout) as answer:
                 text = answer.read()
                 try:
                     doc = json.loads(text or b"{}")
@@ -203,6 +212,16 @@ class OwnerClient:
                 raise LeadError("PUT objects/%s: HTTP %s %s" % (digest[:12], status, detail))
             listed.append({"path": path, "sha256": digest, "mode": 0o644})
         return listed
+
+
+def configured_owner(root, url, explicit=None, **paths):
+    from cs_pair import _origin, client_token
+
+    try:
+        url = _origin(url, "--director")
+        return OwnerClient(url, token=client_token(root, url, explicit, **paths))
+    except (OSError, ValueError) as error:
+        raise LeadError(str(error)) from None
 
 
 def resolve_node(cs_mod, explicit: str | None, owner: OwnerClient) -> str:
@@ -293,24 +312,6 @@ def welcome(owner, record, save, say, timeout):
         time.sleep(min(3, max(0, deadline - time.monotonic())))
 
 
-def open_conversation(cs, record, args, say):
-    import cs_ui
-    try:
-        url = cs_ui.issue_url(cs)
-    except Exception as error:
-        say("Talk to your lead with cs ui: open Hosted lead and send a message.")
-        if getattr(args, "verbose", False):
-            say(str(error))
-        return
-    url += "&conversation=" + quote(record["conversation_id"], safe="")
-    if sys.stdin.isatty() and not getattr(args, "no_open", False) and not getattr(args, "json", False):
-        say("Opening your conversation…")
-        if cs_ui.open_browser(url, cs.PLATFORM):
-            return
-    say(url)
-    say("Open this link and send a message to talk to your lead.")
-
-
 def create(args, cs_mod) -> int:
     import fcntl
     root = Path(args.config_root) if getattr(args, "config_root", None) else cs_mod.ROOT
@@ -336,10 +337,7 @@ def _create(args, cs_mod, root):
         director = (cs_mod.director_data() or {}).get("url")
     if not director:
         raise LeadError("no Director URL; install with cs init")
-    cred = Path(args.credential_file) if args.credential_file else root / "state/director/local-credential"
-    if not cred.is_file():
-        raise LeadError("owner credential missing; install with cs init or pass --credential-file")
-    owner = OwnerClient(director, cred)
+    owner = configured_owner(root, director, args.credential_file)
     meta_path = root / "config/hosted-lead.json"
     record = cs_mod.read_json(meta_path, {}) or {}
     if record and record.get("director") != director:
@@ -370,7 +368,10 @@ def _create(args, cs_mod, root):
     if not NAME.fullmatch(cred_name):
         raise LeadError("credential name %r is invalid" % cred_name)
     if not record:
+        from cs_director import probe
+
         record = {"director": director, "node": resolve_node(cs_mod, args.node, owner), "model": model,
+                  "installation": probe(director).get("installation"),
                   "title": (getattr(args, "title", None) or "Hosted lead").strip() or "Hosted lead",
                   "create_key": "lead-create-" + uuid.uuid4().hex}
         if not keep_primary:
@@ -431,13 +432,13 @@ def _create(args, cs_mod, root):
     else:
         if getattr(args, "verbose", False):
             print(json.dumps(record, indent=2, sort_keys=True))
-        open_conversation(cs_mod, record, args, say)
+        say("To talk to your lead, open %s in the ContextStack desktop app. To pair another device: cs pair <name>"
+            % (record.get("title") or "its conversation"))
     return 0
 
 
 def add_create_flags(parser):
     parser.add_argument("--new", action="store_true", help="create a separate lead conversation")
-    parser.add_argument("--no-open", action="store_true", help="print the conversation link without opening a browser")
     parser.add_argument("--json", action="store_true", help="print the setup record as JSON")
     parser.add_argument("--verbose", action="store_true", help="include setup IDs and details")
     parser.add_argument("--welcome-timeout", type=float, default=180, help="seconds to wait for the welcome (default: 180)")

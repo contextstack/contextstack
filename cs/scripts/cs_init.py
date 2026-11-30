@@ -37,13 +37,14 @@ FIRST_JOB = "cs-init-first-job"
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")  # director-rs node names
 PROVIDERS = ("anthropic", "openai", "groq", "together", "lambda", "openrouter", "gemini")  # csgateway credentials
 LABELS = {"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini", "cursor-agent": "Cursor",
-          "opencode": "OpenCode", "pi": "Pi", "goose": "Goose", "grok": "Grok"}
-LOGINS = {"claude": [], "codex": ["login"], "cursor-agent": ["login"], "gemini": []}
+          "agy": "Antigravity", "opencode": "OpenCode", "pi": "Pi", "goose": "Goose", "grok": "Grok"}
+LOGINS = {"claude": [], "codex": ["login"], "cursor-agent": ["login"], "gemini": [], "agy": []}
 REPLY = "hello from ContextStack"
 
 
 def sign_in_command(name):
-    return {"claude": "claude, then /login", "gemini": "gemini, then sign in", "pi": "pi"}.get(name, name + " login")
+    return {"claude": "claude, then /login", "gemini": "gemini, then sign in",
+            "agy": "agy, then sign in", "pi": "pi"}.get(name, name + " login")
 
 
 class Init:
@@ -103,16 +104,17 @@ class Init:
     def cancel_job(self, job, reason="cs init first job timed out"):
         import urllib.request
         import uuid
+        from cs_pair import client_token, director_opener
         try:
-            token = (self.data / "local-credential").read_text().strip()
-        except OSError:
-            raise self.cs.Stop("cs init: cannot read the owner credential to cancel job %s; check cs doctor" % job)
+            token = client_token(self.root, self.url, config=self.config)
+        except (OSError, ValueError) as error:
+            raise self.cs.Stop(str(error)) from None
         request = urllib.request.Request(self.url + "/api/v1/client/jobs/" + job + "/cancel",
             data=json.dumps({"reason": reason}).encode(),
             headers={"Authorization": "Bearer " + token, "Content-Type": "application/json",
                      "Idempotency-Key": str(uuid.uuid4())}, method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with director_opener(self.url).open(request, timeout=30) as response:
                 response.read()
         except OSError:
             raise self.cs.Stop("could not cancel job %s; retry after checking cs jobs" % job)
@@ -218,6 +220,8 @@ class Init:
             self.say("In Claude Code, type /login. Exit Claude Code when you have finished.")
         elif name == "gemini":
             self.say("Sign in in Gemini, then exit when you have finished.")
+        elif name == "agy":
+            self.say("Sign in when Antigravity prompts you, then exit.")
         env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY")}
         env["PATH"] = self.agent_path()
         try:
@@ -233,6 +237,8 @@ class Init:
         else:
             status = {True: "signed in", False: "not signed in", None: "sign-in status unknown"}[agent["signed_in"]]
             self.say("Found %s — %s" % (label, status))
+            if agent["name"] == "gemini":
+                self.say("Gemini Code Assist for individuals requires Antigravity. Run agy to sign in.")
 
     def write_agent_capabilities(self, found):
         self.config.mkdir(parents=True, exist_ok=True)
@@ -575,24 +581,10 @@ class Init:
                 self.say("Next: run cs doctor, then cs init --first-job.")
             self.detail("next: cs status · cs jobs · cs doctor")
             return
-        import cs_ui
-        from urllib.parse import quote
-        url = self.url.rstrip("/") + "/ui/"
         try:
             self.prepare_welcome()
         except Exception as error:
             self.say("Welcome: %s. Run cs init again to retry." % error)
-        try:
-            url = cs_ui.issue_url(self.cs)
-            welcome = self.marker_data().get("welcome") or {}
-            if welcome.get("conversation"):
-                url += "&conversation=" + quote(welcome["conversation"], safe="")
-            opened = False
-            if not (self.args.yes or self.args.no_open or not sys.stdin.isatty()):
-                opened = cs_ui.open_browser(url, self.cs.PLATFORM)
-        except Exception as error:
-            self.say("Open ContextStack: %s (%s)" % (self.url.rstrip("/") + "/ui/", error))
-            return
         rec = self.nr.load_record()
         if rec.get("serve_client_web"):
             self.say("Also available: client-web at http://" + rec["serve_client_web"])
@@ -600,9 +592,9 @@ class Init:
         self.detail("Director API: " + self.url)
         self.detail("Owner credential: " + str(self.data / "local-credential"))
         self.say("ContextStack is ready.")
-        self.say("Opened your first conversation in the browser." if opened else
-                 "Open your first conversation: %s (works once, expires in 5 minutes)" % url)
-        self.say("Later: cs ui opens it again · cs lead create sets up the hosted lead · cs doctor checks for problems")
+        self.say("Open the ContextStack desktop app. On this Mac it connects by itself; to pair another device, "
+                 "run: cs pair <name>")
+        self.say("Later: cs lead create sets up the hosted lead · cs doctor checks for problems")
 
     def prepare_welcome(self):
         import urllib.request
@@ -614,13 +606,18 @@ class Init:
         welcome = marker.get("welcome") or {"key": str(uuid.uuid4())}
         if not marker.get("welcome"):
             self.write_marker({**marker, "welcome": welcome})
-        credential = (self.data / "local-credential").read_text().strip()
+        from cs_pair import client_token, director_opener
+        try:
+            credential = client_token(self.root, self.url, config=self.config)
+        except (OSError, ValueError) as error:
+            raise self.cs.Stop(str(error)) from None
+        opener = director_opener(self.url)
 
         def post(path, data, key):
             req = urllib.request.Request(self.url + "/api/v1/client/" + path,
                 data=json.dumps(data).encode(), headers={"Authorization": "Bearer " + credential,
                 "Content-Type": "application/json", "Idempotency-Key": key}, method="POST")
-            with urllib.request.urlopen(req, timeout=30) as response:
+            with opener.open(req, timeout=30) as response:
                 return json.load(response)
 
         if not welcome.get("conversation"):
@@ -643,7 +640,7 @@ class Init:
         while True:
             req = urllib.request.Request(self.url + "/api/v1/client/" + path + "/thread",
                 headers={"Authorization": "Bearer " + credential})
-            with urllib.request.urlopen(req, timeout=30) as response:
+            with opener.open(req, timeout=30) as response:
                 thread = json.load(response)
             turn = next((t for t in thread["turns"] if t["turn_id"] == welcome["turn_id"]), {})
             state = turn.get("state")

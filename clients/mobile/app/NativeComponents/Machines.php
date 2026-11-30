@@ -107,7 +107,7 @@ class Machines extends DirectorScreen
         foreach (Json::records(Json::record($node['status'] ?? null)['provider_limits'] ?? null) as $row) {
             $template = Json::string($row['template'] ?? null);
             $resets = Json::string($row['resets_at'] ?? null);
-            if ($template === '' || ($resets !== '' && strtotime($resets) !== false && strtotime($resets) <= time())) {
+            if ($template === '' || ($resets !== '' && strtotime($resets) !== false && strtotime($resets) <= now()->getTimestamp())) {
                 continue;
             }
             $limited[] = $template;

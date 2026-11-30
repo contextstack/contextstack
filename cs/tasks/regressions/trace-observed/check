@@ -32,7 +32,7 @@ class Director:
     def call(self, method, path, body):
         assert method == "POST" and path.endswith("/events") and body["job_id"] == "job-observed"
         self.events.extend(body["events"])
-        return {"confirmed": self.events[-1]["seq"]}
+        return {"confirmed": max((event["seq"] for event in self.events), default=0)}
 
 
 def write_executable(path, script):

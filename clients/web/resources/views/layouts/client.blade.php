@@ -119,6 +119,14 @@
                         </x-slot>
                     </flux:callout>
                 </div>
+                {{-- A `me` without capabilities: the Director predates this app, so no capability-gated control shows. --}}
+                @if ($identity->tooOld())
+                    <div class="shrink-0 px-4 pt-4 md:px-8" data-test="director-too-old">
+                        <flux:callout variant="warning" icon="exclamation-triangle">
+                            <flux:callout.text>{{ __('This Director is too old for this app. Update it.') }}</flux:callout.text>
+                        </flux:callout>
+                    </div>
+                @endif
                 <div class="min-h-0 flex-1 overflow-y-auto px-4 py-6 md:px-8 has-[[data-full-bleed]]:overflow-hidden has-[[data-full-bleed]]:p-0">
                     @if (! $identity->unauthenticated() || request()->routeIs('connect'))
                         {{ $slot }}

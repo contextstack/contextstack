@@ -41,31 +41,33 @@ it('shows project creation only to owners and admins', function (string $role, b
     $shown ? $page->assertSee('New project') : $page->assertDontSee('New project');
 })->with([['owner', true], ['admin', true], ['member', false], ['viewer', false]]);
 
-it('shows the decide controls on an action approval only to the owner or the admin it is assigned to', function (string $role, string $assignee, bool $shown) {
+it('shows the decide controls on an action approval only when its actions.decide says so, whatever the role', function (string $role, ?bool $decide, bool $shown) {
     meOnDirector(meAs($role));
-    Http::fake([director('action-approvals') => Http::response(['action_approvals' => [[
-        'id' => 'apr_1', 'job_id' => 'job_1', 'status' => 'needs_owner', 'argv' => ['git', 'push'], 'assignee_member_id' => $assignee,
-        'created_at' => '2026-11-27T10:00:00Z', 'revision' => 3,
-    ]]])]);
+    $approval = ['id' => 'apr_1', 'job_id' => 'job_1', 'status' => 'needs_owner', 'argv' => ['git', 'push'], 'assignee_member_id' => 'mem_me',
+        'created_at' => '2026-11-27T10:00:00Z', 'revision' => 3];
+    if ($decide !== null) {
+        $approval['actions'] = ['decide' => $decide, 'answer' => $decide, 'clear' => false];
+    }
+    Http::fake([director('action-approvals') => Http::response(['action_approvals' => [$approval]])]);
     fakeDirectorBackground();
 
     $page = Livewire::test('pages::client.approvals');
     $shown ? $page->assertSeeHtml('data-test="approve-action"') : $page->assertDontSeeHtml('data-test="approve-action"');
 })->with([
-    'owner takes over' => ['owner', 'mem_other', true],
-    'assigned admin' => ['admin', 'mem_me', true],
-    'another admin\'s' => ['admin', 'mem_other', false],
-    'member' => ['member', 'mem_me', false],
-    'viewer' => ['viewer', 'mem_me', false],
+    'owner told yes' => ['owner', true, true],
+    'member told yes' => ['member', true, true],
+    'owner told no' => ['owner', false, false],
+    'owner without actions' => ['owner', null, false],
+    'assigned admin without actions' => ['admin', null, false],
 ]);
 
-it('keeps every control for a Director from before teams', function () {
+it('shows no decide controls on an approval that carries no actions', function () {
     Http::fake([director('action-approvals') => Http::response(['action_approvals' => [[
         'id' => 'apr_1', 'job_id' => 'job_1', 'status' => 'needs_owner', 'argv' => ['git', 'push'], 'created_at' => '2026-11-27T10:00:00Z', 'revision' => 3,
     ]]])]);
     fakeDirectorBackground();
 
-    Livewire::test('pages::client.approvals')->assertSeeHtml('data-test="approve-action"');
+    Livewire::test('pages::client.approvals')->assertDontSeeHtml('data-test="approve-action"');
 });
 
 it('shows source budgets read-only to an admin and writable to an owner', function (string $role, bool $writes) {
@@ -77,10 +79,10 @@ it('shows source budgets read-only to an admin and writable to an owner', functi
     $writes ? $page->assertSeeHtml('data-test="set-source"') : $page->assertDontSeeHtml('data-test="set-source"');
 })->with([['owner', true], ['admin', false]]);
 
-it('hands a schedule to another member with a keyed PATCH, for an owner or admin', function () {
+it('hands a schedule to another member with a keyed PATCH when its actions.reassign is true', function () {
     meOnDirector(meAs('admin'));
     $schedule = ['schedule_key' => 'laptop/nightly', 'node' => 'laptop', 'schedule_id' => 'nightly', 'enabled' => true, 'cron' => '0 2 * * *', 'timezone' => 'UTC',
-        'responsible_member_id' => 'mem_sam', 'removed_at' => null, 'revision' => 7];
+        'responsible_member_id' => 'mem_sam', 'removed_at' => null, 'actions' => ['reassign' => true], 'revision' => 7];
     Http::fake([
         director('schedules/laptop/nightly') => Http::response(['schedule' => [...$schedule, 'responsible_member_id' => 'mem_kim', 'revision' => 8], 'firings' => [], 'changes' => []]),
         director('schedules') => Http::response(['schedules' => [$schedule]]),
@@ -102,16 +104,33 @@ it('hands a schedule to another member with a keyed PATCH, for an owner or admin
         && $request->data() === ['responsible_member_id' => 'mem_kim'] && $request->hasHeader('Idempotency-Key'));
 });
 
-it('shows schedules to a member without reassignment', function () {
-    meOnDirector(meAs('member'));
-    Http::fake([director('schedules') => Http::response(['schedules' => [['schedule_key' => 'laptop/nightly', 'node' => 'laptop', 'schedule_id' => 'nightly',
-        'enabled' => true, 'cron' => '0 2 * * *', 'responsible_member_id' => 'mem_me', 'revision' => 7]]])]);
+it('offers reassignment only on a schedule whose actions.reassign is true, whatever the role', function (string $role, ?array $actions, bool $shown) {
+    meOnDirector(meAs($role));
+    $schedule = ['schedule_key' => 'laptop/nightly', 'node' => 'laptop', 'schedule_id' => 'nightly',
+        'enabled' => true, 'cron' => '0 2 * * *', 'responsible_member_id' => 'mem_me', 'revision' => 7];
+    if ($actions !== null) {
+        $schedule['actions'] = $actions;
+    }
+    Http::fake([
+        director('schedules') => Http::response(['schedules' => [$schedule]]),
+        director('members') => Http::response(['members' => [['id' => 'mem_kim', 'display_name' => 'Kim', 'role' => 'member', 'status' => 'active']]]),
+    ]);
     fakeDirectorBackground();
 
-    Livewire::test('pages::client.schedules')->assertSee('you')->assertDontSeeHtml('data-test="schedule-reassign"');
+    $page = Livewire::test('pages::client.schedules')->assertSee('you');
+    $shown ? $page->assertSeeHtml('data-test="schedule-reassign"') : $page->assertDontSeeHtml('data-test="schedule-reassign"');
 
-    Http::assertNotSent(fn (Request $request) => $request->url() === director('members'));
-});
+    if (! $shown) {
+        $page->set('assign.laptop/nightly', 'mem_kim')->call('reassign', 'laptop/nightly');
+        Http::assertNotSent(fn (Request $request) => $request->url() === director('members'));
+        Http::assertNotSent(fn (Request $request) => $request->method() === 'PATCH');
+    }
+})->with([
+    'member without actions' => ['member', null, false],
+    'owner without actions' => ['owner', null, false],
+    'owner told no' => ['owner', ['reassign' => false], false],
+    'member told yes' => ['member', ['reassign' => true], true],
+]);
 
 it('saves the owner\'s peer-message allowlist as one full list, each direction separate, and turns it off with an empty list', function () {
     meOnDirector(meAs('owner'));

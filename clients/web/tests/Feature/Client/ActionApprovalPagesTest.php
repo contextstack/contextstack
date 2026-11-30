@@ -7,7 +7,7 @@ use Livewire\Livewire;
 beforeEach(fn () => connectClientWeb());
 
 /**
- * An action approval as the Director shows it (CLIENT-API.md "Action approvals").
+ * An action approval as the Director shows it (CLIENT-API.md "Action approvals"), with the `actions` it sends an owner.
  *
  * @return array<string, mixed>
  */
@@ -19,6 +19,7 @@ function approvalRecord(array $over = []): array
         'reason' => 'Push the lane branch for review.', 'requesting_model' => 'codex',
         'reviewer_model' => 'local-coder', 'verdict' => 'no_go', 'review_reason' => 'Pushing leaves the machine.',
         'created_at' => '2026-11-21T10:00:00Z', 'outcome' => ['status' => 'waiting_on_owner'],
+        'actions' => ['decide' => true, 'answer' => true, 'clear' => false],
     ], ...$over];
 }
 
@@ -49,6 +50,19 @@ it('shows what waits on the owner with the exact command, both reasons and the v
         ->assertSeeInOrder(['Waiting on you', "git push origin 'lane/fix it'", 'network', 'Push the lane branch for review.', 'codex', 'no-go', 'Pushing leaves the machine.', 'local-coder', 'Approve', 'Deny'])
         ->assertSeeInOrder(['Recent', 'Approved by the reviewer', 'It ran and succeeded.']);
 });
+
+it('offers no Approve or Deny on a waiting approval whose record carries no actions', function (array $record) {
+    Http::fake([director('action-approvals') => Http::response(['action_approvals' => [$record]])]);
+
+    Livewire::test('pages::client.approvals')
+        ->assertSee("git push origin 'lane/fix it'")
+        ->assertDontSee('Approve')
+        ->assertDontSee('Deny');
+})->with([
+    'no actions' => [array_diff_key(approvalRecord(), ['actions' => true])],
+    'decide false' => [approvalRecord(['actions' => ['decide' => false, 'answer' => false, 'clear' => false]])],
+    'decide missing' => [approvalRecord(['actions' => ['answer' => true]])],
+]);
 
 it('shows an approval that expired when its job ended as finished, not waiting', function () {
     Http::fake([director('action-approvals') => Http::response(['action_approvals' => [

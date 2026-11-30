@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
@@ -16,6 +17,8 @@ OPS = HERE.parents[2] / 'ops/bin'
 sys.path[:0] = [str(HERE.parent / '_lib'), str(OPS)]
 from hermetic_env import hermetic_env
 from scratch import scratch_dir
+import _estate_io
+import _job_identity
 
 
 class TickTests(unittest.TestCase):
@@ -39,7 +42,10 @@ class TickTests(unittest.TestCase):
     def patch(self, name, **kw):
         return self.stack.enter_context(patch.object(self.m, name, **kw))
 
-    def rows(self, rows):
+    def rows(self, rows, *, add_boot_id=True):
+        for row in rows:
+            if add_boot_id and row.get("pid_identity") is not None:
+                row.setdefault("pid_boot_id", _estate_io.worker_boot_id())
         self.m.Q.write_text(''.join(json.dumps(r)+'\n' for r in rows))
 
     def policy(self, raw):
@@ -106,10 +112,11 @@ class TickTests(unittest.TestCase):
 
     def test_queue_suppresses_closed_live_and_busy_resource_jobs_and_recovers_orphans_once(self):
         self.rows([{'id':'closed','state':'pending'}, {'id':'closed','state':'done'},
-                   {'id':'live','state':'running','pid':22,'resource':'busy'},
+                   {'id':'live','state':'running','pid':22,'pid_identity': 100,'resource':'busy'},
                    {'id':'live','state':'pending'}, {'id':'blocked','state':'pending','resource':'busy'},
                    {'id':'dead','state':'running','pid':0}, {'id':'ready','state':'pending'}])
-        self.patch('pid_live', side_effect=lambda pid: pid==22)
+        self.stack.enter_context(patch.object(_estate_io, 'pid_live', side_effect=lambda pid: pid == 22))
+        self.stack.enter_context(patch.object(_job_identity, '_pid_identity', return_value=100))
         self.patch('runner_count', return_value=0)
         self.assertEqual([r['id'] for r in self.m.jobs()], ['ready'])
         self.assertEqual(self.m.occupied(), 1)
@@ -117,6 +124,96 @@ class TickTests(unittest.TestCase):
         self.assertEqual(self.m.recover_orphaned_jobs(), [])
         self.assertEqual(json.loads(self.m.Q.read_text().splitlines()[-1])['stop'], self.m.ORPHANED_RUNNING_STOP)
         self.assertEqual(self.m.admit([{'id':'a'}])['id'], 'a')
+
+    def test_worker_pid_reuse_closes_job_without_readmitting_it(self):
+        self.stack.enter_context(patch.object(_estate_io, "worker_boot_id", return_value="this-boot"))
+        self.stack.enter_context(patch.object(_estate_io.platform, "system", return_value="Linux"))
+        self.rows([
+            {'id': 'live', 'state': 'running', 'pid': 22, 'pid_identity': 100},
+            {'id': 'reused', 'state': 'pending'},
+            {'id': 'reused', 'state': 'running', 'pid': 22, 'pid_identity': 50},
+            {'id': 'rebooted', 'state': 'running', 'pid': 22, 'pid_identity': 100,
+             'pid_boot_id': 'previous-boot'},
+            {'id': 'legacy', 'state': 'running', 'pid': 22},
+        ])
+        self.stack.enter_context(patch.object(_estate_io, "pid_live", return_value=True))
+        self.stack.enter_context(patch.object(_job_identity, "_pid_identity", return_value=100))
+        with patch.object(sys, "path", [str(OPS.parents[1] / "scripts"), *sys.path]):
+            import _node_layout
+        state = self.root / "state"
+        state.mkdir()
+        (state / "dispatch.jsonl").write_bytes(self.m.Q.read_bytes())
+        with patch.object(_node_layout, "ROOT", self.root):
+            # A worker recorded before identities existed counts while its PID is alive, so an install
+            # never switches releases under a job started by the previous release.
+            self.assertEqual(sorted(row["id"] for row in _node_layout.active_jobs()), ["legacy", "live"])
+        self.patch('runner_count', return_value=0)
+        self.assertEqual(self.m.occupied(), 2)
+        self.assertEqual(self.m.jobs(), [])
+        orphaned = ['reused', 'rebooted']
+        self.assertEqual(self.m.recover_orphaned_jobs(), orphaned)
+        self.assertEqual(self.m.recover_orphaned_jobs(), [])
+        self.assertEqual(self.m.jobs(), [])
+        terminals = [json.loads(line) for line in self.m.Q.read_text().splitlines()[-len(orphaned):]]
+        self.assertEqual([(row['id'], row['error']['class']) for row in terminals],
+                         [(jid, 'node_restart') for jid in orphaned])
+
+    def test_workers_remain_live_during_upgrade_or_probe_refusal(self):
+        self.patch('runner_count', return_value=0)
+        with patch.object(sys, "path", [str(OPS.parents[1] / "scripts"), *sys.path]):
+            import _node_layout
+        state = self.root / "state"
+        state.mkdir()
+        for boot_id, refusal in [(None, None), ("this-boot", _job_identity.ProbeRefused("denied"))]:
+            with (self.subTest(boot_id=boot_id),
+                  patch.object(_estate_io.platform, "system", return_value="Linux"),
+                  patch.object(_estate_io, "worker_boot_id", return_value="this-boot"),
+                  patch.object(_estate_io, "pid_live", return_value=True),
+                  patch.object(_job_identity, "_pid_identity", return_value=100, side_effect=refusal),
+                  patch.object(_node_layout, "ROOT", self.root)):
+                self.rows([
+                    {'id': 'live', 'state': 'running', 'pid': 22, 'pid_identity': 100,
+                     'resource': 'busy'},
+                    {'id': 'live', 'state': 'pending'},
+                    {'id': 'blocked', 'state': 'pending', 'resource': 'busy'},
+                ], add_boot_id=boot_id is not None)
+                (state / "dispatch.jsonl").write_text(self.m.Q.read_text().splitlines()[0] + "\n")
+                self.assertEqual([row["id"] for row in _node_layout.active_jobs()], ["live"])
+                self.assertEqual(self.m.occupied(), 1)
+                self.assertEqual(self.m.jobs(), [])
+                self.assertEqual(self.m.recover_orphaned_jobs(), [])
+
+    def test_tick_reports_permanent_spool_refusals_once_across_reports(self):
+        rejected = {'event_id': 'job_terminal:j', 'error': 'unknown job'}
+        response = {'ok': True, 'pending': 1, 'failed': [rejected], 'rejected': [rejected]}
+        run = Mock(side_effect=[
+            subprocess.CompletedProcess([], 0, json.dumps(response), ''),
+            subprocess.CompletedProcess([], 0, '{"ok": true, "pending": 1, "failed": []}', ''),
+        ])
+        self.m.spool_pass(run=run)
+        self.m.spool_pass(run=run)
+        with patch('sys.stdout', new_callable=io.StringIO) as output:
+            self.m.emit({'launched': 'first'}, [])
+            self.m.emit({'launched': 'second'}, [])
+        first, second = map(json.loads, output.getvalue().splitlines())
+        self.assertEqual(first['spool']['rejected'], [rejected])
+        self.assertEqual(first['spool']['failed'], [])
+        self.assertNotIn('rejected', second['spool'])
+
+    def test_recovery_publishes_the_terminal_outcome_already_in_the_outbox(self):
+        self.m.NODE = True
+        outbox = self.root / 'outbox'
+        self.patch('outbox_dir', return_value=outbox)
+        self.rows([{'id': 'j', 'director_job': 'j', 'state': 'running', 'pid': 0}])
+        done = {'id': 'j', 'director_job': 'j', 'state': 'done', 'run_id': 'r'}
+        with patch.object(self.m, 'append_jsonl', side_effect=OSError('interrupted shelf write')):
+            with self.assertRaises(OSError):
+                self.m.append_q(done)
+        event = json.loads((outbox / 'job_j.json').read_text())
+        self.assertEqual(json.loads(event['row_line']), done)
+        self.assertEqual(self.m.recover_orphaned_jobs(), ['j'])
+        self.assertEqual(self.m.recover_orphaned_jobs(), [])
+        self.assertEqual(json.loads(self.m.Q.read_text().splitlines()[-1]), done)
 
     def test_child_environment_filters_mutation_and_binds_schedule_and_aliases(self):
         self.rows([{'id':'j','slot':'slot','schedule_date':'date','schedule_timezone':'UTC'}])
@@ -202,6 +299,104 @@ class TickTests(unittest.TestCase):
         row=json.loads(self.m.Q.read_text().splitlines()[-1])
         self.assertEqual(row['state'],'error')
         self.assertEqual(row['task'],'t')
+
+    def test_node_tick_fills_two_free_seats_without_running_jobs_inline(self):
+        self.prepare_main()
+        self.m.NODE = True
+        self.rows([{'id': 'long', 'state': 'running', 'pid': os.getpid(),
+                    'pid_identity': _job_identity._pid_identity(os.getpid())},
+                   *({'id': jid, 'state': 'pending', 'spec': 's.yaml'}
+                     for jid in ('next', 'also', 'waiting'))])
+        self.m.launch_worker = launch = Mock(return_value=os.getpid())
+        with patch.object(self.m, 'run_spec', side_effect=AssertionError('ran inline')):
+            self.m.main(background=True)
+        self.assertEqual([call.args[0]['id'] for call in launch.call_args_list],
+                         ['next', 'also'])
+
+    def test_worker_processes_fill_capacity_and_install_drains_every_job(self):
+        with patch.object(sys, 'path', [str(HERE.parent / 'spool-delivery'),
+                                        str(OPS.parents[1] / 'scripts'), *sys.path]):
+            import _node_layout
+            import _tick_estate as estate
+
+        code = estate.build(self.root / 'code')
+        state = self.root / 'state'
+        state.mkdir(mode=0o700)
+        spec = estate.spec(code, 'shared')
+        runner = code / 'ops/bin/run-api'
+        runner.write_text("""#!/usr/bin/env python3
+import os
+import time
+from pathlib import Path
+from _estate_io import append_jsonl
+
+state = Path(os.environ['CS_STATE_ROOT'])
+job = os.environ['CS_JOB_ID']
+run = state / 'runs' / job
+run.mkdir(parents=True)
+(run / '.dispatch-job').write_text(job)
+deadline = time.monotonic() + 30
+while not (state / (job + '.finish')).exists() and time.monotonic() < deadline:
+    time.sleep(.02)
+append_jsonl(state / 'ledger.jsonl', {'spec': 'shared', 'trial': 1, 'verdict': 'pass',
+                                     'transcript': 'ledger/runs/' + job},
+             sort_keys=False, compact=False, sync=False, encoding='utf-8')
+""")
+        shelf = state / 'dispatch.jsonl'
+        env = estate.git_env(code, CS_STATE_ROOT=str(state), CS_NODE_MAX_JOBS='3')
+
+        def tick():
+            result = subprocess.run([sys.executable, str(code / 'ops/bin/tick'), '--dispatch'],
+                                    env=env, cwd=code, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        def append(job, status='pending'):
+            with shelf.open('a') as stream:
+                stream.write(json.dumps({'id': job, 'state': status, 'spec': spec}) + '\n')
+
+        def await_file(path):
+            deadline = time.monotonic() + 5
+            while not path.exists():
+                self.assertLess(time.monotonic(), deadline, str(path))
+                time.sleep(.02)
+
+        jobs = ('long', 'next', 'also')
+        self.addCleanup(lambda: [(state / (job + '.finish')).touch() for job in jobs])
+        append('long')
+        tick()
+        await_file(state / 'runs/long/.dispatch-job')
+        for job in ('next', 'also', 'waiting'):
+            append(job)
+        tick()
+        for job in jobs:
+            await_file(state / 'runs' / job / '.dispatch-job')
+        rows = list(map(json.loads, shelf.read_text().splitlines()))
+        running = [row for row in rows if row.get('state') == 'running']
+        self.assertEqual([row['id'] for row in running], list(jobs))
+        self.assertEqual(len({row['pid'] for row in running}), 3)
+        append('waiting', 'cancelled')
+
+        real_sleep = time.sleep
+        finished = []
+
+        def finish_one(_):
+            active = {row['id'] for row in _node_layout.active_jobs()}
+            self.assertEqual(active, set(jobs) - set(finished))
+            job = jobs[len(finished)]
+            (state / (job + '.finish')).touch()
+            deadline = time.monotonic() + 5
+            while job in {row['id'] for row in _node_layout.active_jobs()}:
+                self.assertLess(time.monotonic(), deadline, job)
+                real_sleep(.02)
+            finished.append(job)
+
+        with patch.object(_node_layout, 'ROOT', self.root), patch.object(time, 'sleep', finish_one):
+            with _node_layout.restart_window(True, {'wait': 20}):
+                self.assertEqual(finished, list(jobs))
+        terminals = [row for row in map(json.loads, shelf.read_text().splitlines())
+                     if row.get('state') == 'done']
+        self.assertEqual([(row['id'], row['run_id']) for row in terminals],
+                         [(job, job) for job in jobs], shelf.read_text())
 
     def test_main_completion_writes_terminal_result_and_probe_failure_exits_zero(self):
         self.prepare_main()
@@ -401,6 +596,30 @@ class TickTests(unittest.TestCase):
         self.assertIn('child detail',log.read_text())
         self.m.TRIAL_STDERR[:]=['']
         self.assertEqual(self.m.no_row_reason(9),'exit 9, no stderr')
+
+    def test_background_worker_redacts_stdout_and_stderr_before_logging(self):
+        processes = []
+        popen = subprocess.Popen
+
+        def spawn(argv, **kwargs):
+            if argv[2] == "--worker":
+                argv = [sys.executable, "-c",
+                        "import sys; print('EXAMPLE_API_KEY=fixture-secret'); "
+                        "print('Authorization: Bearer fixture-token', file=sys.stderr); "
+                        "print('-----BEGIN PRIVATE KEY-----\\nfixture-key-body\\n-----END PRIVATE KEY-----')"]
+            child = popen(argv, **kwargs)
+            processes.append(child)
+            return child
+
+        with patch.object(self.m.subprocess, "Popen", side_effect=spawn):
+            pid = self.m.launch_worker({"id": "queue", "director_job": "job"}, None)
+        self.assertEqual(pid, processes[1].pid)
+        for child in reversed(processes):
+            self.assertEqual(child.wait(timeout=10), 0)
+        log = (self.root / "jobs/job/node.log").read_text()
+        self.assertIn("EXAMPLE_API_KEY=<redacted>", log)
+        self.assertIn("Authorization: Bearer <redacted>", log)
+        self.assertNotIn("fixture-", log)
 
     def test_refresh_preflights_scheduled_setup_and_returns_updated_head(self):
         call=self.patch('call_op',return_value={'setup':'prepared','head':'new'})

@@ -21,6 +21,7 @@ HERE = Path(__file__).resolve().parent
 CS = HERE.parents[2]
 sys.path.insert(0, str(HERE.parent / "_lib"))
 from hermetic_env import hermetic_env
+from http_fixture import read_request_body
 
 ACCESS = "fixture-access"
 SECRET = b"fixture-s3-secret"
@@ -91,6 +92,7 @@ class FakeS3(BaseHTTPRequestHandler):
         self.respond(200)
 
     def do_DELETE(self):
+        read_request_body(self)
         if not self.verify(b""):
             return self.respond(403)
         key = unquote(self.path.removeprefix("/fixture-bucket/"))

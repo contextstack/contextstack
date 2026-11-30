@@ -18,6 +18,7 @@ use std::net::IpAddr;
 pub const PAIRING_TTL_SECONDS: i64 = 600;
 /// Failed code exchanges after which every outstanding code is voided.
 const PAIRING_MAX_FAILURES: i64 = 5;
+const PENDING_NODE_TOKEN_TTL_SECONDS: i64 = 24 * 60 * 60;
 
 /// What a client credential is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,8 +27,6 @@ pub enum Kind {
     Local,
     /// A paired device acting for its member.
     Device,
-    /// A loopback browser session.
-    Browser { session_id: String },
     /// A hosted lead bound to one conversation and its estate node.
     Lead,
 }
@@ -35,9 +34,9 @@ pub enum Kind {
 /// An authenticated client.
 #[derive(Debug, Clone)]
 pub struct Client {
-    /// The actor recorded on writes. Bootstrap browser sessions retain the legacy local actor.
+    /// The actor recorded on writes.
     pub id: String,
-    /// The credential kind and, for browsers, the session ID.
+    /// The credential kind.
     pub kind: Kind,
     pub member: Member,
     /// The conversation a lead can read; absent for other credential kinds.
@@ -208,6 +207,7 @@ pub fn bearer(header: Option<&str>) -> Option<&str> {
 }
 
 /// The live client credential a token names, noting its use.
+#[cfg(test)]
 pub fn client(store: &Store, token: &str) -> Result<Option<Client>, String> {
     authenticate(store, token, true)
 }
@@ -217,6 +217,40 @@ pub fn authenticate(
     token: &str,
     note_usage: bool,
 ) -> Result<Option<Client>, String> {
+    authenticate_from_peer(
+        store,
+        token,
+        std::net::Ipv4Addr::LOCALHOST.into(),
+        note_usage,
+    )
+    .map_err(|error| match error {
+        ClientAuthError::Store(detail) => detail,
+        ClientAuthError::LocalCredentialRequiresLoopback => LOCAL_CREDENTIAL_DETAIL.into(),
+    })
+}
+
+pub const LOCAL_CREDENTIAL_DETAIL: &str =
+    "local owner credentials are accepted only on this machine";
+
+pub enum ClientAuthError {
+    Store(String),
+    LocalCredentialRequiresLoopback,
+}
+
+pub fn client_from_peer(
+    store: &Store,
+    token: &str,
+    peer: IpAddr,
+) -> Result<Option<Client>, ClientAuthError> {
+    authenticate_from_peer(store, token, peer, true)
+}
+
+pub fn authenticate_from_peer(
+    store: &Store,
+    token: &str,
+    peer: IpAddr,
+    note_usage: bool,
+) -> Result<Option<Client>, ClientAuthError> {
     let db = store.db();
     let found = db
         .query_row(
@@ -227,18 +261,23 @@ pub fn authenticate(
                      r.get::<_, Option<String>>(4)?, r.get::<_, String>(5)?)),
         )
         .optional()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ClientAuthError::Store(e.to_string()))?;
     let Some((id, kind, conversation_id, intent_id, node, member_id)) = found else {
         return Ok(None);
     };
     let kind = match kind.as_str() {
-        "local" if member_id == db.scope().member_id => Kind::Local,
+        "local" if member_id == db.scope().member_id => {
+            if !peer.to_canonical().is_loopback() {
+                return Err(ClientAuthError::LocalCredentialRequiresLoopback);
+            }
+            Kind::Local
+        }
         "device" => Kind::Device,
         "lead" if conversation_id.is_some() && node.is_some() => Kind::Lead,
         _ => return Ok(None),
     };
     let Some(member) = Member::load(&db, member_id)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| ClientAuthError::Store(e.to_string()))?
         .filter(Member::can_authenticate)
     else {
         return Ok(None);
@@ -249,7 +288,7 @@ pub fn authenticate(
              AND revoked_at IS NULL",
             params![now_utc(), id],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ClientAuthError::Store(e.to_string()))?;
     }
     Ok(Some(Client {
         id,
@@ -335,14 +374,35 @@ pub struct NodePrincipal {
 }
 
 /// The live node a token names, recording that it was heard from.
+#[cfg(test)]
 pub fn node(store: &Store, token: &str) -> Result<Option<NodePrincipal>, String> {
+    authenticate_node(store, token, true)
+}
+
+pub fn authenticate_node(
+    store: &Store,
+    token: &str,
+    note_seen: bool,
+) -> Result<Option<NodePrincipal>, String> {
     let db = store.db();
+    let hash = sha256_hex(token.as_bytes());
+    let sql = if note_seen {
+        "UPDATE nodes SET last_seen_at = ?2, token_hash = ?1,
+            pending_token_hash = CASE WHEN pending_token_hash <> ?1 AND pending_token_expires_at > ?2 THEN pending_token_hash END,
+            pending_token_expires_at = CASE WHEN pending_token_hash <> ?1 AND pending_token_expires_at > ?2 THEN pending_token_expires_at END
+         WHERE +org_id = :org_id AND revoked_at IS NULL
+           AND (token_hash = ?1 OR (pending_token_hash = ?1 AND pending_token_expires_at > ?2))
+         RETURNING id, name, COALESCE(registered_by, :member_id)"
+    } else {
+        "SELECT id, name, COALESCE(registered_by, :member_id) FROM nodes
+         WHERE +org_id = :org_id AND revoked_at IS NULL
+           AND (token_hash = ?1 OR (pending_token_hash = ?1 AND pending_token_expires_at > ?2))"
+    };
+    let now = now_utc();
     let found: Option<(i64, String, String)> = db
-        .query_row(
-            "SELECT id, name, COALESCE(registered_by, :member_id) FROM nodes WHERE +org_id = :org_id AND token_hash = ?1 AND revoked_at IS NULL",
-            params![sha256_hex(token.as_bytes())],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
+        .query_row(sql, params![hash, now], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()
         .map_err(|e| e.to_string())?;
     let Some((id, name, member_id)) = found else {
@@ -351,11 +411,6 @@ pub fn node(store: &Store, token: &str) -> Result<Option<NodePrincipal>, String>
     let Some(registered_by) = Member::load(&db, member_id).map_err(|e| e.to_string())? else {
         return Ok(None);
     };
-    db.execute(
-        "UPDATE nodes SET last_seen_at = ?1 WHERE +org_id = :org_id AND (id = ?2)",
-        params![now_utc(), id],
-    )
-    .map_err(|e| e.to_string())?;
     Ok(Some(NodePrincipal {
         id,
         name,
@@ -383,6 +438,34 @@ pub fn register_node(store: &Store, name: &str) -> Result<String, String> {
     crate::store::touch(&store.db(), crate::store::Record::Node, name)
         .map_err(|e| e.to_string())?;
     Ok(token)
+}
+
+/// Stage a replacement or install it immediately, superseding any pending token.
+pub fn rotate_node(store: &Store, name: &str, immediate: bool) -> Result<Option<String>, String> {
+    let token = util::secret("csn_")?;
+    let mut db = store.db();
+    let tx = crate::store::write_tx(&mut db).map_err(|e| e.to_string())?;
+    let changed = tx
+        .execute(
+            "UPDATE nodes SET
+                token_hash = CASE WHEN ?3 THEN ?1 ELSE token_hash END,
+                pending_token_hash = CASE WHEN NOT ?3 THEN ?1 END,
+                pending_token_expires_at = CASE WHEN NOT ?3 THEN ?4 END
+             WHERE +org_id = :org_id AND (name = ?2 AND revoked_at IS NULL)",
+            params![
+                sha256_hex(token.as_bytes()),
+                name,
+                immediate,
+                util::utc_in(PENDING_NODE_TOKEN_TTL_SECONDS)
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    crate::store::touch(&tx, crate::store::Record::Node, name).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(Some(token))
 }
 
 /// Revoke a node's token. Its jobs and runs stay on record.
@@ -488,9 +571,16 @@ pub fn credentials_for(
             },
         )
         .map_err(|e| e.to_string())?;
-    let credentials = rows
+    let mut credentials = rows
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|e| e.to_string())?;
+    if let Some(client) = client {
+        for row in &mut credentials {
+            let id = row["id"].as_str().unwrap_or_default();
+            row["actions"] =
+                serde_json::json!({"revoke": crate::members::can_revoke(&db, client, id)});
+        }
+    }
     let mut stmt = db
         .prepare(
             "SELECT name, issued_by, created_at, expires_at, used_at, credential_id,p.member_id
@@ -712,6 +802,51 @@ mod tests {
     type Res = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
+    fn rotating_node_replaces_token_and_preserves_identity() -> Res {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(&tmp.path().join("data"))?;
+        let old = register_node(&store, "estate")?;
+        let before = node(&store, &old)?.ok_or("original node authenticated")?;
+        let new = rotate_node(&store, "estate", false)?.ok_or("live node rotated")?;
+        assert!(node(&store, &old)?.is_some());
+        let after = node(&store, &new)?.ok_or("rotated node authenticated")?;
+        assert!(node(&store, &old)?.is_none());
+        assert_eq!(before.id, after.id);
+        assert_eq!(before.name, after.name);
+        revoke_node(&store, "estate")?;
+        assert!(rotate_node(&store, "estate", false)?.is_none());
+        assert!(rotate_node(&store, "missing", false)?.is_none());
+        assert!(register_node(&store, "estate").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unused_node_replacement_expires_without_retiring_active_token() -> Res {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(&tmp.path().join("data"))?;
+        let active = register_node(&store, "estate")?;
+        let earliest_expiry = util::utc_in(24 * 60 * 60);
+        let pending = rotate_node(&store, "estate", false)?.ok_or("live node rotated")?;
+        let latest_expiry = util::utc_in(24 * 60 * 60);
+        let db = store.db();
+        let expires_at: String = db.query_row(
+            "SELECT pending_token_expires_at FROM nodes WHERE name = 'estate'",
+            params![],
+            |row| row.get(0),
+        )?;
+        assert!((earliest_expiry..=latest_expiry).contains(&expires_at));
+        db.execute(
+            "UPDATE nodes SET pending_token_expires_at = ?1 WHERE name = 'estate'",
+            params![now_utc()],
+        )?;
+        drop(db);
+        assert!(node(&store, &pending)?.is_none());
+        assert!(node(&store, &active)?.is_some());
+        assert!(node(&store, &pending)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn lead_binding_is_validated_persistent_and_revocable() -> Res {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path().join("data");
@@ -784,6 +919,36 @@ mod tests {
                 params![kind, sha256_hex(kind.as_bytes())],
             )?;
             assert!(client(&store, kind)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_credential_requires_loopback_peer() -> Res {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(&tmp.path().join("data"))?;
+        let token = "csl_test_fixture";
+        let db = store.db();
+        insert_credential(&db, &db.scope().member_id, "local", "test", token)?;
+        drop(db);
+        for ip in ["127.0.0.2", "::1", "::ffff:127.0.0.1"] {
+            assert!(matches!(
+                client_from_peer(&store, token, ip.parse()?),
+                Ok(Some(_))
+            ));
+        }
+        // Tailscale (CGNAT and ULA) and documentation peers, built from parts so no concrete private address
+        // appears in the source the public export scans.
+        let peers: [std::net::IpAddr; 3] = [
+            std::net::Ipv4Addr::new(100, 64, 0, 1).into(),
+            std::net::Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1).into(),
+            std::net::Ipv4Addr::new(192, 0, 2, 20).into(),
+        ];
+        for ip in peers {
+            assert!(matches!(
+                client_from_peer(&store, token, ip),
+                Err(ClientAuthError::LocalCredentialRequiresLoopback)
+            ));
         }
         Ok(())
     }
