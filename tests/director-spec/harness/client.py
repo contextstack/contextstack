@@ -49,8 +49,8 @@ class Client:
     def submit(self, node, /, key=None, **over):
         return self.call("POST", "intents", body=self.intent(node, **over), key=key or new_key("intent"))
 
-    def stream(self):
-        return Stream(self.target.url, self.token)
+    def stream(self, *, last_event_id=None, query=""):
+        return Stream(self.target.url, self.token, query=query, last_event_id=last_event_id)
 
     def stream_for(self, conversation):
         """GET events?conversation=ID: only that conversation's changes and live events."""
@@ -60,11 +60,13 @@ class Client:
 class Stream:
     """GET events, read frame by frame."""
 
-    def __init__(self, base, token, timeout=10, query=""):
+    def __init__(self, base, token, timeout=10, query="", last_event_id=None):
         url = urllib.parse.urlsplit(base)
         self.conn = http.client.HTTPConnection(url.hostname, url.port, timeout=timeout)
-        self.conn.request("GET", CLIENT + "events" + query, headers={"Authorization": "Bearer " + token,
-                                                             "Accept": "text/event-stream"})
+        headers = {"Authorization": "Bearer " + token, "Accept": "text/event-stream"}
+        if last_event_id is not None:
+            headers["Last-Event-ID"] = str(last_event_id)
+        self.conn.request("GET", CLIENT + "events" + query, headers=headers)
         self.response = self.conn.getresponse()
         self.status = self.response.status
         self.headers = {k.lower(): v for k, v in self.response.getheaders()}

@@ -169,11 +169,14 @@ fn route<'a>(method: &str, path: &[&'a str]) -> Option<Operation<'a>> {
             | ["projects", _, "backlog" | "decision_log", _]
             | ["jobs" | "runs", _, "files", _, ..],
         ) => Operation(ReadWork, None),
-        ("POST", ["intents" | "conversations"]) | ("PUT", ["objects", _]) => {
-            Operation(StartWork, None)
-        }
         // The local-owner note handler checks idempotency before looking up the conversation.
-        ("POST", ["conversations", _, "notes"]) => Operation(StartWork, None),
+        (
+            "POST",
+            ["intents" | "conversations"]
+            | ["conversations", _, "notes"]
+            | ["land-requests", _, "send-back"],
+        )
+        | ("PUT", ["objects", _]) => Operation(StartWork, None),
         ("GET" | "POST", ["conversations", id, "peer-messages"]) => {
             Operation(StartWork, Some((Conversation, id)))
         }
@@ -189,7 +192,9 @@ fn route<'a>(method: &str, path: &[&'a str]) -> Option<Operation<'a>> {
         ) => Operation(StartWork, Some((Conversation, id))),
         ("GET", ["conversations", id, "smoke"]) => Operation(ReadWork, Some((Conversation, id))),
         ("POST", ["jobs", id, "land"]) => Operation(Land, Some((Job, id))),
-        ("GET", ["land-requests", _]) => Operation(Land, None),
+        ("GET", ["land-requests", _]) | ("POST", ["land-requests", _, "retry"]) => {
+            Operation(Land, None)
+        }
         ("POST", ["jobs", id, "cancel"]) => Operation(ControlWork, Some((Job, id))),
         ("PUT", ["intents", id, "owner-messages", _, "mark"]) => {
             Operation(ControlWork, Some((Intent, id)))
@@ -314,6 +319,32 @@ fn scoped(
         responsible(db, kind, id)?
     };
     Ok(member.is_some_and(|member| allows(client, cap, Target::Member(org, &member))))
+}
+
+pub(crate) fn land_action_allowed(
+    db: &ScopedConnection,
+    client: &Client,
+    row: &Value,
+    cap: Capability,
+) -> rusqlite::Result<bool> {
+    let Some(job) = row["job_id"].as_str() else {
+        return Ok(false);
+    };
+    let id = row["id"].as_str().unwrap_or_default();
+    if !crate::lead_land::standalone_visible(db, client, id)? {
+        return Ok(false);
+    }
+    if cap == Land {
+        return Ok(scoped(db, client, Operation(Land, Some((Job, job))))?
+            && (client.kind != Kind::Lead || crate::lead::may_control(db, client, Job, job)?));
+    }
+    let Some(intent) = crate::lead_land::job_intent(db, job)? else {
+        return Ok(false);
+    };
+    Ok(
+        scoped(db, client, Operation(StartWork, Some((Intent, &intent))))?
+            && (client.kind != Kind::Lead || crate::lead::may_control_intent(db, client, &intent)?),
+    )
 }
 
 #[allow(clippy::result_large_err)]
@@ -567,8 +598,24 @@ fn authorize(
     let Some(mut operation) = route(&call.method, parts) else {
         return Err(crate::server::unknown_route());
     };
+    if let ("GET", ["land-requests", id]) | ("POST", ["land-requests", id, "retry" | "send-back"]) =
+        (call.method.as_str(), parts)
+        && !crate::lead_land::standalone_visible(db, client, id).map_err(|e| internal(&e))?
+    {
+        return Err(crate::client_api::not_found());
+    }
     if let Some(no) = crate::lead::guard(db, call, client, parts) {
         return Err(no);
+    }
+    if let ("POST", ["land-requests", id, "retry" | "send-back"]) = (call.method.as_str(), parts) {
+        let row = crate::lead_land::standalone_record(db, id)
+            .map_err(|e| internal(&e))?
+            .ok_or_else(crate::client_api::not_found)?;
+        return if land_action_allowed(db, client, &row, operation.0).map_err(|e| internal(&e))? {
+            Ok(())
+        } else {
+            Err(denied())
+        };
     }
     let approval = operation.0 == ApproveAction;
     if approval && call.method == "GET" && client.kind == Kind::Lead {

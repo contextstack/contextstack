@@ -12,12 +12,15 @@ use App\Client\Identity;
 use App\Client\IdentityStore;
 use App\Client\Json;
 use Closure;
+use ContextStack\DirectorEvents\Events\StreamEvent;
+use ContextStack\DirectorEvents\Events\StreamStatus;
 use Illuminate\Support\Facades\Log;
 use Native\Mobile\Attributes\On;
 use Native\Mobile\Edge\NativeComponent;
 use Native\Mobile\Events\App\AppForegrounded;
 use ReflectionClass;
 use ReflectionProperty;
+use RuntimeException;
 
 /**
  * A screen that reads the Director. `attempt()` turns the Client API's failures into one line the screen can show,
@@ -46,9 +49,11 @@ abstract class DirectorScreen extends NativeComponent
 
     /**
      * What a sign-out keeps: the route's record IDs and how the screen was opened, so its back button and a later
-     * reconnect still work. Everything else read from the Director goes back to its default.
+     * reconnect still work, and the owner's own Send back note. Everything else read from the Director goes back to its
+     * default.
      */
-    public const array KeptOnSignOut = ['conversationId', 'jobId', 'projectId', 'linked', 'thisDevice', 'sha'];
+    public const array KeptOnSignOut = ['conversationId', 'jobId', 'projectId', 'linked', 'thisDevice', 'sha',
+        'sendBackNote', 'sendBackPending', 'sendBackPendingId', 'sendBackAs'];
 
     /**
      * The app's own listener has already decided whether this return locks it (Laravel's listeners run before the
@@ -60,6 +65,88 @@ abstract class DirectorScreen extends NativeComponent
         if (app(AppLock::class)->locked()) {
             $this->replace('/locked');
         }
+    }
+
+    /** Live output arrives many times a second: a screen refetches for it at most this often. */
+    public const int RunEventSeconds = 5;
+
+    /** When this screen last refetched for the stream or its poll, in milliseconds (null: not yet). */
+    protected ?float $streamRefreshedAt = null;
+
+    /**
+     * Whether this screen shows what a stream event changed (CLIENT-API.md §8): `change` (data {kind, id, revision,
+     * record}), `run_event`, `run.land` or `land_request.updated`. None by default.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    protected function followsStream(string $name, array $data): bool
+    {
+        return false;
+    }
+
+    /**
+     * Refetch what this screen shows, after a stream event it follows or the stream's hello.
+     */
+    protected function refreshFromStream(): void
+    {
+        if (method_exists($this, 'refresh')) {
+            $this->refresh();
+        }
+    }
+
+    /**
+     * An event from the Director's stream. A change of this member's authorization reads `me` again; an event this
+     * screen follows refetches it (live output at most every RunEventSeconds).
+     */
+    #[On(StreamEvent::class)]
+    public function streamEvent(string $name, mixed $data = null, string $stream = ''): void
+    {
+        if (! app(LiveUpdates::class)->isCurrent($stream) || $this->signedOut || ! is_array($data)) {
+            return;
+        }
+        /** @var array<string, mixed> $data */
+        if ($name === 'change' && ($data['kind'] ?? null) === 'authorization_changed') {
+            app(IdentityStore::class)->forget();
+        }
+        if (! $this->followsStream($name, $data)) {
+            return;
+        }
+        $now = (float) now()->getTimestampMs();
+        if ($name === 'run_event' && $this->streamRefreshedAt !== null && $now - $this->streamRefreshedAt < self::RunEventSeconds * 1000) {
+            return;
+        }
+        $this->streamRefreshedAt = $now;
+        $this->refreshFromStream();
+    }
+
+    /**
+     * The stream said hello (again). When one that stayed followed reconnects and the Director replays what was missed
+     * (`reason` replay), those events arrive next and refresh the screen as they come. Otherwise what arrived while it
+     * was away was missed, so the screen refetches (the reconnect order, CLIENT-API.md §8).
+     */
+    #[On(StreamStatus::class)]
+    public function streamStatus(string $status, string $reason = '', int $retryMs = 0, string $stream = ''): void
+    {
+        if (app(LiveUpdates::class)->isCurrent($stream) && $status === StreamStatus::Live && app(LiveUpdates::class)->refetch() && ! $this->signedOut) {
+            $this->streamRefreshedAt = (float) now()->getTimestampMs();
+            $this->refreshFromStream();
+        }
+    }
+
+    /**
+     * For a screen's `#[Poll]`: whether to refetch on this turn. Always while the stream is not live; while it is,
+     * only when the screen has not refetched for LiveUpdates::LivePollSeconds (the poll is the fallback).
+     */
+    protected function pollDue(): bool
+    {
+        $now = (float) now()->getTimestampMs();
+        if (app(LiveUpdates::class)->live() && $this->streamRefreshedAt !== null
+            && $now - $this->streamRefreshedAt < LiveUpdates::LivePollSeconds * 1000) {
+            return false;
+        }
+        $this->streamRefreshedAt = $now;
+
+        return true;
     }
 
     protected function keyFor(string $action): string
@@ -130,6 +217,7 @@ abstract class DirectorScreen extends NativeComponent
     protected function signOut(): void
     {
         app(IdentityStore::class)->forget();
+        app(LiveUpdates::class)->stop(refused: true);
         foreach ((new ReflectionClass($this))->getProperties(ReflectionProperty::IS_PUBLIC) as $property) {
             if ($property->getDeclaringClass()->getName() === static::class && ! $property->isStatic() && $property->hasDefaultValue()
                 && ! in_array($property->getName(), self::KeptOnSignOut, true)) {
@@ -229,7 +317,13 @@ abstract class DirectorScreen extends NativeComponent
 
     public function forgetDirector(): void
     {
-        app(ConnectionStore::class)->forget();
+        try {
+            app(ConnectionStore::class)->forget();
+        } catch (RuntimeException $failure) {
+            $this->problem = $failure->getMessage();
+
+            return;
+        }
         app(AppLock::class)->disable();
         app(IdentityStore::class)->forget();
         $this->replace('/connect');

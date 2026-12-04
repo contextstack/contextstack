@@ -3,6 +3,7 @@
 namespace App\Client;
 
 use App\Client\Exceptions\NotConnected;
+use Closure;
 use JsonException;
 use RuntimeException;
 
@@ -40,6 +41,8 @@ class ConnectionStore
                 mode: Connection::Device,
                 credentialId: is_string($saved['credential_id'] ?? null) ? $saved['credential_id'] : null,
                 name: is_string($saved['name'] ?? null) ? $saved['name'] : null,
+                // From the same reading as the token: a second one could be another pairing's.
+                installation: self::installationIn($saved),
             );
         }
 
@@ -78,21 +81,64 @@ class ConnectionStore
 
     public function saveDevice(string $url, string $token, string $credentialId, string $name, string $installation): void
     {
-        $this->write(['mode' => Connection::Device, 'url' => $this->normaliseUrl($url), 'token' => $token,
+        $this->locked(fn () => $this->write(['mode' => Connection::Device, 'url' => $this->normaliseUrl($url), 'token' => $token,
             'credential_id' => $credentialId, 'name' => $name, 'installation' => $installation,
-            'paired_at' => now()->utc()->format('Y-m-d\TH:i:s\Z')]);
+            'paired_at' => now()->utc()->format('Y-m-d\TH:i:s\Z')]));
+    }
+
+    /**
+     * The Director installation this device paired with, or null when it paired before installations were kept (or
+     * uses the local credential).
+     */
+    public function installation(): ?string
+    {
+        return self::installationIn($this->saved());
+    }
+
+    /**
+     * @param  array<string, mixed>  $saved
+     */
+    private static function installationIn(array $saved): ?string
+    {
+        $installation = $saved['installation'] ?? null;
+
+        return ($saved['mode'] ?? null) === Connection::Device && is_string($installation) && $installation !== '' ? $installation : null;
+    }
+
+    /**
+     * Point this paired device at a new address for the same Director, keeping its token, credential, name and
+     * installation. Only this device's settings change; the Director's advertised URL is the owner's setting.
+     * Callers prove the new address is the same installation first (DirectorMove), and pass the connection they proved
+     * it with: refused when this device has paired anew since, so a new credential never goes to an address checked for
+     * another.
+     *
+     * @throws RuntimeException
+     */
+    public function moveDevice(string $url, Connection $probed): void
+    {
+        $this->locked(function () use ($url, $probed): void {
+            $now = $this->resolve();
+            if ($now->mode !== Connection::Device || $now->url !== $probed->url || $now->credentialId !== $probed->credentialId
+                || ! hash_equals($now->token, $probed->token) || $now->installation !== $probed->installation) {
+                throw new RuntimeException('This device was paired again in the meantime, so its address was not changed.');
+            }
+
+            $this->write([...array_filter($this->saved(), 'is_string'), 'url' => $this->normaliseUrl($url)]);
+        });
     }
 
     public function saveLocal(string $url): void
     {
-        $this->write(['mode' => Connection::Local, 'url' => $this->normaliseUrl($url)]);
+        $this->locked(fn () => $this->write(['mode' => Connection::Local, 'url' => $this->normaliseUrl($url)]));
     }
 
     public function forget(): void
     {
-        if (is_file($this->settingsPath)) {
-            unlink($this->settingsPath);
-        }
+        $this->locked(function (): void {
+            if (is_file($this->settingsPath)) {
+                unlink($this->settingsPath);
+            }
+        });
     }
 
     public function normaliseUrl(string $url): string
@@ -130,6 +176,30 @@ class ConnectionStore
     }
 
     /**
+     * Run one change at a time, across the app's PHP workers.
+     *
+     * @param  Closure(): void  $change
+     */
+    private function locked(Closure $change): void
+    {
+        $directory = dirname($this->settingsPath);
+        if (! is_dir($directory) && ! mkdir($directory, 0700, true) && ! is_dir($directory)) {
+            throw new RuntimeException("Cannot create {$directory}.");
+        }
+        $lock = @fopen($this->settingsPath.'.lock', 'c');
+        if ($lock === false || ! flock($lock, LOCK_EX)) {
+            throw new RuntimeException('The connection could not be changed just now.');
+        }
+
+        try {
+            $change();
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
+    }
+
+    /**
      * @param  array<string, string>  $settings
      */
     private function write(array $settings): void
@@ -141,12 +211,16 @@ class ConnectionStore
         }
 
         $temporary = $this->settingsPath.'.'.bin2hex(random_bytes(4)).'.tmp';
+        $json = json_encode($settings, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)."\n";
         $previous = umask(0077);
 
         try {
-            file_put_contents($temporary, json_encode($settings, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)."\n");
-            chmod($temporary, 0600);
-            rename($temporary, $this->settingsPath);
+            // A short write must never be renamed over a good pairing.
+            if (@file_put_contents($temporary, $json) !== strlen($json) || ! @chmod($temporary, 0600) || ! @rename($temporary, $this->settingsPath)) {
+                @unlink($temporary);
+
+                throw new RuntimeException('The connection could not be saved on this device.');
+            }
         } finally {
             umask($previous);
         }

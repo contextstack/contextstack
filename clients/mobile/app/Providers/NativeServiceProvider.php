@@ -2,6 +2,7 @@
 
 namespace App\Providers;
 
+use ContextStack\DirectorEvents\DirectorEventsServiceProvider;
 use Illuminate\Support\ServiceProvider;
 use Native\Mobile\Providers\BiometricsServiceProvider;
 use Native\Mobile\Providers\BrowserServiceProvider;
@@ -44,7 +45,7 @@ class NativeServiceProvider extends ServiceProvider
             SecureStorageServiceProvider::class,
             ScannerServiceProvider::class,
             BiometricsServiceProvider::class,
-
+            DirectorEventsServiceProvider::class,
         ];
     }
 }

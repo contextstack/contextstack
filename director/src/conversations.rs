@@ -1360,6 +1360,7 @@ fn delete(state: &State, call: &Call, client: &Client, id: &str) -> Reply {
             touch(&tx, Record::Job, &job).map_err(|e| No::internal(&e))?;
         }
         sql("DELETE FROM conversation_files WHERE +org_id = :org_id AND (conversation_id = ?1)")?;
+        crate::events::forget_conversation(&tx, id).map_err(|e| No::internal(&e))?;
         sql("DELETE FROM turns WHERE +org_id = :org_id AND (conversation_id = ?1)")?;
         sql("DELETE FROM summaries WHERE +org_id = :org_id AND (conversation_id = ?1)")?;
         let intents = tx

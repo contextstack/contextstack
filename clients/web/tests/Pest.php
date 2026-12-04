@@ -1,5 +1,6 @@
 <?php
 
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
@@ -67,7 +68,12 @@ function connectClientWeb(string $token = 'csl_local_test'): string
     $GLOBALS['cs_test_me'] = [];
     // `GET advertised-url` answers unset unless a test sets one with advertisedUrlOnDirector.
     $GLOBALS['cs_test_advertised_url'] = null;
+    // `GET me` at another address answers as meAt gives it.
+    $GLOBALS['cs_test_me_at'] = [];
     Http::fake(function ($request) {
+        if (isset($GLOBALS['cs_test_me_at'][$request->url()])) {
+            return ($GLOBALS['cs_test_me_at'][$request->url()])($request);
+        }
         if (str_ends_with($request->url(), '/api/v1/client/advertised-url') && $request->method() === 'GET') {
             return Http::response(['url' => $GLOBALS['cs_test_advertised_url']]);
         }
@@ -175,6 +181,16 @@ function rolesOf(string $role): array
 function meOnDirector(array ...$answers): void
 {
     $GLOBALS['cs_test_me'] = array_map(fn (array $answer): array => $answer === ['unreachable'] || (array_is_list($answer) && count($answer) === 2 && is_int($answer[1])) ? $answer : [$answer, 200], $answers);
+}
+
+/**
+ * The fake answers `GET me` at this exact URL (another Director address) with $answer($request).
+ *
+ * @param  Closure(Request): mixed  $answer
+ */
+function meAt(string $url, Closure $answer): void
+{
+    $GLOBALS['cs_test_me_at'][$url] = $answer;
 }
 
 /**

@@ -96,6 +96,9 @@ fn client_record(
     crate::projections::names(db, &mut row)?;
     let open = row["status"] == "needs_owner";
     crate::projections::approval_actions(db, &mut row, open);
+    if land {
+        crate::lead_land::add_actions(db, client, &mut row)?;
+    }
     Ok(row)
 }
 

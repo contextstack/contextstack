@@ -187,8 +187,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS lands_one_current ON lands(run_id) WHERE curre
 ";
 
 const NODE_ROTATION_VERSION: u32 = 15;
+const NODE_ROTATION_EXPIRY_VERSION: u32 = 16;
 /// Schema version this binary creates and upgrades through.
-pub(crate) const SCHEMA_VERSION: u32 = 16;
+pub(crate) const SCHEMA_VERSION: u32 = 17;
 const LAST_LEGACY_VERSION: u32 = 9;
 
 /// Numbered migrations after the v0 baseline path. Each entry is the `user_version` after it runs.
@@ -625,6 +626,19 @@ fn open_database(
         if user_version(&tx).map_err(context)? == NODE_ROTATION_VERSION {
             // Existing pending tokens have no issuance timestamp. A NULL deadline makes them unusable.
             add_columns(&tx, &[("nodes", "pending_token_expires_at", "TEXT")]).map_err(context)?;
+            tx.pragma_update(None, "user_version", NODE_ROTATION_EXPIRY_VERSION)
+                .map_err(context)?;
+        }
+        if user_version(&tx).map_err(context)? == NODE_ROTATION_EXPIRY_VERSION {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS client_events (
+                    org_id TEXT NOT NULL REFERENCES orgs(id),
+                    seq INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (org_id, seq)
+                ) WITHOUT ROWID;",
+            )
+            .map_err(context)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(context)?;
         }
@@ -657,6 +671,7 @@ pub(crate) fn legacy_fixture(
 /// The data directory, opened: the database behind a lock and the object store.
 pub struct Store {
     db: Mutex<ScopedConnection>,
+    scope: OrgScope,
     /// The data directory.
     pub dir: PathBuf,
     /// This Director's installation ID, created once.
@@ -676,6 +691,7 @@ impl Store {
         let conn = open_database(&path, dir, owner_name)?;
         let installation = installation(&conn)?;
         Ok(Self {
+            scope: conn.scope().clone(),
             db: Mutex::new(conn),
             dir: dir.to_path_buf(),
             installation,
@@ -685,6 +701,16 @@ impl Store {
     /// The database, locked. One writer at a time keeps every receipt a single consistent step.
     pub fn db(&self) -> MutexGuard<'_, ScopedConnection> {
         self.db.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A WAL reader for event replay, independent of the writer mutex.
+    pub(crate) fn event_reader(&self) -> rusqlite::Result<ScopedConnection> {
+        let conn = RawConnection::open_with_flags(
+            self.dir.join("director.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        Ok(ScopedConnection::new(conn, self.scope.clone()))
     }
 
     /// Serialize human mutations with credential changes from this process or the host CLI.

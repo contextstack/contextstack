@@ -69,9 +69,39 @@ class Waiting extends DirectorScreen
     }
 
     /**
-     * There is no event stream on the phone yet, so the open screen checks again every 15 seconds.
+     * The fallback for the event stream: every 15 seconds while it is not live, every minute while it is.
      */
     #[Poll(15000)]
+    public function poll(): void
+    {
+        if ($this->pollDue()) {
+            $this->refresh();
+        }
+    }
+
+    /**
+     * What waits on someone: action, land and release approvals, a land request that moved, a conversation's needs-you
+     * question (one that asks, or one shown here that stopped asking), and backlog items.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    protected function followsStream(string $name, array $data): bool
+    {
+        if ($name === 'land_request.updated') {
+            return true;
+        }
+        if ($name !== 'change') {
+            return false;
+        }
+        $record = Json::record($data['record'] ?? null);
+
+        return match ($data['kind'] ?? null) {
+            'action_approval', 'backlog_item' => true,
+            'conversation' => is_array($record['attention'] ?? null) || in_array($data['id'] ?? null, array_column($this->questions, 'id'), true),
+            default => false,
+        };
+    }
+
     public function refresh(): void
     {
         $this->attempt(function (DirectorClient $director): void {

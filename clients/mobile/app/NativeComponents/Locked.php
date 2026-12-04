@@ -9,6 +9,7 @@ use Native\Mobile\Attributes\On;
 use Native\Mobile\Edge\NativeComponent;
 use Native\Mobile\Events\Biometric\Completed;
 use Native\Mobile\Facades\Biometrics;
+use RuntimeException;
 
 /**
  * The app lock: asks for the device's own unlock (Face ID, Touch ID or the passcode) and then goes back to the screen
@@ -66,7 +67,13 @@ class Locked extends NativeComponent
 
     public function forget(): void
     {
-        app(ConnectionStore::class)->forget();
+        try {
+            app(ConnectionStore::class)->forget();
+        } catch (RuntimeException $failure) {
+            $this->problem = $failure->getMessage();
+
+            return;
+        }
         app(AppLock::class)->disable();
         $this->replace('/connect');
     }

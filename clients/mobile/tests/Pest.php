@@ -1,7 +1,9 @@
 <?php
 
 use App\Client\ConnectionStore;
+use App\Native\AppLock;
 use Illuminate\Support\Facades\Http;
+use Native\Mobile\Facades\SecureStorage;
 use Native\Mobile\Testing\Native;
 use Tests\TestCase;
 
@@ -89,4 +91,24 @@ function pairDevice(): void
         // A Director without the member directory yet.
         DirectorUrl.'/api/v1/client/members/directory' => Http::response(['error' => 'Not found', 'code' => 'not_found'], 404),
     ]);
+}
+
+function lockApp(int $afterSeconds = 60): AppLock
+{
+    $lock = app(AppLock::class);
+    $lock->setAfterSeconds($afterSeconds);
+    $lock->enable();
+    app()->forgetInstance(AppLock::class);
+
+    return app(AppLock::class);
+}
+
+/**
+ * The pairing this device keeps, as the Keychain holds it.
+ *
+ * @return array<string, mixed>
+ */
+function savedPairing(): array
+{
+    return (array) json_decode((string) SecureStorage::get(ConnectionStore::TokenKey), true);
 }

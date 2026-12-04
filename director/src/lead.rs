@@ -92,7 +92,7 @@ pub fn visible(
     }
 }
 
-fn may_control_intent(
+pub(crate) fn may_control_intent(
     db: &ScopedConnection,
     c: &Client,
     intent_id: &str,
@@ -109,7 +109,7 @@ fn may_control_intent(
 }
 
 /// Write authority is narrower than visibility: a node or attached intent is not a grant.
-fn may_control(
+pub(crate) fn may_control(
     db: &ScopedConnection,
     c: &Client,
     kind: Record,
@@ -175,7 +175,9 @@ pub fn guard(db: &ScopedConnection, call: &Call, c: &Client, parts: &[&str]) -> 
                 ["me" | "nodes" | "usage" | "agents" | "repos" | "action-approvals"]
                 | ["nodes" | "agents" | "action-approvals", _],
             )
-            | ("PUT", ["objects", _]) => Ok(true),
+            | ("PUT", ["objects", _])
+            // The policy resolves the underlying job or intent and checks write scope.
+            | ("POST", ["land-requests", _, "retry" | "send-back"]) => Ok(true),
             ("GET", ["projects", project, "backlog.md"])
             | ("GET" | "POST", ["projects", project, "decision_log" | "backlog", ..])
             | ("GET" | "PUT", ["projects", project, "heartbeat"]) => {

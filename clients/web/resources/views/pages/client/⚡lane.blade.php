@@ -74,11 +74,61 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
     #[Locked]
     public array $attempts = [];
 
+    /** One key per Retry attempt on the red land request, renewed once the Director answers it. */
+    #[Locked]
+    public string $retryLandKey = '';
+
+    /** One key per Send back attempt on the red land request, renewed once the Director answers it. */
+    #[Locked]
+    public string $sendBackKey = '';
+
+    /** The owner's note for Send back, added after what the Director writes about the red land. */
+    public string $sendBackNote = '';
+
+    /**
+     * After Retry: the red request it was retried from and the new request. The page follows the new one until the job
+     * names another request than the red one.
+     */
+    #[Locked]
+    public string $retriedFrom = '';
+
+    #[Locked]
+    public string $retriedTo = '';
+
+    /** The job Send back started, linked from the red land. */
+    #[Locked]
+    public string $sentBackJobId = '';
+
+    /** The Director refused a lost Send back when it was asked again: it never arrived. The note is kept. */
+    #[Locked]
+    public bool $sendBackUndelivered = false;
+
+    /** The red request already sent back from this page: Send back is not offered for it again. */
+    #[Locked]
+    public string $sentBackFrom = '';
+
+    /**
+     * The note of a Send back whose answer was lost, or null. Until the Director answers, the note cannot change, so
+     * asking again repeats the same request under the same key and never starts a second job.
+     */
+    #[Locked]
+    public ?string $sendBackPending = null;
+
+    /** The red request that lost Send back was for: asking again goes to it, whatever the job names by then. */
+    #[Locked]
+    public string $sendBackPendingId = '';
+
+    /** The job shown as sent back was made by an earlier press whose answer was lost, not by the last one. */
+    #[Locked]
+    public bool $sentBackEarlier = false;
+
     public function mount(string $job): void
     {
         $this->jobId = $job;
         $this->cancelKey = DirectorClient::newKey();
         $this->decisionKey = DirectorClient::newKey();
+        $this->retryLandKey = DirectorClient::newKey();
+        $this->sendBackKey = DirectorClient::newKey();
         $this->refetch();
         abort_if($this->refusedStatus === 404, 404);
     }
@@ -93,21 +143,30 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
         $this->loadApprovals(['job' => $this->jobId]);
         $this->followLandRequest(true);
 
-        $intentId = (string) (($job['job'] ?? $job)['intent_id'] ?? '');
-        if ($intentId !== '') {
-            $bundle = $this->attempt(fn () => $this->director()->get('intents/'.rawurlencode($intentId)));
-            if (is_array($bundle)) {
-                $this->hold('intent', $intentId, (array) $bundle['intent']);
-                $attempts = ListRecords::lanes(array_values(array_filter((array) ($bundle['jobs'] ?? []), 'is_array')))[0]['attempts'] ?? [];
-                $this->attempts = count($attempts) > 1
-                    ? array_map(fn (array $attempt): array => ['job_id' => (string) ($attempt['job_id'] ?? ''), 'state' => (string) ($attempt['state'] ?? '')], $attempts)
-                    : [];
-                foreach ((array) ($bundle['runs'] ?? []) as $run) {
-                    $this->hold('run', (string) $run['run_id'], $run);
-                }
-            }
-        }
+        $this->readIntent((string) (($job['job'] ?? $job)['intent_id'] ?? ''));
         $this->afterChanges();
+    }
+
+    /**
+     * GET intents/{id}: the intent, every job on its lane ($attempts) and their runs.
+     */
+    private function readIntent(string $intentId): void
+    {
+        if ($intentId === '') {
+            return;
+        }
+        $bundle = $this->attempt(fn () => $this->director()->get('intents/'.rawurlencode($intentId)));
+        if (! is_array($bundle)) {
+            return;
+        }
+        $this->hold('intent', $intentId, (array) $bundle['intent']);
+        $attempts = ListRecords::lanes(array_values(array_filter((array) ($bundle['jobs'] ?? []), 'is_array')))[0]['attempts'] ?? [];
+        $this->attempts = count($attempts) > 1
+            ? array_map(fn (array $attempt): array => ['job_id' => (string) ($attempt['job_id'] ?? ''), 'state' => (string) ($attempt['state'] ?? '')], $attempts)
+            : [];
+        foreach ((array) ($bundle['runs'] ?? []) as $run) {
+            $this->hold('run', (string) $run['run_id'], $run);
+        }
     }
 
     protected function follows(array $change): bool
@@ -276,6 +335,9 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
     public function landRequest(): ?array
     {
         $id = $this->job()['land_request']['id'] ?? null;
+        if ($this->retriedTo !== '' && ($id === null || $id === $this->retriedFrom) && LandRequest::is($this->approvals[$this->retriedTo] ?? null)) {
+            return $this->approvals[$this->retriedTo];
+        }
         if (is_string($id) && LandRequest::is($this->approvals[$id] ?? null)) {
             return $this->approvals[$id];
         }
@@ -286,6 +348,182 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
         }
 
         return null;
+    }
+
+    /**
+     * Land the red request again (CLIENT-API.md "Request landing from a job"; `POST land-requests/{id}/retry`), only when
+     * its `actions.retry` says so. The answer is a new request in `pinning`; the red one is kept, and the page follows
+     * the new one as it follows a request just made with Land.
+     */
+    public function retryLand(): void
+    {
+        $red = $this->landRequest();
+        if ($red === null || ! RecordActions::allows($red, 'retry')) {
+            return;
+        }
+        $redId = (string) $red['id'];
+
+        try {
+            $answer = $this->director()->write('land-requests/'.rawurlencode($redId).'/retry', [], $this->retryLandKey);
+        } catch (DirectorUnavailable|NotConnected $failure) {
+            $this->problem = __('The answer was lost: :why. Asking again is safe.', ['why' => $failure->getMessage()]);
+
+            return;
+        } catch (DirectorRefused $refused) {
+            if ($refused->status >= 500) {
+                // A 5xx may follow a recorded write (a proxy's 502): unknown, so the key stays.
+                $this->problem = __('The answer was lost: :why. Asking again is safe.', ['why' => $refused->explain()]);
+
+                return;
+            }
+            $this->landActionRefused($refused, $redId, 'retryLandKey');
+
+            return;
+        }
+
+        $this->problem = '';
+        $this->retryLandKey = DirectorClient::newKey();
+        $newId = $answer->body['id'] ?? null;
+        if (is_string($newId) && $newId !== '') {
+            $this->approvals[$newId] = [...$answer->body, 'kind' => 'land', 'job_id' => $this->jobId];
+            $this->retriedFrom = $redId;
+            $this->retriedTo = $newId;
+            $this->loadApproval($newId);
+        }
+    }
+
+    /**
+     * Whether Send back shows for this red request: its `actions.send_back`, and not already sent back from this page
+     * nor waiting on another request's lost answer.
+     *
+     * @param  array<string, mixed>  $red
+     */
+    public function canSendBack(array $red): bool
+    {
+        $id = $red['id'] ?? null;
+
+        return RecordActions::allows($red, 'send_back') && $id !== $this->sentBackFrom
+            && ($this->sendBackPending === null || $id === $this->sendBackPendingId);
+    }
+
+    /**
+     * Send the red land back to the agent as a new job on the same task and lane (`POST land-requests/{id}/send-back`),
+     * only when its `actions.send_back` says so. The Director writes the red land, its failing rules and output tail
+     * into the new job's note, then the owner's note (at most 4,000 bytes).
+     *
+     * While an earlier answer is lost, this repeats that same request byte for byte: its id, note and Idempotency-Key.
+     * The Director looks the key up before it asks whether the lane moved on, so a recorded write answers with the job
+     * it made. It is proof only when a red request answers 409 `conflict` or `intent_finished` that it never arrived;
+     * every other refusal may come before the key is looked up and proves nothing. A newer job on the lane may be
+     * anyone's. This one press goes out while `actions.send_back` is false, on purpose: the owner asked for it, the
+     * page says it may send, and the Director alone decides. A read never sends it.
+     */
+    public function sendBackLand(): void
+    {
+        $asked = $this->sendBackPending;
+        $red = $this->landRequest();
+        if ($this->signedOut || ($asked === null && ($red === null || ! $this->canSendBack($red)))) {
+            return;
+        }
+        if ($asked !== null && $this->sendBackNote !== $asked) {
+            $this->sendBackNote = $asked;
+            $this->problem = __('The earlier Send back may already have arrived, so its note is put back and stays as it was until the Director answers. Send back again to finish it; it will not start a second job.');
+
+            return;
+        }
+        if (strlen($this->sendBackNote) > 4000) {
+            $this->problem = __('The note is :bytes bytes; the Director takes at most 4,000. Shorten it; nothing was sent.', ['bytes' => number_format(strlen($this->sendBackNote))]);
+
+            return;
+        }
+        $redId = $asked !== null ? $this->sendBackPendingId : (string) ($red['id'] ?? '');
+        $note = $asked ?? $this->sendBackNote;
+        $wasRed = false;
+
+        try {
+            $wasRed = $asked !== null && $this->readsRed($redId);
+            $answer = $this->director()->write('land-requests/'.rawurlencode($redId).'/send-back',
+                $note !== '' ? ['note' => $note] : [], $this->sendBackKey);
+        } catch (DirectorUnavailable|NotConnected $failure) {
+            $this->sendBackLost($redId, $failure->getMessage());
+
+            return;
+        } catch (DirectorRefused $refused) {
+            if ($refused->status >= 500) {
+                $this->sendBackLost($redId, $refused->explain());
+            } elseif ($asked !== null && $wasRed && $refused->status === 409 && in_array($refused->errorCode, ['conflict', 'intent_finished'], true)) {
+                $this->sendBackPending = null;
+                $this->sendBackPendingId = '';
+                $this->sendBackKey = DirectorClient::newKey();
+                $this->sendBackUndelivered = true;
+                $this->problem = '';
+                $this->loadApproval($redId);
+            } else {
+                // A lost one stays lost, with its note and key.
+                $this->landActionRefused($refused, $redId, $asked === null ? 'sendBackKey' : null);
+            }
+
+            return;
+        }
+
+        $this->problem = '';
+        $this->sendBackKey = DirectorClient::newKey();
+        $this->sendBackNote = '';
+        $this->sendBackPending = null;
+        $this->sendBackPendingId = '';
+        $this->sendBackUndelivered = false;
+        $this->sentBackFrom = $redId;
+        // The Director turns actions.send_back off once a newer job exists on the lane; read it again.
+        $this->loadApproval($redId);
+        $this->sentBackEarlier = $asked !== null && $answer->replayed;
+        $job = $answer->body;
+        if (is_string($job['job_id'] ?? null) && $job['job_id'] !== '') {
+            $this->sentBackJobId = $job['job_id'];
+        }
+    }
+
+    /**
+     * Whether the Director says this request is red now. It answers a request that is not red with the same 409
+     * before it looks the key up, so only then can a 409 mean a lost Send back never arrived.
+     */
+    private function readsRed(string $id): bool
+    {
+        try {
+            return LandRequest::stage($this->director()->find('land-requests/'.rawurlencode($id)) ?? []) === 'red';
+        } catch (DirectorRefused $refused) {
+            if ($refused->status === 401) {
+                throw $refused;
+            }
+
+            return false;
+        }
+    }
+
+    /**
+     * No answer, or a 5xx (which may follow a recorded write): the Send back may have arrived. Keep its id, note and key.
+     */
+    private function sendBackLost(string $redId, string $why): void
+    {
+        $this->sendBackPending = $this->sendBackNote;
+        $this->sendBackPendingId = $redId;
+        $this->problem = __('The answer was lost: :why. Sending back again with the same note is safe.', ['why' => $why]);
+    }
+
+    /**
+     * A refused Retry or Send back: show the Director's words (a 409 says the lane moved or the request is no longer
+     * red), read the request again, and take a fresh key when the old one was recorded for another body.
+     */
+    private function landActionRefused(DirectorRefused $refused, string $redId, ?string $keyProperty): void
+    {
+        $problem = $refused->explain();
+        if ($keyProperty !== null && $refused->is('idempotency_conflict')) {
+            $this->{$keyProperty} = DirectorClient::newKey();
+        }
+        $this->refused($refused);
+        if ($refused->status !== 401) {
+            $this->loadApproval($redId);
+            $this->problem = $problem;
+        }
     }
 
     /**
@@ -544,6 +782,37 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
         </flux:callout>
     @endif
 
+    {{-- A lost Send back, whatever else the page can still show: its request may be gone, or the credential refused. --}}
+    @php($red = $this->landRequest())
+    @php($landShown = $job && $intent && $red !== null)
+    @if ($sendBackPending !== null && ($signedOut || ! $landShown || ! $this->canSendBack($red)))
+        <div class="space-y-1" data-test="send-back-unknown">
+            <p class="text-sm">{{ $signedOut
+                ? __('You were signed out before the Director answered your Send back, so it may or may not have arrived. It can\'t be checked from here.')
+                : __('The answer to your Send back was lost, and this failed land does not offer Send back now. Check whether it arrived: if it did, you get its job. If it did not and can still be sent, this sends it. It never starts a second job.') }}</p>
+            @if ($sendBackPending !== '')
+                <p class="text-xs text-zinc-500">{{ __('Your note, kept here') }}:</p>
+                <pre class="whitespace-pre-wrap break-words rounded-md bg-zinc-50 p-2 text-xs dark:bg-white/5" data-test="send-back-kept-note">{{ $sendBackPending }}</pre>
+            @endif
+            @unless ($signedOut)
+                <flux:button size="sm" wire:click="sendBackLand" data-test="check-send-back">{{ __('Check whether it arrived') }}</flux:button>
+            @endunless
+        </div>
+    @elseif (! $signedOut && ! $landShown && $sentBackJobId !== '')
+        <p class="text-sm" data-test="sent-back">
+            {{ $sentBackEarlier ? __('Your earlier Send back had arrived, as job') : __('Sent back as a new job') }}:
+            <flux:link :href="route('lanes.show', $sentBackJobId)" wire:navigate class="font-mono text-xs" data-test="sent-back-job">{{ $sentBackJobId }}</flux:link>
+        </p>
+    @elseif (($signedOut || (! $landShown && $sendBackUndelivered)) && $sendBackNote !== '')
+        <div class="space-y-1">
+            @if (! $signedOut)
+                <p class="text-sm" data-test="send-back-undelivered">{{ __('This failed land can no longer be sent back. The Director has no record of your Send back.') }}</p>
+            @endif
+            <p class="text-xs text-zinc-500">{{ __('Your note, kept here') }}:</p>
+            <pre class="whitespace-pre-wrap break-words rounded-md bg-zinc-50 p-2 text-xs dark:bg-white/5" data-test="send-back-kept-note">{{ $sendBackNote }}</pre>
+        </div>
+    @endif
+
     @if ($job && $intent)
         @php($landRecord = $this->landRecord())
         @php($landRequest = $this->landRequest())
@@ -566,6 +835,38 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
                                 <p class="text-sm text-amber-700 dark:text-amber-400" data-test="land-late-outcome">{{ __('Expired while landing. Waiting to hear whether it finished…') }}</p>
                             @endif
                             <x-client.action-approval :approval="$landRequest" :show-job="false" />
+                            {{-- A red land: the Director alone says whether it can be retried or sent back (`actions`). --}}
+                            @if (\App\Client\LandRequest::stage($landRequest) === 'red')
+                                @allowed($landRequest, 'retry')
+                                <div class="flex flex-wrap items-center gap-2" data-test="land-red-retry">
+                                    <flux:button size="sm" variant="primary" icon="arrow-path" wire:click="retryLand" data-test="retry-land">{{ __('Retry the land') }}</flux:button>
+                                    <span class="text-xs text-zinc-500">{{ __('Pins the lane again and runs the land check on the new pin; this red request is kept.') }}</span>
+                                </div>
+                                @endallowed
+                                @if ($this->canSendBack($landRequest))
+                                <form wire:submit="sendBackLand" class="space-y-2" data-test="land-red-send-back">
+                                    <flux:textarea wire:model="sendBackNote" :disabled="$sendBackPending !== null" :aria-label="__('Note for the agent (optional)')" :placeholder="__('Note for the agent (optional, at most 4,000 bytes)')" rows="2" resize="vertical" data-test="send-back-note" />
+                                    <div class="flex flex-wrap items-center gap-2">
+                                        <flux:button size="sm" type="submit" icon="arrow-uturn-left" data-test="send-back">{{ __('Send back') }}</flux:button>
+                                        <span class="text-xs text-zinc-500">{{ __('Starts a new job on this lane; its note carries the failing rules and the output tail.') }}</span>
+                                    </div>
+                                </form>
+                                @endif
+                            @endif
+                            @if ($sendBackPending === null && $sentBackJobId !== '')
+                                <p class="text-sm" data-test="sent-back">
+                                    {{ $sentBackEarlier ? __('Your earlier Send back had arrived, as job') : __('Sent back as a new job') }}:
+                                    <flux:link :href="route('lanes.show', $sentBackJobId)" wire:navigate class="font-mono text-xs" data-test="sent-back-job">{{ $sentBackJobId }}</flux:link>
+                                </p>
+                            @elseif ($sendBackPending === null && $sendBackUndelivered && ! $this->canSendBack($landRequest))
+                                <div class="space-y-1" data-test="send-back-undelivered">
+                                    <p class="text-sm">{{ __('This failed land can no longer be sent back. The Director has no record of your Send back.') }}</p>
+                                    @if ($sendBackNote !== '')
+                                        <p class="text-xs text-zinc-500">{{ __('Your note, kept here') }}:</p>
+                                        <pre class="whitespace-pre-wrap break-words rounded-md bg-zinc-50 p-2 text-xs dark:bg-white/5" data-test="send-back-kept-note">{{ $sendBackNote }}</pre>
+                                    @endif
+                                </div>
+                            @endif
                         </x-client.section>
                     </div>
                 @endif
@@ -612,7 +913,7 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
                     </x-client.section>
                 @endif
 
-                @php($otherApprovals = array_values(array_filter($this->approvals, fn (array $approval): bool => ! \App\Livewire\ApprovalsPage::waits($approval) && ($approval['id'] ?? null) !== $landRequestId)))
+                @php($otherApprovals = array_values(array_filter($this->approvals, fn (array $approval): bool => ! \App\Livewire\ApprovalsPage::waits($approval) && ! in_array($approval['id'] ?? null, [$landRequestId, $retriedFrom], true))))
                 @if ($otherApprovals !== [])
                     <x-client.section :heading="__('Requests beyond the sandbox')" data-test="lane-approvals">
                         <div class="space-y-3">

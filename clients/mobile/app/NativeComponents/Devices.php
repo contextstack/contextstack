@@ -42,8 +42,7 @@ class Devices extends DirectorScreen
 
     public function mount(): void
     {
-        $credentialId = Json::nullableString(app(ConnectionStore::class)->saved()['credential_id'] ?? null);
-        $this->thisDevice = (string) $credentialId;
+        $this->thisDevice = (string) app(ConnectionStore::class)->credentialId();
         $this->refresh();
     }
 

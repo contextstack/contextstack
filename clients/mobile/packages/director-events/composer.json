@@ -1,0 +1,26 @@
+{
+    "name": "contextstack/director-events",
+    "description": "Follows the Director's event stream (GET events) natively and hands each event to PHP.",
+    "type": "nativephp-plugin",
+    "version": "1.0.0",
+    "license": "MIT",
+    "require": {
+        "php": "^8.3",
+        "nativephp/mobile": "^4.5"
+    },
+    "autoload": {
+        "psr-4": {
+            "ContextStack\\DirectorEvents\\": "src/"
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "ContextStack\\DirectorEvents\\DirectorEventsServiceProvider"
+            ]
+        },
+        "nativephp": {
+            "manifest": "nativephp.json"
+        }
+    }
+}

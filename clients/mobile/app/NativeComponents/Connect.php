@@ -236,7 +236,7 @@ class Connect extends NativeComponent
         try {
             app(ConnectionStore::class)->saveDevice($url, $answer['token'], $answer['credential_id'], $answer['name'], $answer['installation']);
         } catch (RuntimeException) {
-            $this->problem = 'Connected, but the token could not be saved in the Keychain. Try again with a new code.';
+            $this->problem = 'Connected, but the pairing could not be saved on this device. Try again with a new code.';
 
             return;
         }

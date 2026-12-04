@@ -75,10 +75,47 @@ class Conversation extends DirectorScreen
     }
 
     /**
-     * There is no event stream on the phone yet, so the open thread checks the conversation record every 5 seconds
-     * and fetches the whole thread (every turn, always) only when the record's revision has moved.
+     * The fallback for the event stream: every 5 seconds while it is not live, or while a turn is still going (its
+     * `waiting` is worked out when read and is not streamed); every minute otherwise. It checks the conversation
+     * record and fetches the whole thread (every turn, always) only when the record's revision has moved.
      */
     #[Poll(5000)]
+    public function poll(): void
+    {
+        if ($this->inProgress() || $this->pollDue()) {
+            $this->refresh();
+        }
+    }
+
+    /**
+     * This conversation, its turns, summaries and jobs, and its runs' live output.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    protected function followsStream(string $name, array $data): bool
+    {
+        if ($name === 'run_event') {
+            return ($data['conversation_id'] ?? null) === $this->conversationId;
+        }
+        if ($name !== 'change') {
+            return false;
+        }
+        if (($data['kind'] ?? null) === 'conversation') {
+            return ($data['id'] ?? null) === $this->conversationId;
+        }
+
+        return in_array($data['kind'] ?? null, ['turn', 'summary', 'job'], true)
+            && (Json::record($data['record'] ?? null)['conversation_id'] ?? null) === $this->conversationId;
+    }
+
+    /**
+     * A turn can change without the conversation's revision moving, so the stream reads the whole thread.
+     */
+    protected function refreshFromStream(): void
+    {
+        $this->reloadNow();
+    }
+
     public function refresh(): void
     {
         $this->attempt(function (DirectorClient $director): void {

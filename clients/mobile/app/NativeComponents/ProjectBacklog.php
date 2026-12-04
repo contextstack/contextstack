@@ -56,9 +56,35 @@ class ProjectBacklog extends DirectorScreen
     }
 
     /**
-     * There is no event stream on the phone yet, so the open screen checks again every 20 seconds.
+     * The fallback for the event stream: every 20 seconds while it is not live, every minute while it is.
      */
     #[Poll(20000)]
+    public function poll(): void
+    {
+        if ($this->pollDue()) {
+            $this->refresh();
+        }
+    }
+
+    /**
+     * This project's backlog items (and an item shown here that moved elsewhere), and the project itself.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    protected function followsStream(string $name, array $data): bool
+    {
+        if ($name !== 'change') {
+            return false;
+        }
+
+        return match ($data['kind'] ?? null) {
+            'backlog_item' => (Json::record($data['record'] ?? null)['project_id'] ?? null) === $this->projectId
+                || isset($this->items[Json::string($data['id'] ?? null)]),
+            'project' => ($data['id'] ?? null) === $this->projectId,
+            default => false,
+        };
+    }
+
     public function refresh(): void
     {
         $this->attempt(function (DirectorClient $director): void {

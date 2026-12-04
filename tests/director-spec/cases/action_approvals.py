@@ -490,7 +490,7 @@ def change_events(ctx):
             ctx.expect(event is not None, f"{step} emits an approval change")
             _, data, event_id = event
             revision = data["revision"]
-            ctx.expect(revision > previous and str(revision) == event_id
+            ctx.expect(revision > previous and int(event_id.split(":")[1]) > 0
                        and data["record"] == {"id": approval, "job_id": job, "revision": revision},
                        f"{step} has a minimal refetch payload", event)
             return revision

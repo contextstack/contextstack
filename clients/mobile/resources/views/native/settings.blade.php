@@ -48,6 +48,20 @@
                 @endif
             @endif
 
+            <native:text class="mt-4 text-sm font-bold text-theme-on-surface">Director address</native:text>
+            <native:text class="text-sm text-theme-on-surface-variant">
+                If the Director moved to another machine or address, enter the new one. This device checks the address answers as your Director before signing in, and keeps its pairing. That check catches a wrong address, not an impostor: use your Tailscale address or HTTPS.
+            </native:text>
+            <native:outlined-text-input label="New Director address" placeholder="https://director.example.ts.net" ref="move-input"
+                native:model.debounce.300ms="moveInput" autocapitalize="none" />
+            @if ($this->plainHttpWarning())
+                <native:text ref="move-warning" class="text-sm text-theme-on-surface-variant">{{ \App\Client\DirectorMove::PlainHttp }}</native:text>
+            @endif
+            @if ($moveProblem !== '')
+                <native:text ref="move-problem" class="text-sm text-theme-destructive">{{ $moveProblem }}</native:text>
+            @endif
+            <native:button label="Use new address" variant="secondary" class="w-full" @tap="moveDirector" />
+
             <native:text class="mt-4 text-sm font-bold text-theme-on-surface">App lock</native:text>
             <native:text class="text-sm text-theme-on-surface-variant">
                 Ask for Face ID, Touch ID or the passcode, whichever this device uses, when ContextStack opens and after it has been away.

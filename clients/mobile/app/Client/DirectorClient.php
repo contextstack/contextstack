@@ -52,6 +52,29 @@ class DirectorClient
     }
 
     /**
+     * GET {url}/api/v1/client/me, with the token or (null) without any Authorization header, to learn which Director
+     * installation answers at an address: its status and `ContextStack-Installation` header ('' when there is none).
+     * A Director answers every client route with that header, even a 401 to a request without a token.
+     *
+     * @return array{status: int, installation: string}
+     */
+    public static function installationAt(string $url, ?string $token, int $timeout = 15): array
+    {
+        $request = Http::acceptJson()->withoutRedirecting()->timeout($timeout);
+        if ($token !== null) {
+            $request = $request->withToken($token);
+        }
+
+        try {
+            $response = $request->get(rtrim($url, '/').self::Prefix.'me');
+        } catch (ConnectionException $exception) {
+            throw new DirectorUnavailable('The Director at '.$url.' could not be reached: '.$exception->getMessage(), 0, $exception);
+        }
+
+        return ['status' => $response->status(), 'installation' => trim($response->header('ContextStack-Installation'))];
+    }
+
+    /**
      * An anonymous exchange of a one-time code for a device token. The code travels only in the body.
      *
      * @param  array<string, string>  $body

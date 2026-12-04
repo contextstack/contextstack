@@ -333,11 +333,10 @@ pub fn post_events(state: &State, call: &Call, node_id: i64, node: &str, run_id:
         }
         tx.commit()
     })();
-    drop(db);
     if let Err(e) = recorded {
         return internal(&e);
     }
-    let tag = conversation_of(&state.store.db(), &job_id);
+    let tag = conversation_of(&db, &job_id);
     let published: Vec<Value> = accepted
         .iter()
         .map(|e| {
@@ -350,8 +349,53 @@ pub fn post_events(state: &State, call: &Call, node_id: i64, node: &str, run_id:
             ev
         })
         .collect();
-    state.hub.run_events(published);
+    state.hub.run_events(&db, published);
     json(200, &answer)
+}
+
+pub(crate) fn refresh_event_tags(db: &ScopedConnection, event: &mut Value) {
+    let tag = event["job_id"]
+        .as_str()
+        .and_then(|job| conversation_of(db, job));
+    if let Some(fields) = event.as_object_mut() {
+        for field in ["conversation_id", "turn_id", "summary_id"] {
+            fields.remove(field);
+        }
+        if let Some((conversation, field, id)) = tag {
+            fields.insert("conversation_id".into(), json!(conversation));
+            fields.insert(field.into(), json!(id));
+        }
+    }
+}
+
+pub(crate) fn replay_event(
+    db: &ScopedConnection,
+    event: &Value,
+) -> rusqlite::Result<Option<Value>> {
+    let (Some(run), Some(seq)) = (event["run_id"].as_str(), event["seq"].as_i64()) else {
+        return Ok(None);
+    };
+    let mut current = db.query_row(
+        "SELECT l.job_id, n.name, e.kind, e.partial, e.payload, e.at
+         FROM (SELECT * FROM run_events WHERE +org_id = :org_id) e
+         JOIN (SELECT * FROM live_runs WHERE +org_id = :org_id) l ON l.run_id = e.run_id
+         JOIN (SELECT * FROM nodes WHERE +org_id = :org_id) n ON n.id = l.node_id
+         WHERE e.run_id = ?1 AND e.seq = ?2",
+        params![run, seq],
+        |r| {
+            let payload = r.get_ref(4)?.as_str()?;
+            let payload: Value = serde_json::from_str(payload).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
+            })?;
+            Ok(json!({"run_id": run, "seq": seq, "job_id": r.get::<_, String>(0)?,
+                "node": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?,
+                "partial": r.get::<_, bool>(3)?, "payload": payload, "at": r.get::<_, Option<String>>(5)?}))
+        },
+    ).optional()?;
+    if let Some(current) = &mut current {
+        refresh_event_tags(db, current);
+    }
+    Ok(current)
 }
 
 /// The conversation a job serves, as `(conversation_id, "turn_id" | "summary_id", id)`.

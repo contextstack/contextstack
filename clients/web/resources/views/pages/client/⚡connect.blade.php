@@ -4,6 +4,7 @@ use App\Client\ChiefOfStaff;
 use App\Client\Connection;
 use App\Client\ConnectionStore;
 use App\Client\DirectorClient;
+use App\Client\DirectorMove;
 use App\Client\Exceptions\DirectorRefused;
 use App\Client\Exceptions\DirectorUnavailable;
 use App\Client\Exceptions\NotConnected;
@@ -25,6 +26,8 @@ use Livewire\Component;
  * device token just as pairing does, kept the same way. There is no account and no login (outline decision 7).
  * An owner (manage_org_settings) sets the Director's advertised URL here: the address every invite and pairing link
  * names (`GET`/`PUT advertised-url`). Unset, this machine's Tailscale address is offered as a suggestion.
+ * A paired device follows a Director that moved to a new address here, without pairing again, once the new address
+ * proves it is the same installation (DirectorMove). That changes only this device's settings.
  */
 new #[Layout('layouts::client')] #[Title('Settings')] class extends Component
 {
@@ -76,6 +79,11 @@ new #[Layout('layouts::client')] #[Title('Settings')] class extends Component
     public string $advertisedInput = '';
 
     public string $advertisedProblem = '';
+
+    /** A new address for this device's Director (DirectorMove). */
+    public string $moveUrl = '';
+
+    public string $moveProblem = '';
 
     /** The chief-of-staff slot (ChiefOfStaff::slot, held by the Director): on or off, and its name. */
     public bool $chiefOfStaff = false;
@@ -268,6 +276,33 @@ new #[Layout('layouts::client')] #[Title('Settings')] class extends Component
         Flux::toast(variant: 'success', text: __('Joined as :name.', ['name' => (string) ($joined['member']['display_name'] ?? $joined['name'])]));
     }
 
+    /**
+     * Follow this device's Director to a new address: only once the address proves it is the same installation.
+     */
+    public function moveDirector(ConnectionStore $connections, DirectorMove $move): void
+    {
+        $this->moveProblem = '';
+        $this->moveUrl = trim($this->moveUrl);
+        $this->validate(['moveUrl' => ['required', 'url:http,https', 'max:500']]);
+
+        $problem = $move->follow($this->moveUrl);
+        if ($problem !== '') {
+            $this->moveProblem = $problem;
+
+            return;
+        }
+
+        $this->url = $connections->url();
+        $this->moveUrl = '';
+        $this->check();
+        Flux::toast(variant: 'success', text: __('This device now reaches its Director at :url.', ['url' => $this->url]));
+    }
+
+    public function movePlainHttp(): bool
+    {
+        return DirectorMove::plainHttp($this->moveUrl);
+    }
+
     public function useLocal(ConnectionStore $connections): void
     {
         $this->validate(['url' => ['required', 'url:http,https', 'max:500']]);
@@ -436,6 +471,25 @@ new #[Layout('layouts::client')] #[Title('Settings')] class extends Component
             <flux:text data-test="not-connected">{{ __('Not connected. Pair this device below.') }}</flux:text>
         @endif
     </flux:card>
+
+    @if ($connection && $connection->mode === \App\Client\Connection::Device)
+        <flux:card class="space-y-3" data-test="director-move">
+            <div>
+                <flux:heading size="lg">{{ __('Director address') }}</flux:heading>
+                <flux:text class="mt-1">{{ __('If the Director moved to another machine or address, enter the new address. This device checks that the address answers as your Director before signing in, and keeps its pairing. That check catches a wrong address, not an impostor: use your Tailscale address or HTTPS. Only this device changes.') }}</flux:text>
+            </div>
+            <form wire:submit="moveDirector" class="flex flex-wrap items-end gap-2">
+                <flux:input wire:model.live.debounce.400ms="moveUrl" :label="__('New address')" placeholder="https://director.example.ts.net" class="max-w-sm" data-test="director-move-input" />
+                <flux:button type="submit" size="sm" data-test="director-move-save">{{ __('Move') }}</flux:button>
+            </form>
+            @if ($this->movePlainHttp())
+                <flux:text class="text-amber-700 dark:text-amber-400" data-test="director-move-plain-http">{{ __('This address uses plain HTTP. Use HTTPS to protect your credentials in transit.') }}</flux:text>
+            @endif
+            @if ($moveProblem !== '')
+                <flux:text class="text-red-600 dark:text-red-400" data-test="director-move-problem">{{ $moveProblem }}</flux:text>
+            @endif
+        </flux:card>
+    @endif
 
     @if ($home !== [])
         <flux:card class="space-y-3" data-test="home-machine">

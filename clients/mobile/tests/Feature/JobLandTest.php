@@ -1,6 +1,7 @@
 <?php
 
 use App\Native\LandRequests;
+use App\NativeComponents\Lane;
 use App\NativeComponents\Waiting;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
@@ -428,3 +429,317 @@ it('shows the land request instead of a failed command-line land when the job ha
     Native::visit('/lanes/job_code')->assertSee('Land request')
         ->assertDontSee('Landing failed')->assertDontSee('check red: tests/foo failed');
 });
+
+/**
+ * A lane whose newest land request went red, with the request's own actions (or none when null).
+ *
+ * @param  array<string, bool>|null  $actions
+ */
+function fakeRedLand(?array $actions, string $stage = 'red'): void
+{
+    $request = jobLandRequest($stage, ['status' => 'approved', 'reason' => 'gate red: 2 rules']);
+    if ($actions === null) {
+        unset($request['actions']);
+    } else {
+        $request['actions'] = [...$request['actions'], ...$actions];
+    }
+    Http::fake([DirectorUrl.'/api/v1/client/land-requests/aa_land' => Http::response($request)]);
+    fakeLandLane(landableJob(['land_request' => ['id' => 'aa_land', 'stage' => $stage, 'revision' => 42], 'actions' => ['land' => false]]));
+}
+
+it('offers Retry and Send back exactly when the red request\'s own actions say so', function (?array $actions, string $stage, bool $retry, bool $sendBack) {
+    pairJobLandAs();
+    fakeRedLand($actions, $stage);
+
+    $screen = Native::visit('/lanes/job_code');
+    $retry ? $screen->assertSee('Retry the land') : $screen->assertDontSee('Retry the land');
+    $sendBack ? $screen->assertSee('Send back') : $screen->assertDontSee('Send back');
+    expect($screen->instance()->canRetryLand())->toBe($retry)
+        ->and($screen->instance()->canSendBack())->toBe($sendBack);
+})->with([
+    'no actions' => [null, 'red', false, false],
+    'both false' => [['retry' => false, 'send_back' => false], 'red', false, false],
+    'retry only' => [['retry' => true, 'send_back' => false], 'red', true, false],
+    'send back only' => [['retry' => false, 'send_back' => true], 'red', false, true],
+    'both true' => [['retry' => true, 'send_back' => true], 'red', true, true],
+    'true outside red' => [['retry' => true, 'send_back' => true], 'landed', false, false],
+]);
+
+it('sends nothing when Retry or Send back is called without the action', function (?array $actions) {
+    pairJobLandAs();
+    fakeRedLand($actions);
+
+    Native::visit('/lanes/job_code')->set('sendBackNote', 'try again')->call('retryLand')->call('sendBackLand');
+    Http::assertNotSent(fn (Request $request) => $request->method() === 'POST');
+})->with([
+    'no actions' => [null],
+    'both false' => [['retry' => false, 'send_back' => false]],
+]);
+
+it('retries a red land with a keyed empty body, then follows the new request', function () {
+    pairJobLandAs();
+    $state = ['new' => jobLandRequest('pinning', ['id' => 'aa_land2', 'actions' => ['decide' => false, 'retry' => false, 'send_back' => false]])];
+    Http::fake([
+        DirectorUrl.'/api/v1/client/land-requests/aa_land/retry' => Http::response($state['new']),
+        DirectorUrl.'/api/v1/client/land-requests/aa_land2' => function () use (&$state) {
+            return Http::response($state['new']);
+        },
+    ]);
+    fakeRedLand(['retry' => true, 'send_back' => true]);
+
+    $screen = Native::visit('/lanes/job_code')->assertSee('The land went red.')
+        ->tap('Retry the land')
+        ->assertSee('The node is pinning the commit to land.')
+        ->assertDontSee('Retry the land')->assertDontSee('Send back');
+    Http::assertSent(fn (Request $request) => $request->method() === 'POST' && $request->url() === DirectorUrl.'/api/v1/client/land-requests/aa_land/retry'
+        && $request->hasHeader('Idempotency-Key') && $request->body() === '{}');
+
+    // The job still names the red request; the screen keeps following the new one.
+    $state['new'] = jobLandRequest('waiting_on_owner', ['id' => 'aa_land2']);
+    $screen->call('refresh')->assertSee('Waiting for an owner to confirm the pin')->assertDontSee('The land went red.');
+});
+
+it('sends a red land back with or without a note, then links to the new job', function (string $note, string $body) {
+    pairJobLandAs();
+    Http::fake([DirectorUrl.'/api/v1/client/land-requests/aa_land/send-back' => Http::response(['job_id' => 'job_next', 'intent_id' => 'int_1', 'state' => 'queued'])]);
+    fakeRedLand(['retry' => false, 'send_back' => true]);
+
+    $screen = Native::visit('/lanes/job_code')->assertDontSee('Sent back as a new job')
+        ->set('sendBackNote', $note)
+        ->tap('Send back')
+        ->assertSee('Sent back as a new job');
+    Http::assertSent(fn (Request $request) => $request->method() === 'POST' && $request->url() === DirectorUrl.'/api/v1/client/land-requests/aa_land/send-back'
+        && $request->hasHeader('Idempotency-Key') && $request->body() === $body);
+    expect($screen->instance()->sentBackJobId)->toBe('job_next')
+        ->and($screen->instance()->sendBackNote)->toBe('');
+    $screen->tap('Sent back as a new job')->assertNavigatedTo('/lanes/job_next');
+})->with([
+    'with a note' => ['Mind the lint rule.', '{"note":"Mind the lint rule."}'],
+    'without one' => ['', '{}'],
+]);
+
+it('offers no second Send back for a red request already sent back from this screen', function () {
+    pairJobLandAs();
+    Http::fake([DirectorUrl.'/api/v1/client/land-requests/aa_land/send-back' => Http::response(['job_id' => 'job_next', 'intent_id' => 'int_1', 'state' => 'queued'])]);
+    fakeRedLand(['retry' => false, 'send_back' => true]);
+
+    Native::visit('/lanes/job_code')->tap('Send back')->assertSee('Sent back as a new job')
+        ->assertDontSee('Send back')
+        ->call('sendBackLand');
+
+    expect(collect(Http::recorded())->filter(fn (array $pair) => $pair[0]->method() === 'POST')->count())->toBe(1);
+});
+
+/**
+ * A lane whose first send-back is answered by `$state['answers'][0]` (a lost answer) and the check by the next. Once
+ * `$state['moved']` is set, the red request no longer offers Send back and the lane lists a newer job.
+ *
+ * @param  array{moved: bool, stage: string, answers: list<mixed>}  $state
+ */
+function fakeLostSendBack(array &$state): void
+{
+    $red = jobLandRequest('red', ['status' => 'approved', 'reason' => 'gate red: 2 rules']);
+    $job = landableJob(['land_request' => ['id' => 'aa_land', 'stage' => 'red', 'revision' => 42], 'actions' => ['land' => false]]);
+    Http::fake([
+        DirectorUrl.'/api/v1/client/land-requests/aa_land/send-back' => function (Request $request) use (&$state) {
+            $answer = array_shift($state['answers']);
+
+            return $answer === 'lost' ? Http::failedConnection()($request) : Http::response(...$answer);
+        },
+        DirectorUrl.'/api/v1/client/land-requests/aa_land' => function () use (&$state, $red) {
+            return Http::response([...$red, 'stage' => $state['stage'], 'actions' => [...$red['actions'], 'retry' => false, 'send_back' => ! $state['moved']]]);
+        },
+        DirectorUrl.'/api/v1/client/intents/int_1' => function () use (&$state, $job) {
+            $next = ['job_id' => 'job_teammate', 'intent_id' => 'int_1', 'state' => 'queued', 'created_at' => '2026-11-30T10:00:00Z'];
+
+            return Http::response(['intent' => ['intent_id' => 'int_1', 'title' => 'Fix the widget', 'meta' => ['repo' => 'contextstack', 'lane' => 'fix-widget']],
+                'jobs' => $state['moved'] ? [$next, $job] : [$job],
+                'runs' => [['run_id' => 'run_1', 'job_id' => 'job_code', 'verdict' => 'pass', 'decision' => null]]]);
+        },
+    ]);
+    fakeLandLane($job);
+}
+
+/**
+ * @return list<array{string, list<string>}> every POST, as its body and Idempotency-Key
+ */
+function landPosts(): array
+{
+    return array_values(collect(Http::recorded(fn (Request $request) => $request->method() === 'POST'))
+        ->map(fn (array $pair): array => [$pair[0]->body(), $pair[0]->header('Idempotency-Key')])->all());
+}
+
+it('finds out whether a lost send-back arrived by repeating it exactly, and links its job', function (mixed $first, string $note, int $status, array $headers, string $words) {
+    pairJobLandAs();
+    $state = ['moved' => false, 'stage' => 'red', 'answers' => [$first, [['job_id' => 'job_next', 'intent_id' => 'int_1', 'state' => 'queued'], $status, $headers]]];
+    fakeLostSendBack($state);
+
+    $screen = Native::visit('/lanes/job_code')->set('sendBackNote', $note)->tap('Send back')->assertSee('Sending again with the same note is safe');
+    $state['moved'] = true;
+    // Reading the lane sends nothing, and a newer job on it proves nothing.
+    $screen->call('refresh')->assertSee(Lane::SendBackUnknown)->assertDontSee('Sent back as a new job');
+    expect(landPosts())->toHaveCount(1);
+
+    $screen->tap('Check whether it arrived')->assertSee($words)->assertDontSee('Check whether it arrived');
+    $posts = landPosts();
+    expect($posts)->toHaveCount(2)->and($posts[1])->toBe($posts[0])
+        ->and($screen->instance()->sentBackJobId)->toBe('job_next')
+        ->and($screen->instance()->sendBackPending)->toBeNull()
+        ->and($screen->instance()->sendBackNote)->toBe('');
+    $screen->tap($words)->assertNavigatedTo('/lanes/job_next');
+})->with([
+    'it had arrived' => ['lost', 'first note', 200, ['Idempotent-Replayed' => 'true'], 'Your earlier Send back had arrived'],
+    'it goes out now' => ['lost', 'first note', 201, [], 'Sent back as a new job'],
+    'no note' => ['lost', '', 200, ['Idempotent-Replayed' => 'true'], 'Your earlier Send back had arrived'],
+    'a note with lines' => ['lost', "two\r\nlines", 200, ['Idempotent-Replayed' => 'true'], 'Your earlier Send back had arrived'],
+    'a 502 after the write' => [['Bad Gateway', 502], 'first note', 200, ['Idempotent-Replayed' => 'true'], 'Your earlier Send back had arrived'],
+    'the Director\'s own 500' => [[['error' => 'x', 'code' => 'internal', 'detail' => 'boom'], 500], 'first note', 200, ['Idempotent-Replayed' => 'true'], 'Your earlier Send back had arrived'],
+]);
+
+it('says a lost send-back never arrived only when a still-red request refuses it as the Director\'s record shows', function (string $code) {
+    pairJobLandAs();
+    $state = ['moved' => false, 'stage' => 'red', 'answers' => ['lost', [['error' => 'Conflict', 'code' => $code, 'detail' => 'the lane moved on'], 409]]];
+    fakeLostSendBack($state);
+
+    $screen = Native::visit('/lanes/job_code')->set('sendBackNote', 'first note')->tap('Send back');
+    $state['moved'] = true;
+    $screen->call('refresh')->tap('Check whether it arrived')->assertSee(Lane::SendBackUndelivered)->assertSee('Your note, kept here:')
+        ->assertDontSee('Check whether it arrived')->assertDontSee('Sent back as a new job');
+    expect($screen->instance()->sendBackNote)->toBe('first note')
+        ->and($screen->instance()->sendBackPending)->toBeNull()
+        ->and($screen->instance()->sentBackJobId)->toBe('');
+})->with(['conflict', 'intent_finished']);
+
+it('keeps a lost send-back unknown, with its note and key, when the answer proves nothing', function (mixed $check, string $stage) {
+    pairJobLandAs();
+    $state = ['moved' => false, 'stage' => 'red', 'answers' => ['lost', $check, [['job_id' => 'job_next'], 200, ['Idempotent-Replayed' => 'true']]]];
+    fakeLostSendBack($state);
+
+    $screen = Native::visit('/lanes/job_code')->set('sendBackNote', 'first note')->tap('Send back');
+    $state['moved'] = true;
+    $state['stage'] = $stage;
+    $screen->call('refresh')->tap('Check whether it arrived')->assertSee('Check whether it arrived')->assertDontSee(Lane::SendBackUndelivered);
+    expect($screen->instance()->sendBackPending)->toBe('first note')->and($screen->instance()->sentBackJobId)->toBe('');
+
+    // The next check still repeats the first request.
+    $screen->tap('Check whether it arrived')->assertSee('Your earlier Send back had arrived');
+    $posts = landPosts();
+    expect($posts)->toHaveCount(3)->and($posts[1])->toBe($posts[0])->and($posts[2])->toBe($posts[0]);
+})->with([
+    'the key names another write' => [[['error' => 'x', 'code' => 'idempotency_conflict', 'detail' => 'x'], 409], 'red'],
+    'another 409' => [[['error' => 'x', 'code' => 'something_new', 'detail' => 'x'], 409], 'red'],
+    'no longer red' => [[['error' => 'x', 'code' => 'conflict', 'detail' => 'x'], 409], 'landed'],
+    'forbidden' => [[['error' => 'x', 'code' => 'forbidden', 'detail' => 'x'], 403], 'red'],
+    'not found' => [[['error' => 'x', 'code' => 'not_found', 'detail' => 'x'], 404], 'red'],
+    'unprocessable' => [[['error' => 'x', 'code' => 'invalid_request', 'detail' => 'x'], 422], 'red'],
+    'too many' => [[['error' => 'x', 'code' => 'rate_limited', 'detail' => 'x'], 429], 'red'],
+    'lost again' => ['lost', 'red'],
+    'a 502 again' => [['Bad Gateway', 502], 'red'],
+]);
+
+it('keeps a lost send-back\'s note on screen when the Director refuses the credential', function (string $where) {
+    pairJobLandAs();
+    $state = ['moved' => false, 'stage' => 'red', 'answers' => ['lost', [['error' => 'Unauthorized', 'code' => 'unauthenticated'], 401]], 'refuse' => false];
+    Http::fake([DirectorUrl.'/api/v1/client/land-requests/aa_land' => function () use (&$state) {
+        return $state['refuse'] ? Http::response(['error' => 'Unauthorized', 'code' => 'unauthenticated'], 401) : null;
+    }]);
+    fakeLostSendBack($state);
+
+    $screen = Native::visit('/lanes/job_code')->set('sendBackNote', 'first note')->tap('Send back');
+    $state['moved'] = true;
+    $screen->call('refresh');
+    $state['refuse'] = $where === 'the read before it';
+    $screen->tap('Check whether it arrived')->assertSet('signedOut', true)
+        ->assertSee(Lane::SendBackSignedOut)->assertSee('first note')->assertSee('Pair again')
+        ->assertDontSee('Check whether it arrived')->assertDontSee('Fix the widget');
+
+    // Nothing more is sent for it from here.
+    $posts = count(landPosts());
+    $screen->call('sendBackLand');
+    expect(landPosts())->toHaveCount($posts);
+})->with(['the check itself', 'the read before it']);
+
+it('neither shows nor sends a note once this device has another credential, and keeps it while that is unknown', function () {
+    pairJobLandAs();
+    $state = ['moved' => false, 'stage' => 'red', 'answers' => ['lost']];
+    fakeLostSendBack($state);
+    $screen = Native::visit('/lanes/job_code')->set('sendBackNote', 'first note')->tap('Send back');
+    $state['moved'] = true;
+    $screen->call('refresh')->assertSee('first note');
+
+    // The Keychain cannot be read just now.
+    $record = json_encode(savedPairing());
+    Native::fakeBridge()->respondTo('SecureStorage.Get', fn (): array => ['status' => 'error', 'code' => 'x', 'message' => 'x']);
+    $screen->call('refresh');
+    expect($screen->instance()->sendBackPending)->toBe('first note');
+    Native::fakeBridge()->respondTo('SecureStorage.Get', fn (): array => ['value' => $record]);
+    $screen->call('refresh')->assertSee('first note');
+
+    // Paired as someone else.
+    $other = json_encode([...json_decode($record, true), 'credential_id' => 'cred_other', 'token' => 'csd_other']);
+    Native::fakeBridge()->respondTo('SecureStorage.Get', fn (): array => ['value' => $other]);
+    $screen->call('sendBackLand')->assertDontSee('first note')->assertDontSee('Check whether it arrived');
+    expect(landPosts())->toHaveCount(1)->and($screen->instance()->sendBackPending)->toBeNull();
+});
+
+it('keeps the Retry key when a 5xx may have followed the write', function () {
+    pairJobLandAs();
+    Http::fake([DirectorUrl.'/api/v1/client/land-requests/aa_land/retry' => Http::response('Bad Gateway', 502)]);
+    fakeRedLand(['retry' => true, 'send_back' => false]);
+
+    Native::visit('/lanes/job_code')->tap('Retry the land')->assertSee('Retrying again is safe')->tap('Retry the land');
+
+    $posts = landPosts();
+    expect($posts)->toHaveCount(2)->and($posts[1])->toBe($posts[0]);
+});
+
+it('keeps a lost send-back\'s note until the Director answers, so asking again never starts a second job', function () {
+    pairJobLandAs();
+    Http::fake([DirectorUrl.'/api/v1/client/land-requests/aa_land/send-back' => Http::sequence()
+        ->pushFailedConnection()
+        ->push(['job_id' => 'job_next', 'intent_id' => 'int_1', 'state' => 'queued'], 201)]);
+    fakeRedLand(['retry' => false, 'send_back' => true]);
+    $posts = fn () => collect(Http::recorded())->filter(fn (array $pair) => $pair[0]->method() === 'POST')
+        ->map(fn (array $pair) => [$pair[0]->body(), $pair[0]->header('Idempotency-Key')])->values();
+
+    $screen = Native::visit('/lanes/job_code')->set('sendBackNote', 'first note')->tap('Send back')
+        ->assertSee('Sending again with the same note is safe');
+    expect($screen->instance()->sendBackPending)->toBe('first note');
+
+    $screen->set('sendBackNote', 'a different note')->tap('Send back')->assertSee('will not start a second job');
+    expect($screen->instance()->sendBackNote)->toBe('first note')->and($posts())->toHaveCount(1);
+
+    $screen->tap('Send back')->assertSee('Sent back as a new job');
+    $sent = $posts();
+    expect($sent)->toHaveCount(2)->and($sent[1])->toBe($sent[0])->and($sent[0][0])->toBe('{"note":"first note"}')
+        ->and($screen->instance()->sendBackPending)->toBeNull();
+});
+
+it('refuses a send-back note over 4,000 bytes and sends nothing', function () {
+    pairJobLandAs();
+    fakeRedLand(['retry' => false, 'send_back' => true]);
+
+    // 2,001 two-byte characters: under 4,000 characters but over 4,000 bytes.
+    Native::visit('/lanes/job_code')->set('sendBackNote', str_repeat('é', 2001))->tap('Send back')
+        ->assertSee('The note is too long: keep it to 4,000 bytes. Nothing was sent.')
+        ->assertDontSee('Sent back as a new job');
+    Http::assertNotSent(fn (Request $request) => $request->method() === 'POST');
+});
+
+it('shows the Director\'s reason when a retry or send-back is refused with 409', function (string $button, string $path) {
+    pairJobLandAs();
+    Http::fake([DirectorUrl.'/api/v1/client/land-requests/aa_land/'.$path => Http::response(['error' => 'Conflict', 'code' => 'conflict',
+        'detail' => 'the land request is no longer in the required state'], 409)]);
+    fakeRedLand(['retry' => true, 'send_back' => true]);
+
+    Native::visit('/lanes/job_code')->tap($button)
+        ->assertSee('the land request is no longer in the required state')
+        ->assertDontSee('Sent back as a new job')
+        ->assertSee('The land went red.');
+    Http::assertSent(fn (Request $request) => $request->method() === 'POST' && $request->url() === DirectorUrl.'/api/v1/client/land-requests/aa_land/'.$path);
+    expect(collect(Http::recorded())->filter(fn (array $pair) => $pair[0]->method() === 'GET' && $pair[0]->url() === DirectorUrl.'/api/v1/client/land-requests/aa_land')->count())
+        ->toBeGreaterThanOrEqual(2);
+})->with([
+    'retry' => ['Retry the land', 'retry'],
+    'send back' => ['Send back', 'send-back'],
+]);

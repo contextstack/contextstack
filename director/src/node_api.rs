@@ -24,14 +24,16 @@ const H_INSTALLATION: &str = "contextstack-installation";
 
 /// Add the headers every node-route answer carries (§2).
 pub fn stamp(reply: &mut Reply, installation: &str) {
+    stamp_installation(reply, installation);
     let supported = SUPPORTED.map(|v| v.to_string()).join(",");
-    for (name, value) in [
-        (H_INSTALLATION, installation),
-        (H_SUPPORTED, supported.as_str()),
-    ] {
-        if let Ok(v) = HeaderValue::from_str(value) {
-            reply.headers_mut().insert(name, v);
-        }
+    if let Ok(value) = HeaderValue::from_str(&supported) {
+        reply.headers_mut().insert(H_SUPPORTED, value);
+    }
+}
+
+pub(crate) fn stamp_installation(reply: &mut Reply, installation: &str) {
+    if let Ok(value) = HeaderValue::from_str(installation) {
+        reply.headers_mut().insert(H_INSTALLATION, value);
     }
 }
 

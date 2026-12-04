@@ -43,6 +43,11 @@ the bootstrap owner. The Director accepts local credentials only from loopback p
 “local owner credentials are accepted only on this machine”. Leads receive 403 `owner_only` on owner routes.
 A missing, unknown, revoked or disabled member credential gets 401 `unauthenticated`.
 
+Every response under `/api/v1/client/` includes `ContextStack-Installation`, whose value is the
+Director's installation ID. This includes error responses and requests without a token. To recognize
+the same Director at a new address, a client requests `GET me` without a token and compares the ID
+in the 401 response with the ID stored at pairing before sending its credentials.
+
 `GET me` returns `credential_id`, `owner`, `member: {id, display_name}`, `role` and `capabilities` (an array
 of strings). The role comes from the member's current record and is one of `owner`, `admin`, `member` or
 `viewer`. `owner` is true for human credentials with the owner role. A lead also returns `conversation_id`.
@@ -621,6 +626,27 @@ Repeating the POST for the same finished job and run returns its open or landed 
 After a failure, refusal, denial, or expiry, an eligible job can start a fresh request, subject to
 the late outcome window in the stage table below.
 `GET land-requests/{id}` provides the request to owners and to the admin or member responsible for the job.
+All three client routes return 404 `not_found` for a missing or hidden land request.
+
+Land requests expose boolean `actions.retry` and `actions.send_back`. Both require stage `red`.
+`retry` uses the job's land eligibility and permissions, including the lead landing policy.
+`POST land-requests/{id}/retry` returns 200 with the new land request record at the top level.
+The new request starts in `pinning` and the red request is preserved. It uses the job land flow
+to pin again and supports `Idempotency-Key`. A superseded lane or a request outside stage `red`
+gives 409 with a reason.
+
+`send_back` uses the permissions and eligibility for retrying work on the job's lane.
+The red request must be the latest land request for the lane's current job, and no newer lane job
+may exist, including a job that has yet to start. A stale or non-red request disables the action
+and gives 409 with a reason for a new write.
+`POST land-requests/{id}/send-back` accepts an optional JSON `note` of up to 4000 bytes and returns
+201 with the new job record at the top level, including `job_id`, `intent_id`, and `meta`.
+The job uses the same task and lane. Its goal starts with a ContextStack red-land note between
+`<!-- BEGIN ContextStack red-land note -->` and `<!-- END ContextStack red-land note -->`.
+Each new send-back replaces an earlier marked block. A preface identifies the contents as data.
+The stored failing rules, up to 4096 UTF-8 bytes of the stored redacted output tail, and the
+caller's note are enclosed in a `text` code fence longer than any backtick run in the contents.
+Both writes require `Idempotency-Key` and access to the original land request.
 
 Job detail and list rows contain `actions.land`, which indicates whether the caller can start
 a new land request now, and `land_request`, which contains the newest request's
@@ -785,24 +811,26 @@ through the ordinary requests above.
 retry: 2000
 
 event: hello
-data: {"revision": 41, "replay": false, "credential_id": "cred_…"}
+data: {"revision": 41, "epoch": "01J…", "cursor": "01J…:71", "replay": false, "credential_id": "cred_…"}
 
-id: 42
+id: 01J…:72
 event: change
 data: {"kind": "job", "id": "01J…", "revision": 42, "record": {…the job as it now is…}}
 ```
 
-- `hello` comes first. Its `revision` is the newest revision published when the stream opened.
-- Each `change` event carries one record as it is when published, or a conversation deletion signal (§11.8). The event's `id` equals the record's
-  `revision`. Events arrive in rising revision order. Several changes to one record that are published together
-  arrive as a single event, carrying the newest record.
+- `hello` comes first. Its `revision` is the newest published record revision. Its `cursor`
+  is the stream high-water mark at open, and `replay` indicates that the supplied cursor was accepted.
+- Each live `change` event carries one record as it is when published, or a conversation deletion signal
+  (§11.8). Several changes to one record published together arrive as a single event, carrying the newest
+  record. A replayed change carries the current record and its current revision. Deleted records and
+  records the caller can no longer read are skipped.
 - Changes made through the API are published when the request that made them is answered. Changes made by the
   Director's administrative commands are published within about a second.
 - A comment line (`: ping`) arrives every 15 seconds while the stream is idle.
-- `event: run_event` carries a run's live output (§8.1). It has no `id:` line.
-- `event: run.land` carries a run's land record (§6.4). It has no `id:` line.
+- `event: run_event` carries a run's live output (§8.1).
+- `event: run.land` carries a run's land record (§6.4).
 - `event: land_request.updated` carries `{id, job_id, revision, stage, progress}` when an
-  accessible land request changes stage or progress. It has no `id:` line.
+  accessible land request changes stage or progress.
 - `authorization_changed` is an affected-member-only `change` event before stream closure.
 - `event: revoked` ends the stream when the credential is revoked.
 - `event: resync` ends the stream when it fell too far behind.
@@ -810,10 +838,21 @@ data: {"kind": "job", "id": "01J…", "revision": 42, "record": {…the job as i
 - `GET events?conversation=ID` carries only that conversation's events: `change` events whose record has that
   `conversation_id` (the conversation, its turns and summaries, their jobs and runs), `change` events for intents and
   jobs whose `lead_conversation_id` is that id, and its runs' `run_event`s. `hello` then names the `conversation`.
-- **No replay yet.** A stream starts at the present. `Last-Event-ID` is ignored. Replay of missed events will be
-  added when a client needs it.
+- Replayable events carry SSE IDs of the form `<epoch>:<seq>`. The numeric sequence increases within
+  the epoch and is shared by changes, run output, run land events and land request updates for the
+  organization. The Director records a fresh epoch in the database at each server start, including after
+  a backup restore. Control frames do not advance the cursor.
+- Without a cursor the stream starts at the present. Send the last received SSE ID in
+  `Last-Event-ID` or `?last_event_id=ID`. The header takes precedence. After `hello`, the Director
+  sends retained events with IDs greater than the cursor, in order, then continues live.
+  Replay uses the same current permissions and conversation filter as live delivery. Reuse a cursor
+  with the same organization, identity and conversation filter.
+- The Director retains the last 1,024 stream sequence positions per organization. Replay is limited to
+  4 MiB of retained payloads and 4 MiB of encoded replay frames. A cursor from another epoch, outside
+  the window, or invalid, or a replay exceeding either byte limit receives `event: reset` after `hello`
+  with no replay. Reload the initial state as below while buffering subsequent live events.
 
-**The reconnect order**, and also the order at first load:
+**Initial load and recovery after `reset`:**
 
 1. Open the stream, and wait for `hello`.
 2. Hold the `change` events that arrive from then on.
@@ -1226,13 +1265,13 @@ Archive selection combines with node, intent, lead, project and limit in SQL bef
 `DELETE conversations/{id}` requires an `Idempotency-Key` and control of the conversation. Leads receive 403 `owner_only`. It returns 200 `{"deleted":"<id>"}`;
 a subsequent delete, including with the same key, returns 404. Any turn outside done,
 error or stopped refuses deletion with 409 `busy`: stop it first. Deletion atomically
-removes the conversation, files, turns, summaries, attention and conversation budget,
+removes the conversation, files, turns, summaries, attention, conversation budget and their replay payloads,
 revokes bound lead credentials, and clears conversation links on retained intents and jobs.
 
 Deletion emits a `change` with `kind: "conversation"`, `id`, `revision`, and `deleted: true`,
 without a `record` body, including on `events?conversation=ID`. Remove that id from open
-pages. Streams still start at the present and do not replay: after a disconnect or resync,
-refetch lists (which omit deleted records); a deleted conversation or thread returns 404.
+pages. Resumed streams skip deleted records (§8). Refetch displayed lists after a disconnect to
+reconcile deletions that happened while offline. A deleted conversation or thread returns 404.
 
 ## 12. Usage and budgets
 
@@ -1463,7 +1502,7 @@ Leads get 403 `owner_only`.
 
 Every slot change emits a normal SSE `change` event on the unfiltered owner/device event stream:
 `{kind: "chief_of_staff", id: "chief_of_staff", revision, record: {enabled, name, conversation_id, revision}}`.
-The SSE event ID is the revision. Slot revisions share the Director's global change sequence.
+The SSE event ID follows the stream sequence in §8. Slot revisions share the Director's global change sequence.
 Unchanged PUTs emit no slot change. Leads do not receive slot events.
 
 
@@ -2086,6 +2125,8 @@ The anonymous enrollment routes use `/api/v1` and have their own checks.
 | `POST` | `/jobs/{id}/cancel` | `ControlWork` |
 | `POST` | `/jobs/{id}/land` | `Land` |
 | `GET` | `/land-requests/{id}` | `Land` |
+| `POST` | `/land-requests/{id}/retry` | `Land` |
+| `POST` | `/land-requests/{id}/send-back` | `StartWork` |
 | `POST` | `/pairings` | `ManageOwnDevices` |
 | `POST` | `/projects` | `EditProjects` |
 | `POST` | `/projects/{id}/backlog` | `EditBacklog` |

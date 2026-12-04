@@ -2,6 +2,7 @@
 """browser-broker regression (goal.md). Offline: a fake Chrome on the debugging pipe, no real browser."""
 import json
 import os
+import selectors
 import shutil
 import signal
 import socket
@@ -73,19 +74,22 @@ def start(root, cfg, log, extra=(), env=None):
                              "--chrome", str(FAKE), *extra], env={**hermetic_env(), 'FAKE_CHROME_LOG': str(log), **(env or {})},
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
     BROKERS.append(proc)
-    deadline = time.time() + 20
-    while time.time() < deadline and proc.poll() is None:
-        if all((root / "sockets" / (n + ".sock")).is_socket() for n in SETS):
-            return proc, json.loads(proc.stdout.readline())
-        time.sleep(0.05)
-    return proc, None
+    # The broker announces readiness after it starts serving every socket.
+    with selectors.DefaultSelector() as selector:
+        selector.register(proc.stdout, selectors.EVENT_READ)
+        line = proc.stdout.readline() if selector.select(timeout=20) else ""
+    if not line:
+        stop(proc)
+        return proc, None
+    return proc, json.loads(line)
 
 
 def stop(proc):
     if proc.poll() is None:
         proc.send_signal(signal.SIGTERM)
         try:
-            proc.wait(timeout=20)
+            # Allow for both Chrome's close and reap deadlines plus socket shutdown.
+            proc.wait(timeout=30)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
@@ -203,15 +207,21 @@ def lifecycle(root, cfg, log, proc):
     code = stop(proc)
     expect(code == 0 and not any((root / "sockets").iterdir()) and fake_log(log)[-1].get("method") == "Browser.close",
            "SIGTERM closes Chrome (Browser.close) and removes the sockets", (code, list((root / "sockets").iterdir())))
-    stale = socket.socket(socket.AF_UNIX)
-    stale.bind(str(root / "sockets/public.sock"))
-    stale.close()
+    public = root / "sockets/public.sock"
+    public.unlink(missing_ok=True)
+    with socket.socket(socket.AF_UNIX) as stale:
+        stale.bind(str(public))
     proc, ready = start(root, cfg, log)
     expect(ready is not None, "a stale socket is replaced")
-    stop(proc)
-    (root / "sockets/public.sock").write_text("not a socket")
-    refuses(root, cfg, "is not a socket", "a non-socket at the socket path refuses startup and is kept")
-    (root / "sockets/public.sock").unlink()
+    code = stop(proc)
+    expect(code == 0 and not public.exists(), "the restarted broker shuts down and removes its socket", code)
+    non_socket_root = root.parent / "non-socket"
+    fixture = non_socket_root / "sockets/public.sock"
+    fixture.parent.mkdir(parents=True, mode=0o700)
+    with fixture.open("x") as file:
+        file.write("not a socket")
+    refuses(non_socket_root, cfg, "is not a socket", "a non-socket at the socket path refuses startup")
+    expect(fixture.is_file() and fixture.read_text() == "not a socket", "the non-socket file is kept")
     os.chmod(root / "sockets", 0o777)
     refuses(root, cfg, "not group/world-writable", "a world-writable socket directory refuses startup")
     os.chmod(root / "sockets", 0o700)

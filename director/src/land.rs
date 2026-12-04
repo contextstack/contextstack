@@ -355,7 +355,7 @@ pub fn post_land(state: &State, call: &Call, node_id: i64, node_name: &str, run_
                 stream["conversation_id"] = json!(conversation);
                 stream[field] = json!(cid);
             }
-            state.hub.land_events(vec![stream]);
+            state.hub.land_events(&db, vec![stream]);
             crate::logf!(
                 "run {run_id}: land {} ({land_id})",
                 body["state"].as_str().unwrap_or("?")

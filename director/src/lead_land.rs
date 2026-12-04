@@ -226,14 +226,8 @@ pub(crate) fn standalone_visible(
     id: &str,
 ) -> rusqlite::Result<bool> {
     if client.kind == crate::access::Kind::Lead {
-        let job: Option<String> = db
-            .query_row(
-                "SELECT job_id FROM action_approvals WHERE +org_id = :org_id AND id=?1
-             AND json_extract(request,'$.kind')='land' AND job_id IS NOT NULL",
-                [id],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let job =
+            standalone_record(db, id)?.and_then(|row| row["job_id"].as_str().map(str::to_owned));
         return job.map_or(Ok(false), |job| {
             crate::lead::visible(db, client, Record::Job, &job)
         });
@@ -246,12 +240,58 @@ pub(crate) fn standalone_visible(
     )?.exists(params![id, client.member.scope.role == Some(crate::access::Role::Owner), client.member_id()])
 }
 
+pub(crate) fn standalone_record(
+    db: &ScopedConnection,
+    id: &str,
+) -> rusqlite::Result<Option<Value>> {
+    if !db
+        .prepare("SELECT 1 FROM land_requests WHERE +org_id = :org_id AND approval_id=?1")?
+        .exists([id])?
+    {
+        return Ok(None);
+    }
+    Ok(record(db, id)?.filter(|row| row["job_id"].is_string()))
+}
+
+pub(crate) fn job_intent(db: &ScopedConnection, job: &str) -> rusqlite::Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT intent_id FROM jobs WHERE +org_id = :org_id AND job_id=?1",
+            [job],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+pub(crate) fn add_actions(
+    db: &ScopedConnection,
+    client: &Client,
+    row: &mut Value,
+) -> rusqlite::Result<()> {
+    use crate::policy::{Capability, land_action_allowed};
+    let job = text(row, "job_id");
+    let red = stage(row) == "red" && !job.is_empty();
+    let retry = red
+        && land_action_allowed(db, client, row, Capability::Land)?
+        && matches!(job_land(db, job)?, JobLand::Ready { run, .. } if row["target_run_id"] == run);
+    let send_back = red
+        && land_action_allowed(db, client, row, Capability::StartWork)?
+        && current_send_back(db, row)?
+        && crate::work::additional_job_block(db, &job_intent(db, job)?.unwrap_or_default())?
+            .is_none();
+    row["actions"]["retry"] = json!(retry);
+    row["actions"]["send_back"] = json!(send_back);
+    Ok(())
+}
+
 fn standalone_reply(db: &ScopedConnection, client: &Client, id: &str) -> rusqlite::Result<Reply> {
     if !standalone_visible(db, client, id)? {
         return Ok(missing());
     }
     let mut row = record(db, id)?.unwrap_or_default();
     row["conversation_id"] = Value::Null;
+    add_actions(db, client, &mut row)?;
     Ok(json(200, &with_stage(row)))
 }
 
@@ -275,6 +315,24 @@ pub fn detail(state: &State, client: &Client, id: &str) -> Reply {
 }
 
 pub fn request_job(state: &State, call: &Call, client: &Client, job: &str) -> Reply {
+    request_job_land(state, call, client, job, None)
+}
+
+pub fn retry(state: &State, call: &Call, client: &Client, id: &str) -> Reply {
+    let key = match crate::work::key(call) {
+        Ok(key) => key,
+        Err(no) => return no.reply(),
+    };
+    request_job_land(state, call, client, "", Some((id, &key)))
+}
+
+fn request_job_land(
+    state: &State,
+    call: &Call,
+    client: &Client,
+    job: &str,
+    retry: Option<(&str, &str)>,
+) -> Reply {
     let body: Value = serde_json::from_slice(&call.body).unwrap_or_default();
     // Lead credentials are always lead requests. An owner's own `cs mcp` marks its requests as a lead's so D16
     // applies; the marker is ignored for anyone else, so a member cannot opt out of owner confirmation.
@@ -285,8 +343,37 @@ pub fn request_job(state: &State, call: &Call, client: &Client, job: &str) -> Re
     let result = (|| -> rusqlite::Result<Reply> {
         crate::action_approvals::expire_land_requests(&db)?;
         let tx = write_tx(&mut db)?;
+        let retry_write =
+            retry.map(|(id, key)| (id, key, crate::work::content("land_retry", id, &body)));
+        let original = if let Some((id, key, sha)) = &retry_write {
+            match crate::work::scoped_prior_with(&tx, key, sha, client, |kind, id| {
+                if kind == Record::ActionApproval {
+                    standalone_visible(&tx, client, id)
+                } else {
+                    crate::lead::visible(&tx, client, kind, id)
+                }
+            }) {
+                Ok(Some((_, id))) => return standalone_reply(&tx, client, &id),
+                Ok(None) => {}
+                Err(no) => return Ok(no.reply()),
+            }
+            let Some(row) = standalone_record(&tx, id)? else {
+                return Ok(missing());
+            };
+            if stage(&row) != "red" {
+                return Ok(conflict());
+            }
+            if !current_job_pin(&tx, &row)? {
+                return Ok(refusal(409, "conflict", STALE_PIN, Value::Null));
+            }
+            row
+        } else {
+            Value::Null
+        };
+        let job = original["job_id"].as_str().unwrap_or(job);
         let (repo, lane, run) = match job_land(&tx, job)? {
             JobLand::Ready { repo, lane, run } => (repo, lane, run),
+            _ if retry.is_some() => return Ok(conflict()),
             JobLand::Replay(id) => return standalone_reply(&tx, client, &id),
             JobLand::Missing => return Ok(missing()),
             JobLand::Blocked => return Ok(conflict()),
@@ -299,10 +386,108 @@ pub fn request_job(state: &State, call: &Call, client: &Client, job: &str) -> Re
             Some(job),
             lead_requested,
         )?;
+        if let Some((_, key, sha)) = retry_write {
+            crate::work::remember(&tx, key, &sha, Record::ActionApproval, &id, client)?;
+        }
         tx.commit()?;
         standalone_reply(&db, client, &id)
     })();
     result.unwrap_or_else(|e| internal(&e))
+}
+
+pub fn send_back(state: &State, call: &Call, client: &Client, id: &str) -> Reply {
+    let key = match crate::work::key(call) {
+        Ok(key) => key,
+        Err(no) => return no.reply(),
+    };
+    let body: Value = if call.body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&call.body) {
+            Ok(body) => body,
+            Err(_) => return bad("supply an optional note in a JSON object"),
+        }
+    };
+    let note = match body.get("note") {
+        None if body.is_object() => "",
+        Some(Value::String(note)) if note.len() <= 4000 => note,
+        _ => return bad("note must be a string of at most 4000 bytes"),
+    };
+    let mut db = state.store.db();
+    let result = (|| -> rusqlite::Result<Reply> {
+        let tx = write_tx(&mut db)?;
+        let Some(row) = standalone_record(&tx, id)? else {
+            return Ok(missing());
+        };
+        if stage(&row) != "red" {
+            return Ok(conflict());
+        }
+        let job_id = text(&row, "job_id");
+        let Some(job) = crate::records::one(&tx, Record::Job, job_id)? else {
+            return Ok(missing());
+        };
+        let intent_id = text(&job, "intent_id");
+        let Some(intent) = crate::records::one(&tx, Record::Intent, intent_id)? else {
+            return Ok(missing());
+        };
+        let mut meta = job["meta"].as_object().cloned().unwrap_or_default();
+        meta.insert("retry_of".into(), json!(job_id));
+        let root = meta
+            .get("retry_root")
+            .and_then(Value::as_str)
+            .unwrap_or(job_id);
+        meta.insert("retry_root".into(), json!(root));
+        let attempt = meta
+            .get("attempt")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1);
+        meta.insert(
+            "attempt".into(),
+            json!(attempt.saturating_add(1).to_string()),
+        );
+        let body = serde_json::Map::from_iter([
+            ("node".into(), intent["node"].clone()),
+            ("spec".into(), intent["spec"].clone()),
+            ("task".into(), intent["task"].clone()),
+            ("from_job".into(), json!(job_id)),
+            ("meta".into(), json!(meta)),
+        ]);
+        Ok(crate::work::add_job_in(
+            state,
+            tx,
+            client,
+            intent_id,
+            (&key, &body),
+            Some((&row, &red_note(&row, note))),
+        ))
+    })();
+    result.unwrap_or_else(|e| internal(&e))
+}
+
+fn red_note(row: &Value, note: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut data = String::new();
+    let attempt = row["outcome"]["attempts"]
+        .as_array()
+        .and_then(|attempts| attempts.last());
+    if let Some(detail) = attempt {
+        if let Some(rules) = detail["failed"].as_array() {
+            data.push_str("\n\nFailing rules");
+            for rule in rules.iter().filter_map(Value::as_str) {
+                let _ = write!(data, "\n- {rule}");
+            }
+        }
+        if let Some(tail) = detail["output_tail"].as_str() {
+            let start = tail.ceil_char_boundary(tail.len().saturating_sub(4096));
+            let _ = write!(data, "\n\nRedacted output tail\n{}", &tail[start..]);
+        }
+    }
+    if !note.is_empty() {
+        let _ = write!(data, "\n\nCaller note\n{note}");
+    }
+    data
 }
 
 pub(crate) enum JobLand {
@@ -437,6 +622,45 @@ pub(crate) fn current_job_pin(db: &ScopedConnection, row: &Value) -> rusqlite::R
         job,
         text(row, "target_run_id"),
     )
+}
+
+pub(crate) fn send_back_refusal(db: &ScopedConnection, row: &Value) -> Option<Reply> {
+    match current_send_back(db, row) {
+        Ok(true) => None,
+        Ok(false) => Some(refusal(
+            409,
+            "conflict",
+            "The red request is no longer current on the lane.",
+            Value::Null,
+        )),
+        Err(e) => Some(internal(&e)),
+    }
+}
+
+fn current_send_back(db: &ScopedConnection, row: &Value) -> rusqlite::Result<bool> {
+    if !current_job_pin(db, row)? {
+        return Ok(false);
+    }
+    let job = text(row, "job_id");
+    let latest_request: Option<String> = db
+        .query_row(LATEST_JOB_REQUEST, [job], |r| r.get(0))
+        .optional()?;
+    if latest_request.as_deref() != Some(text(row, "id")) {
+        return Ok(false);
+    }
+    // The land pin only considers finished jobs. A new attempt supersedes send-back as soon as it exists.
+    db.prepare(
+        "SELECT 1 FROM (SELECT j.job_id
+         FROM (SELECT rowid,* FROM jobs WHERE +org_id = :org_id) j
+         JOIN (SELECT * FROM intents WHERE +org_id = :org_id) i ON i.intent_id=j.intent_id
+         JOIN (SELECT node_id FROM jobs WHERE +org_id = :org_id AND job_id=?1) pin
+           ON pin.node_id=j.node_id
+         WHERE json_extract(i.meta,'$.repo')=?2 AND json_extract(i.meta,'$.lane')=?3
+           AND COALESCE(json_extract(i.meta,'$.repo_read_only'),'false')='false'
+           AND COALESCE(json_extract(i.meta,'$.agent'),'') NOT IN ('gate','reviewer')
+         ORDER BY j.created_at DESC,j.rowid DESC LIMIT 1) WHERE job_id=?1",
+    )?
+    .exists(params![job, text(row, "repo"), text(row, "lane")])
 }
 
 // Match reviewer runs to the target builder's project (or its projectless

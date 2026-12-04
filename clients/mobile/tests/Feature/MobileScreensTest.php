@@ -64,9 +64,8 @@ it('pairs with a code and keeps only the device token', function () {
 
     $connection = app(ConnectionStore::class)->resolve();
     expect($connection->token)->toBe('csd_new')->and($connection->credentialId)->toBe('cred_ipad');
-    Native::fakeBridge()->assertStored(ConnectionStore::TokenKey, 'csd_new');
-    expect(file_get_contents(config('client.settings_path')))->not->toContain('csd_new')
-        ->and(json_decode((string) file_get_contents(config('client.settings_path')), true))->toMatchArray(['installation' => 'inst_fixture']);
+    expect(savedPairing())->toMatchArray(['url' => DirectorUrl, 'token' => 'csd_new', 'installation' => 'inst_fixture'])
+        ->and(is_file(config('client.settings_path')))->toBeFalse();
     Http::assertSent(fn (Request $request) => $request->url() === DirectorUrl.'/api/v1/pair' && $request['code'] === 'ABCD-1234');
 });
 
@@ -75,8 +74,7 @@ it('refuses a pairing answer that names no installation, and saves nothing', fun
 
     Native::test(Connect::class)->input('code', 'ABCD-1234')->tap('Pair')->assertNoNavigation();
 
-    $settings = (string) config('client.settings_path');
-    expect(is_file($settings) ? (string) file_get_contents($settings) : '')->not->toContain('cred_ipad');
+    expect(savedPairing())->toBe([])->and(app(ConnectionStore::class)->isConnected())->toBeFalse();
 });
 
 it('explains a refused pairing code', function () {
@@ -192,20 +190,9 @@ it('refreshes and explains when the approval was already decided', function () {
         ->assertSee('already decided, or it no longer waits on you');
 });
 
-it('moves a token an earlier build left in the file into the Keychain', function () {
-    $path = config('client.settings_path');
-    mkdir(dirname($path), 0700, true);
-    file_put_contents($path, json_encode(['url' => DirectorUrl, 'token' => 'csd_old', 'credential_id' => 'cred_ipad', 'name' => 'ipad']));
-
-    expect(app(ConnectionStore::class)->resolve()->token)->toBe('csd_old');
-    Native::fakeBridge()->assertStored(ConnectionStore::TokenKey, 'csd_old');
-    expect(file_get_contents($path))->not->toContain('csd_old')->toContain('cred_ipad');
-    expect(app(ConnectionStore::class)->resolve()->token)->toBe('csd_old');
-});
-
-it('keeps a paired device paired when the Keychain does not give its token, and says so instead of asking to pair again', function () {
+it('keeps a paired device paired when the Keychain cannot be read, and says so instead of asking to pair again', function () {
     pairDevice();
-    Native::fakeBridge()->respondTo('SecureStorage.Get', fn () => ['value' => null]);
+    Native::fakeBridge()->respondTo('SecureStorage.Get', fn () => ['status' => 'error', 'code' => 'x', 'message' => 'locked']);
 
     expect(app(ConnectionStore::class)->isConnected())->toBeTrue();
     Native::visit('/projects')->assertSee('could not be read from the Keychain just now')->assertNoNavigation();
@@ -289,16 +276,6 @@ it('explains when the Director refuses this credential device management', funct
 
     Native::test(Devices::class)->assertSee('does not let this credential manage devices');
 });
-
-function lockApp(int $afterSeconds = 60): AppLock
-{
-    $lock = app(AppLock::class);
-    $lock->setAfterSeconds($afterSeconds);
-    $lock->enable();
-    app()->forgetInstance(AppLock::class);
-
-    return app(AppLock::class);
-}
 
 it('turns the app lock on only after the device unlock succeeds', function () {
     pairDevice();

@@ -107,10 +107,8 @@ it('reads an invite link pasted into the code field, and joins only after confir
     Http::assertSent(fn (Request $request) => $request->url() === DirectorUrl.'/api/v1/client/me' && $request->header('Authorization') === ['Bearer csd_invited']);
     $connection = app(ConnectionStore::class)->resolve();
     expect($connection->token)->toBe('csd_invited')->and($connection->credentialId)->toBe('cred_new')
-        ->and(json_decode((string) file_get_contents(config('client.settings_path')), true))->toMatchArray(['installation' => 'inst_fixture']);
-    Native::fakeBridge()->assertStored(ConnectionStore::TokenKey, 'csd_invited');
-    $saved = (string) file_get_contents(config('client.settings_path'));
-    expect($saved)->not->toContain('csd_invited')->not->toContain(InviteCode);
+        ->and(savedPairing())->toMatchArray(['url' => DirectorUrl, 'token' => 'csd_invited', 'installation' => 'inst_fixture'])
+        ->and(json_encode(savedPairing()))->not->toContain(InviteCode);
     expect(app(IdentityStore::class)->current()?->role)->toBe('member');
 });
 

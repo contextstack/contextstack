@@ -6,6 +6,7 @@ from unittest.mock import patch
 from harness import wire
 from harness.client import Client, bundle_files, new_key
 from harness.fake_gateway import BY_NAME
+from harness.node2 import delta
 from harness.run import case
 from harness.wire import run_fixture, sha
 
@@ -774,7 +775,7 @@ def _(ctx):
 @case(C, "events", "events-hello-and-changes")
 def _(ctx):
     """The stream opens with hello (the newest revision, no replay), then carries each change: kind, id,
-    revision and the record as it is, with the revision as the event id."""
+    revision and the record as it is, with an increasing stream event ID."""
     n, c = ctx.node(), owner(ctx)
     s = c.stream()
     try:
@@ -784,13 +785,113 @@ def _(ctx):
         ctx.expect(hello and isinstance(hello[1].get("revision"), int) and hello[1].get("replay") is False, "hello", hello)
         got = submitted(ctx, c, n)
         job, intent = got["jobs"][0], got["intent"]
+        epoch, cursor = hello[1]["cursor"].split(":")
+        ctx.expect(hello[1]["epoch"] == epoch, "hello names the stream epoch")
+        cursor = int(cursor)
         for kind, record in (("job", job), ("intent", intent)):
             ident = record[kind + "_id"]
             e, _ = s.until(lambda name, d, k=kind, i=ident: name == "change" and d["kind"] == k and d["id"] == i)
             ctx.expect(e is not None, "a %s change" % kind)
-            ctx.expect(e[1]["revision"] == revision(record) == e[1]["record"]["revision"] and e[2] == str(revision(record))
+            event_epoch, seq = e[2].split(":")
+            ctx.expect(e[1]["revision"] == revision(record) == e[1]["record"]["revision"]
+                       and event_epoch == epoch and int(seq) > cursor
                        and e[1]["revision"] > hello[1]["revision"], "%s event revision" % kind, e)
+            cursor = int(seq)
             ctx.expect(e[1]["record"] == record, "the event carries the record", e)
+    finally:
+        s.close()
+
+
+@case(C, "events", "events-resume", ("rust",))
+def _(ctx):
+    n, c = ctx.node2(), owner(ctx)
+
+    def until_intent(stream, ident):
+        event, _ = stream.until(lambda name, d: name == "change" and d["id"] == ident)
+        ctx.expect(event is not None, "intent change arrives", ident)
+        return event[2]
+
+    def sequence(event_id):
+        return int(event_id.split(":")[1])
+
+    def submit():
+        return submitted(ctx, c, n)["intent"]["intent_id"]
+
+    s = c.stream()
+    try:
+        ctx.expect(s.next()[0] == "hello", "stream ready")
+        cursor = until_intent(s, submit())
+    finally:
+        s.close()
+
+    missed = [submit(), submit()]
+    s = c.stream(last_event_id=cursor, query="?last_event_id=invalid")
+    try:
+        hello = s.next()
+        ctx.expect(hello[0] == "hello" and hello[1]["replay"], "header takes precedence", hello)
+        first, second = (until_intent(s, ident) for ident in missed)
+        live = until_intent(s, submit())
+        start, a, b, head, newest = map(sequence, (cursor, first, second, hello[1]["cursor"], live))
+        ctx.expect(start < a < b <= head < newest, "ordered replay then live")
+    finally:
+        s.close()
+
+    s = c.stream(query=f"?last_event_id={first}")
+    try:
+        ctx.expect(s.next()[1]["replay"], "query cursor accepted")
+        ctx.expect(until_intent(s, missed[1]) == second, "query replays the same ID")
+    finally:
+        s.close()
+
+    s = c.stream(last_event_id=f"other-epoch:{sequence(first)}")
+    try:
+        ctx.expect(s.next()[1]["replay"] is False, "cursor from another epoch rejected")
+        ctx.expect(s.next()[0] == "reset", "another epoch receives reset without replay")
+    finally:
+        s.close()
+
+    job = submitted(ctx, c, n)["jobs"][0]["job_id"]
+    accept(ctx, n, job)
+    run = f"{ctx.serial_tag()}-evict"
+    for start in (1, 401, 801):
+        sent = n.events(run, job, [delta(seq, "fill the replay window") for seq in range(start, start + 400)])
+        ctx.expect(sent.status == 200, "run output fills the retained window", sent)
+    s = c.stream(last_event_id=cursor)
+    try:
+        ctx.expect(s.next()[1]["replay"] is False, "expired cursor rejected")
+        ctx.expect(s.next()[0] == "reset", "expired cursor receives reset without replay")
+        ctx.expect(sequence(until_intent(s, submit())) > sequence(live), "reset stream continues live")
+    finally:
+        s.close()
+
+
+@case(C, "events", "events-replay-current-job", ("rust",))
+def _(ctx):
+    """Replaying a job's original change returns the current job and revision."""
+    node, c = ctx.node2(), owner(ctx)
+    s = c.stream()
+    try:
+        cursor = s.next()[1]["cursor"]
+        job = submitted(ctx, c, node)["jobs"][0]
+        job_id = job["job_id"]
+
+        def job_change(name, data):
+            return name == "change" and data["id"] == job_id
+
+        original, _ = s.until(job_change)
+        ctx.expect(original is not None, "original job change was published")
+    finally:
+        s.close()
+    accept(ctx, node, job_id)
+    current = c.call("GET", f"jobs/{job_id}").json
+    ctx.expect(current["revision"] > job["revision"], "job advanced after publication", current)
+    s = c.stream(last_event_id=cursor)
+    try:
+        ctx.expect(s.next()[1]["replay"], "cursor is replayable")
+        replayed, _ = s.until(job_change)
+        ctx.expect(replayed is not None and replayed[2] == original[2], "original change replays by ID", replayed)
+        ctx.expect(replayed[1]["record"] == current and replayed[1]["revision"] == current["revision"],
+                   "replay carries current job state", replayed)
     finally:
         s.close()
 
@@ -853,6 +954,24 @@ def _(ctx):
 
 
 # ---- §2 access ----
+@case(C, "access", "installation-header")
+def _(ctx):
+    installation = ctx.node().installation
+    c = device(ctx)
+    probe = c.call("GET", "me", token=None)
+    refused(ctx, probe, 401, "unauthenticated", "client identity probe")
+    ctx.expect(probe.header(wire.H_INSTALLATION) == installation, "401 has the installation ID", probe)
+    ctx.expect(probe.header(wire.H_SUPPORTED) is None, "client probe has no node protocol header", probe)
+
+    me = c.call("GET", "me")
+    ctx.expect(me.status == 200, "paired device can read its identity", me)
+    ctx.expect(me.header(wire.H_INSTALLATION) == installation, "200 has the installation ID", me)
+
+    missing = c.call("GET", "no-such-route")
+    refused(ctx, missing, 404, "unknown_route", "unknown client route")
+    ctx.expect(missing.header(wire.H_INSTALLATION) == installation, "404 has the installation ID", missing)
+
+
 @case(C, "access", "device-does-the-journey")
 def _(ctx):
     """A paired device submits, cancels and decides like the owner, and sees the same records."""

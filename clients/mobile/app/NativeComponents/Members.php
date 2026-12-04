@@ -62,7 +62,7 @@ class Members extends DirectorScreen
 
     public function mount(): void
     {
-        $this->thisDevice = (string) Json::nullableString(app(ConnectionStore::class)->saved()['credential_id'] ?? null);
+        $this->thisDevice = (string) app(ConnectionStore::class)->credentialId();
         $this->refresh();
     }
 

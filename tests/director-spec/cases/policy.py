@@ -413,6 +413,33 @@ def approval_visibility(ctx):
                            "conversation SSE attention is scoped", seen)
 
 
+@case("client", "policy", "member-event-replay", ("rust",))
+def member_event_replay(ctx):
+    local, node = owner(ctx), ctx.node2()
+    member, other = (device(ctx, "member") for _ in range(2))
+    with closing(member.stream()) as stream:
+        cursor = stream.next()[1]["cursor"]
+    job = submitted(ctx, other, node)["jobs"][0]["job_id"]
+    accept(ctx, node, job)
+    with closing(local.stream()) as stream:
+        ctx.expect(stream.next()[0] == "hello", "owner stream ready")
+        sent = node.call("POST", f"jobs/{job}/action-approvals", body={
+            "run_id": "replay-visibility", "argv": ["/usr/bin/curl", "https://example.test"],
+            "context": {"home": "/home/alice", "workspace": "/home/alice/work"},
+            "needs": ["network"], "requesting_model": "requester", "reason": "publish work",
+        })
+        ctx.expect(sent.status == 200, "approval submitted", sent)
+        event, _ = stream.until(lambda name, d: name == "change" and d["id"] == sent.json["id"])
+        ctx.expect(event is not None, "owner receives the approval")
+    marker = created(ctx, member, node)["conversation_id"]
+    with closing(member.stream(last_event_id=cursor)) as stream:
+        ctx.expect(stream.next()[1]["replay"], "member reconnects")
+        end, seen = stream.until(lambda name, d: name == "change" and d["id"] == marker)
+        ctx.expect(end is not None, "replay reaches marker")
+        visible = {d["id"] for name, d, _ in seen if name == "change" and d["kind"] == "action_approval"}
+        ctx.expect(sent.json["id"] not in visible, "member replay excludes the owner approval", visible)
+
+
 @case("client", "policy", "land-request-authority", ("rust",))
 def land_request_authority(ctx):
     local, node = owner(ctx), ctx.node2()

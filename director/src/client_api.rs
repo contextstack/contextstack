@@ -133,6 +133,12 @@ fn dispatch_as(state: &Arc<State>, call: &Call, client: &access::Client, parts: 
             return crate::action_approvals::client(state, call, client, parts);
         }
         ("GET", ["land-requests", id]) => return crate::lead_land::detail(state, client, id),
+        ("POST", ["land-requests", id, "retry"]) => {
+            return crate::lead_land::retry(state, call, client, id);
+        }
+        ("POST", ["land-requests", id, "send-back"]) => {
+            return crate::lead_land::send_back(state, call, client, id);
+        }
         ("POST", ["jobs", id, "land"]) => {
             return crate::lead_land::request_job(state, call, client, id);
         }
@@ -162,7 +168,12 @@ fn dispatch_as(state: &Arc<State>, call: &Call, client: &access::Client, parts: 
             return step5(state, call, client, parts, node);
         }
         ("GET", ["events"]) => {
-            return crate::events::stream(state, client, call.query("conversation"));
+            let cursor = call
+                .headers
+                .get("last-event-id")
+                .map(|value| value.to_str().unwrap_or_default())
+                .or_else(|| call.query("last_event_id"));
+            return crate::events::stream(state, client, call.query("conversation"), cursor);
         }
         ("GET", ["projects", id, "backlog.md"]) => {
             return crate::backlog::markdown(state, client, id);

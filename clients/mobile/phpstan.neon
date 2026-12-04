@@ -8,5 +8,6 @@ parameters:
         - bootstrap/app.php
         - config/
         - routes/
+        - packages/director-events/src/
 
     level: 10

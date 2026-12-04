@@ -101,6 +101,18 @@ pub fn scoped_prior(
     sha: &str,
     client: &Client,
 ) -> Result<Option<(Record, String)>, No> {
+    scoped_prior_with(db, key, sha, client, |kind, id| {
+        crate::lead::visible(db, client, kind, id)
+    })
+}
+
+pub(crate) fn scoped_prior_with(
+    db: &ScopedConnection,
+    key: &str,
+    sha: &str,
+    client: &Client,
+    visible: impl FnOnce(Record, &str) -> rusqlite::Result<bool>,
+) -> Result<Option<(Record, String)>, No> {
     if client.kind == crate::access::Kind::Lead {
         let found: Option<(String, String)> = db
             .query_row(
@@ -112,7 +124,7 @@ pub fn scoped_prior(
             .map_err(|e| No::internal(&e))?;
         if let Some((kind, id)) = found {
             let allowed = Record::named(&kind)
-                .map(|k| crate::lead::visible(db, client, k, &id))
+                .map(|k| visible(k, &id))
                 .transpose()
                 .map_err(|e| No::internal(&e))?
                 .unwrap_or(false);
@@ -595,51 +607,92 @@ pub fn submit(state: &State, call: &Call, client: &Client) -> Reply {
     }
 }
 
+pub(crate) fn additional_job_block(
+    db: &ScopedConnection,
+    intent_id: &str,
+) -> rusqlite::Result<Option<(&'static str, &'static str)>> {
+    if db
+        .prepare(
+            "SELECT 1 FROM (SELECT * FROM planning_jobs WHERE +org_id = :org_id) p
+         JOIN (SELECT * FROM jobs WHERE +org_id = :org_id) j ON j.job_id=p.job_id
+         WHERE j.intent_id=?1",
+        )?
+        .exists([intent_id])?
+    {
+        return Ok(Some((
+            "planning_pending",
+            "the coding job follows its planning job automatically",
+        )));
+    }
+    if db
+        .prepare(
+            "SELECT 1 FROM intents WHERE +org_id = :org_id AND intent_id=?1
+         AND json_extract(meta,'$.state') IN ('landed','discarded')",
+        )?
+        .exists([intent_id])?
+    {
+        return Ok(Some(("intent_finished", "the task is already finished")));
+    }
+    Ok(None)
+}
+
 /// `POST intents/{id}/jobs`: one further attempt, retaining the task's identity and node.
-#[allow(clippy::too_many_lines)]
 pub fn add_job(state: &State, call: &Call, client: &Client, intent_id: &str) -> Reply {
     let (key, m) = match (key(call), body(call)) {
         (Ok(k), Ok(m)) => (k, m),
         (Err(r), _) | (_, Err(r)) => return r.reply(),
     };
-    let want = match normalise_intent(&m) {
+    let mut db = state.store.db();
+    let tx = match crate::store::write_tx(&mut db) {
+        Ok(tx) => tx,
+        Err(e) => return internal(&e),
+    };
+    add_job_in(state, tx, client, intent_id, (&key, &m), None)
+}
+
+pub(crate) fn add_job_in(
+    state: &State,
+    tx: crate::store::ScopedTransaction<'_>,
+    client: &Client,
+    intent_id: &str,
+    (key, body): (&str, &Map<String, Value>),
+    retry: Option<(&Value, &str)>,
+) -> Reply {
+    let want = match normalise_intent(body) {
         Ok(w) => w,
         Err(r) => return r.reply(),
     };
     if want["trials"] != 1 {
         return invalid("an additional job has exactly one trial");
     }
-    let sha = content("intent_job", intent_id, &want);
-    let mut db = state.store.db();
-    match scoped_prior(&db, &key, &sha, client) {
-        Ok(Some((kind, id))) => return render(&db, 200, kind, &id, true),
+    let sha = match retry {
+        // Preserve the write fingerprint used before goal notes were fenced.
+        Some((request, note)) => content(
+            "land_send_back",
+            request["id"].as_str().unwrap_or_default(),
+            &json!(format!("{}{note}", crate::jobs::RED_LAND_SUMMARY)),
+        ),
+        None => content("intent_job", intent_id, &want),
+    };
+    match scoped_prior(&tx, key, &sha, client) {
+        Ok(Some((kind, id))) => return render(&tx, 200, kind, &id, true),
         Ok(None) => {}
         Err(r) => return r.reply(),
     }
-    let intent = match records::one(&db, Record::Intent, intent_id) {
+    if let Some((request, _)) = retry
+        && let Some(no) = crate::lead_land::send_back_refusal(&tx, request)
+    {
+        return no;
+    }
+    let intent = match records::one(&tx, Record::Intent, intent_id) {
         Ok(Some(i)) => i,
         Ok(None) => return not_found("intent"),
         Err(e) => return internal(&e),
     };
-    match db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM (SELECT * FROM planning_jobs WHERE +org_id = :org_id) p JOIN (SELECT * FROM jobs WHERE +org_id = :org_id) j ON j.job_id = p.job_id WHERE j.intent_id = ?1)",
-        [intent_id], |r| r.get::<_, bool>(0),
-    ) {
-        Ok(true) => return refusal(409, "planning_pending", "the coding job follows its planning job automatically", Value::Null),
-        Ok(false) => {}
+    match additional_job_block(&tx, intent_id) {
+        Ok(Some((code, message))) => return refusal(409, code, message, Value::Null),
+        Ok(None) => {}
         Err(error) => return internal(&error),
-    }
-    // Intents have no lifecycle column; an explicit terminal marker lives in their metadata.
-    if matches!(
-        intent["meta"]["state"].as_str(),
-        Some("landed" | "discarded")
-    ) {
-        return refusal(
-            409,
-            "intent_finished",
-            "the task is already finished",
-            Value::Null,
-        );
     }
     if want["node"] != intent["node"]
         || want["spec"] != intent["spec"]
@@ -647,12 +700,12 @@ pub fn add_job(state: &State, call: &Call, client: &Client, intent_id: &str) -> 
     {
         return invalid("an additional job retains the intent's node, spec and task");
     }
-    let (files, stamped) = match source(state, &db, &want["source"]) {
+    let (files, stamped) = match source(state, &tx, &want["source"]) {
         Ok(f) => f,
         Err(r) => return r.reply(),
     };
     let mut plan = match Plan::new(
-        &db,
+        &tx,
         intent["node"].as_str().unwrap_or_default(),
         intent["spec"].as_str().unwrap_or_default(),
         intent["task"].as_str().unwrap_or_default(),
@@ -668,10 +721,11 @@ pub fn add_job(state: &State, call: &Call, client: &Client, intent_id: &str) -> 
         }),
         Err(e) => return invalid(&e),
     };
-    let tx = match crate::store::write_tx(&mut db) {
-        Ok(tx) => tx,
-        Err(e) => return internal(&e),
-    };
+    if let Some((_, note)) = retry
+        && let Err(e) = plan.replace_red_land_note(&state.store, note)
+    {
+        return invalid(&e);
+    }
     if want["source"].get("from_job").is_some()
         && let Err(e) = plan.fill_missing_check(&state.store)
     {
@@ -690,15 +744,16 @@ pub fn add_job(state: &State, call: &Call, client: &Client, intent_id: &str) -> 
     ) {
         return invalid(&e);
     }
-    let made = (|| -> Result<String, String> {
+    let made = (|| -> Result<Reply, String> {
         let id = plan.insert(&state.store, &tx, Some(intent_id))?;
         touch(&tx, Record::Intent, intent_id).map_err(|e| e.to_string())?;
-        remember(&tx, &key, &sha, Record::Job, &id, client).map_err(|e| e.to_string())?;
+        remember(&tx, key, &sha, Record::Job, &id, client).map_err(|e| e.to_string())?;
+        let reply = render(&tx, 201, Record::Job, &id, false);
         tx.commit().map_err(|e| e.to_string())?;
-        Ok(id)
+        Ok(reply)
     })();
     match made {
-        Ok(id) => render(&db, 201, Record::Job, &id, false),
+        Ok(reply) => reply,
         Err(e) => internal(&e),
     }
 }

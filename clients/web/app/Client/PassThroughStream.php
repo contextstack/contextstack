@@ -20,6 +20,9 @@ final class PassThroughStream implements StreamInterface
 
     private int $written = 0;
 
+    /** The most of a held-back body kept, in bytes. */
+    public const int HeldMax = 65536;
+
     private string $held = '';
 
     private bool $forwarded = false;
@@ -37,7 +40,8 @@ final class PassThroughStream implements StreamInterface
     public function write(string $string): int
     {
         if ($this->status !== 200) {
-            $this->held .= $string;
+            // A refusal's body is small JSON; keep no more than HeldMax of whatever this is.
+            $this->held .= substr($string, 0, max(0, self::HeldMax - strlen($this->held)));
         } else {
             $this->forwarded = true;
             if (! ($this->forward)($string)) {

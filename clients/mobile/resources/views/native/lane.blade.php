@@ -9,6 +9,23 @@
                 <native:text ref="problem" class="text-sm text-theme-destructive">{{ $problem }}</native:text>
             @endif
             @include('native.partials.signed-out', ['screen' => $this])
+            @if ($signedOut && ($sendBackPending !== null || trim($sendBackNote) !== ''))
+                @if ($sendBackPending !== null)
+                    <native:text ref="send-back-signed-out" class="text-base text-theme-on-surface">{{ \App\NativeComponents\Lane::SendBackSignedOut }}</native:text>
+                @endif
+                @if (trim($sendBackNote) !== '')
+                    <native:text class="text-sm text-theme-on-surface-variant">Your Send back note, kept until you leave this screen:</native:text>
+                    <native:text ref="send-back-kept-note" class="font-mono text-sm text-theme-on-surface">{{ $sendBackNote }}</native:text>
+                @endif
+            @endif
+            @if ($this->sendBackUnknown())
+                <native:text ref="send-back-unknown" class="text-base text-theme-on-surface">{{ \App\NativeComponents\Lane::SendBackUnknown }}</native:text>
+                @if (trim((string) $sendBackPending) !== '')
+                    <native:text class="text-sm text-theme-on-surface-variant">Your note, kept here:</native:text>
+                    <native:text ref="send-back-kept-note" class="font-mono text-sm text-theme-on-surface">{{ $sendBackPending }}</native:text>
+                @endif
+                <native:button label="Check whether it arrived" variant="secondary" class="w-full" @tap="sendBackLand" />
+            @endif
 
             @if ($loaded && $job !== [])
                 @php($route = $this->modelRoute())
@@ -31,6 +48,14 @@
                         @if ($this->awaitingLateOutcome())
                             <native:text ref="land-late-outcome" class="text-sm text-theme-on-surface-variant">Expired while landing. Waiting to hear whether it finished…</native:text>
                         @endif
+                        @if ($this->canRetryLand())
+                            <native:button label="Retry the land" variant="primary" icon="arrow.clockwise" class="w-full" @tap="retryLand" />
+                        @endif
+                        @if ($this->canSendBack())
+                            <native:outlined-text-input label="Note for the new job (optional)" ref="send-back-note"
+                                native:model.debounce.300ms="sendBackNote" multiline="true" min-lines="2" max-lines="8" />
+                            <native:button label="Send back" variant="secondary" icon="arrow.uturn.backward" class="w-full" @tap="sendBackLand" />
+                        @endif
                         @if ($this->mayConfirmLand())
                             <native:button label="Review the pin and confirm" variant="primary" icon="arrow.triangle.merge" @tap="reviewLandPin" />
                         @endif
@@ -43,6 +68,17 @@
                         <native:text ref="cli-land-heading" class="text-base font-bold text-theme-on-surface">{{ $cliLand['heading'] }}</native:text>
                         <native:text ref="cli-land-reason" class="text-sm text-theme-destructive">{{ $cliLand['reason'] }}</native:text>
                     </native:column>
+                @endif
+
+                @if ($sentBackJobId !== '')
+                    <native:list-item ref="sent-back" headline="{{ $sentBackEarlier ? 'Your earlier Send back had arrived' : 'Sent back as a new job' }}" supporting="Open its lane"
+                        trailingIcon="chevron.right" @navigate="'/lanes/' . $sentBackJobId" />
+                @elseif ($sendBackUndelivered && ! $this->canSendBack())
+                    <native:text ref="send-back-undelivered" class="text-base text-theme-on-surface">{{ \App\NativeComponents\Lane::SendBackUndelivered }}</native:text>
+                    @if (trim($sendBackNote) !== '')
+                        <native:text class="text-sm text-theme-on-surface-variant">Your note, kept here:</native:text>
+                        <native:text ref="send-back-kept-note" class="font-mono text-sm text-theme-on-surface">{{ $sendBackNote }}</native:text>
+                    @endif
                 @endif
 
                 @if ($this->canLand())

@@ -19,7 +19,7 @@ class Lanes extends DirectorScreen
 {
     public const Shown = 40;
 
-    /** @var list<array{job_id: string, title: string, state: string, where: string, attempts: int, created_at: string}> */
+    /** @var list<array{job_id: string, intent_id: string, title: string, state: string, where: string, attempts: int, created_at: string}> */
     public array $lanes = [];
 
     public bool $loaded = false;
@@ -35,9 +35,35 @@ class Lanes extends DirectorScreen
     }
 
     /**
-     * There is no event stream on the phone yet, so the open list checks again every 20 seconds.
+     * The fallback for the event stream: every 20 seconds while it is not live, every minute while it is.
      */
     #[Poll(20000)]
+    public function poll(): void
+    {
+        if ($this->pollDue()) {
+            $this->refresh();
+        }
+    }
+
+    /**
+     * A lane intent (the Director's `lane` flag), or a job of a lane shown here.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    protected function followsStream(string $name, array $data): bool
+    {
+        if ($name !== 'change') {
+            return false;
+        }
+        $record = Json::record($data['record'] ?? null);
+
+        return match ($data['kind'] ?? null) {
+            'intent' => ($record['lane'] ?? false) === true || in_array($data['id'] ?? null, array_column($this->lanes, 'intent_id'), true),
+            'job' => in_array($record['intent_id'] ?? null, array_column($this->lanes, 'intent_id'), true),
+            default => false,
+        };
+    }
+
     public function refresh(): void
     {
         $this->attempt(function (DirectorClient $director): void {
@@ -66,6 +92,7 @@ class Lanes extends DirectorScreen
                 $repo = Json::string($meta['repo'] ?? null);
                 $this->lanes[] = [
                     'job_id' => Json::string($newest['job_id'] ?? null),
+                    'intent_id' => (string) $intentId,
                     'title' => Json::string($intents[$intentId]['title'] ?? null, Json::string($intents[$intentId]['task'] ?? null, 'Task lane')),
                     'state' => Json::string($newest['state'] ?? null),
                     'where' => $repo !== '' ? $repo.'/'.Json::string($meta['lane'] ?? null) : 'scratch workspace',

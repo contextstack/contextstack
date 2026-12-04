@@ -31,9 +31,26 @@ class Conversations extends DirectorScreen
     }
 
     /**
-     * There is no event stream on the phone yet, so the open screen checks again every 20 seconds.
+     * The fallback for the event stream: every 20 seconds while it is not live, every minute while it is.
      */
     #[Poll(20000)]
+    public function poll(): void
+    {
+        if ($this->pollDue()) {
+            $this->refresh();
+        }
+    }
+
+    /**
+     * Any conversation (a new one, a change of state or title, or a deletion).
+     *
+     * @param  array<string, mixed>  $data
+     */
+    protected function followsStream(string $name, array $data): bool
+    {
+        return $name === 'change' && ($data['kind'] ?? null) === 'conversation';
+    }
+
     public function refresh(): void
     {
         $this->attempt(function (DirectorClient $director): void {

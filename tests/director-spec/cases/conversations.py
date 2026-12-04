@@ -4,6 +4,7 @@ thread, with summaries made by ordinary jobs. A protocol-2 stand-in node (harnes
 returns canned replies in the run's messages.jsonl, as the Rust runner records them."""
 import json
 import time
+from contextlib import closing
 
 from harness.client import new_key
 from harness.node2 import delta, stop
@@ -58,6 +59,28 @@ def post(ctx, c, conv, message, key=None):
                key=key or new_key("turn"))
     ctx.expect(a.status == 201, "POST turns is 201", a)
     return a.json["turn"]
+
+
+@case(C, "conversations", "deleted-turn-event-replay", ("rust",))
+def deleted_turn_event_replay(ctx):
+    """A member reconnecting from before a deleted conversation never receives its turn text."""
+    local, member, node = owner(ctx), device(ctx, "member"), ctx.node2()
+    conv = created(ctx, member, node)
+    with closing(member.stream()) as stream:
+        cursor = stream.next()[1]["cursor"]
+        message = "private text before conversation deletion"
+        posted = post(ctx, member, conv, message)
+        event, _ = stream.until(lambda name, data: name == "change" and data["id"] == posted["turn_id"])
+        ctx.expect(event is not None, "turn was published before deletion")
+    reply(ctx, node, posted["job_id"], "finished")
+    deleted = local.call("DELETE", "conversations/" + conv["conversation_id"], key=new_key("delete"))
+    ctx.expect(deleted.status == 200, "owner deletes the conversation", deleted)
+    marker = created(ctx, member, node)["conversation_id"]
+    with closing(member.stream(last_event_id=cursor)) as stream:
+        ctx.expect(stream.next()[1]["replay"], "cursor is still replayable")
+        event, seen = stream.until(lambda name, data: name == "change" and data["id"] == marker)
+        ctx.expect(event is not None, "replay reaches the marker")
+        ctx.expect(message not in json.dumps(seen), "replay omits deleted turn text", seen)
 
 
 def thread(c, conv):

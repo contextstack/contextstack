@@ -5,15 +5,16 @@
 //! request, and once a second for changes made by the administrative commands, the hub reads the rows it has
 //! not published yet, renders each changed record as it now is, and sends the batch to every open stream.
 //! Commits are serialised by the database lock, so revisions are published in order and without gaps. A stream
-//! starts at the present: older changes are not replayed.
+//! can resume from the bounded journal of published events.
 
 use crate::access::{Client, Kind};
 use crate::records;
 use crate::server::{Reply, State};
-use crate::store::{self, Record, Store};
+use crate::store::{self, Record, ScopedConnection, Store};
 use bytes::Bytes;
 use hyper::body::{Body, Frame};
 use rusqlite::params;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::convert::Infallible;
@@ -29,24 +30,123 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 /// Batches a slow stream may fall behind by before it is told to resync.
 const BACKLOG: usize = 256;
 
+/// Replayable events retained per organization.
+const RETAINED: i64 = 1024;
+const REPLAY_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Deserialize, Serialize)]
+enum Event {
+    Removed,
+    Change(Value),
+    LandRequest(Value),
+    Run(Value),
+    Land(Value),
+}
+
+type Batch = Vec<(i64, Event)>;
+
 /// What the hub sends to every stream.
 #[derive(Clone)]
 enum Msg {
-    /// Changed records, in revision order.
-    Changes(Arc<Vec<Value>>),
-    /// A credential was revoked: its streams end.
+    Events(Arc<Batch>),
     Revoked(String),
     AuthorizationChanged(String, i64),
-    /// Live events of runs, as recorded (CLIENT-API.md §8.1).
-    RunEvents(Arc<Vec<Value>>),
-    /// A run's land record was set (CLIENT-API.md §8.2).
-    LandEvents(Arc<Vec<Value>>),
+}
+
+fn cursor(db: &ScopedConnection) -> rusqlite::Result<i64> {
+    db.query_row(
+        "SELECT COALESCE(MAX(seq), 0) FROM client_events WHERE +org_id = :org_id",
+        params![],
+        |r| r.get(0),
+    )
+}
+
+fn retain(db: &ScopedConnection, events: Vec<Event>) -> rusqlite::Result<Batch> {
+    let tx = db.unchecked_transaction()?;
+    let last = cursor(&tx)?;
+    let mut batch = Vec::with_capacity(events.len());
+    {
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO client_events (org_id, seq, payload) VALUES (:org_id, ?1, ?2)",
+        )?;
+        for (id, event) in (last + 1..).zip(events) {
+            let payload = serde_json::to_string(&event)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            insert.execute(params![id, payload])?;
+            batch.push((id, event));
+        }
+    }
+    if let Some((id, _)) = batch.last() {
+        tx.execute(
+            "DELETE FROM client_events WHERE +org_id = :org_id AND seq <= ?1",
+            params![id - RETAINED],
+        )?;
+    }
+    tx.commit()?;
+    Ok(batch)
+}
+
+/// Preserve sequence positions when deleting journal payloads.
+pub(crate) fn forget_conversation(db: &ScopedConnection, id: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE client_events SET payload = '\"Removed\"' WHERE +org_id = :org_id AND (
+            (json_extract(payload, '$.Change.kind') = 'conversation' AND json_extract(payload, '$.Change.id') = ?1)
+            OR (json_extract(payload, '$.Change.kind') IN ('turn', 'summary')
+                AND json_extract(payload, '$.Change.id') IN (
+                    SELECT turn_id FROM turns WHERE +org_id = :org_id AND conversation_id = ?1
+                    UNION ALL SELECT summary_id FROM summaries WHERE +org_id = :org_id AND conversation_id = ?1
+                ))
+            OR json_extract(payload, '$.Change.record.conversation_id') = ?1
+            OR json_extract(payload, '$.Change.record.lead_conversation_id') = ?1
+            OR json_extract(payload, '$.LandRequest.record.conversation_id') = ?1
+            OR json_extract(payload, '$.Run.conversation_id') = ?1
+            OR json_extract(payload, '$.Land.conversation_id') = ?1
+        )",
+        [id],
+    )?;
+    Ok(())
+}
+
+fn replay(db: &ScopedConnection, after: i64, head: i64) -> rusqlite::Result<Option<Batch>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT seq, payload FROM client_events WHERE +org_id = :org_id AND seq > ?1 AND seq <= ?2 ORDER BY seq",
+    )?;
+    let mut bytes = 0;
+    let rows = stmt.query_map(params![after, head], |row| {
+        let payload = row.get_ref(1)?.as_str()?;
+        bytes += payload.len();
+        if bytes > REPLAY_BYTES {
+            return Ok(None);
+        }
+        let event = serde_json::from_str(payload).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+        Ok(Some((row.get::<_, i64>(0)?, event)))
+    })?;
+    let mut batch = Vec::new();
+    let mut expected = after;
+    for row in rows {
+        let Some((seq, event)) = row? else {
+            return Ok(None);
+        };
+        expected += 1;
+        if seq != expected {
+            return Ok(None);
+        }
+        batch.push((seq, event));
+    }
+    Ok((expected == head).then_some(batch))
+}
+
+fn cursor_id(epoch: &str, seq: i64) -> String {
+    format!("{epoch}:{seq}")
 }
 
 /// The publisher every stream listens to.
 pub struct Hub {
     tx: broadcast::Sender<Msg>,
     published: Mutex<i64>,
+    epoch: String,
     /// Cancelled at shutdown: every stream ends.
     pub stop: CancellationToken,
     /// Woken whenever changes are published: held-open requests for work look again.
@@ -56,10 +156,20 @@ pub struct Hub {
 impl Hub {
     /// A hub starting at the store's newest revision.
     pub fn new(store: &Store) -> Result<Self, String> {
-        let now = store::revision(&store.db()).map_err(|e| e.to_string())?;
+        let db = store.db();
+        let now = store::revision(&db).map_err(|e| e.to_string())?;
+        // Rotate on each server start so even a restored database gets a new epoch.
+        let epoch = crate::util::ulid()?;
+        db.execute(
+            "INSERT INTO meta (key, value) VALUES ('event_epoch', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [&epoch],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(Self {
             tx: broadcast::channel(BACKLOG).0,
             published: Mutex::new(now),
+            epoch,
             stop: CancellationToken::new(),
             changed: tokio::sync::Notify::new(),
         })
@@ -75,11 +185,11 @@ impl Hub {
 
     /// Send every change recorded since the last publish.
     pub fn publish(&self, store: &Store) {
+        let db = store.db();
         let mut published = self
             .published
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let db = store.db();
         let rows: Result<Vec<(i64, String, String)>, _> = db
             .prepare_cached("SELECT seq, kind, record_id FROM changes WHERE +org_id = :org_id AND seq > ?1 ORDER BY seq")
             .and_then(|mut stmt| {
@@ -145,25 +255,46 @@ impl Hub {
             }
         }
         events.reverse();
-        *published = rows.last().map_or(*published, |r| r.0);
-        if !events.is_empty() {
-            let _ = self.tx.send(Msg::Changes(Arc::new(events)));
+        let events = events
+            .into_iter()
+            .flat_map(|event| {
+                let land = event
+                    .get("land_request")
+                    .map(|_| Event::LandRequest(event.clone()));
+                [Some(Event::Change(event)), land].into_iter().flatten()
+            })
+            .collect();
+        if self.send(&db, events) {
+            *published = rows.last().map_or(*published, |r| r.0);
+            self.changed.notify_waiters();
         }
-        self.changed.notify_waiters();
+    }
+
+    // The database guard serializes journal writes, broadcasts and subscriptions.
+    fn send(&self, db: &ScopedConnection, events: Vec<Event>) -> bool {
+        if events.is_empty() {
+            return true;
+        }
+        match retain(db, events) {
+            Ok(batch) => {
+                let _ = self.tx.send(Msg::Events(Arc::new(batch)));
+                true
+            }
+            Err(e) => {
+                crate::logf!("events journal: {e}");
+                false
+            }
+        }
     }
 
     /// Send runs' live events to every stream.
-    pub fn run_events(&self, events: Vec<Value>) {
-        if !events.is_empty() {
-            let _ = self.tx.send(Msg::RunEvents(Arc::new(events)));
-        }
+    pub fn run_events(&self, db: &ScopedConnection, events: Vec<Value>) {
+        self.send(db, events.into_iter().map(Event::Run).collect());
     }
 
     /// Send land events to every stream.
-    pub fn land_events(&self, events: Vec<Value>) {
-        if !events.is_empty() {
-            let _ = self.tx.send(Msg::LandEvents(Arc::new(events)));
-        }
+    pub fn land_events(&self, db: &ScopedConnection, events: Vec<Value>) {
+        self.send(db, events.into_iter().map(Event::Land).collect());
     }
 
     /// End every stream of a revoked credential.
@@ -190,7 +321,7 @@ impl Body for Stream {
     }
 }
 
-fn frame(event: &str, id: Option<&Value>, data: &Value) -> Bytes {
+fn frame(event: &str, id: Option<&str>, data: &Value) -> Bytes {
     let id = id.map(|i| format!("id: {i}\n")).unwrap_or_default();
     Bytes::from(format!("{id}event: {event}\ndata: {data}\n\n"))
 }
@@ -207,11 +338,11 @@ fn live(store: &Store, client: &Client) -> bool {
         .is_ok_and(|member| member.is_some_and(|member| member.can_authenticate() && member.scope.role == client.member.scope.role && member.scope.member_id == client.member_id()))
 }
 
-fn visible(store: &Store, client: &Client, event: &Value, change: bool) -> bool {
+fn visible(db: &ScopedConnection, client: &Client, event: &Value, change: bool) -> bool {
     if change && event["kind"] == "action_approval" {
-        return event["id"].as_str().is_some_and(|id| {
-            crate::policy::approval_visible(&store.db(), client, id).unwrap_or(false)
-        });
+        return event["id"]
+            .as_str()
+            .is_some_and(|id| crate::policy::approval_visible(db, client, id).unwrap_or(false));
     }
     if client.kind != Kind::Lead {
         return true;
@@ -227,10 +358,10 @@ fn visible(store: &Store, client: &Client, event: &Value, change: bool) -> bool 
     let Some((kind, id)) = target else {
         return false;
     };
-    crate::lead::visible(&store.db(), client, kind, id).unwrap_or(false)
+    crate::lead::visible(db, client, kind, id).unwrap_or(false)
 }
 
-fn change_frame(store: &Store, client: &Client, event: &Value) -> Bytes {
+fn change_frame(db: &ScopedConnection, id: &str, event: &Value) -> Bytes {
     let kind = event["kind"].as_str().and_then(Record::named);
     if let Some(
         kind @ (Record::Intent
@@ -243,55 +374,185 @@ fn change_frame(store: &Store, client: &Client, event: &Value) -> Bytes {
         | Record::Schedule),
     ) = kind
         && event["deleted"] != true
-        && let Some(id) = event["id"].as_str()
+        && let Some(record_id) = event["id"].as_str()
     {
-        let _visibility = crate::policy::enter_read_context(client);
-        let db = store.db();
         let mut filtered = event.clone();
         if kind == Record::Conversation {
-            filtered["record"] = records::one(&db, kind, id)
+            filtered["record"] = records::one(db, kind, record_id)
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-        } else if let Err(error) = crate::projections::record(&db, kind, &mut filtered["record"]) {
-            crate::logf!("events: {} {id}: {error}", kind.name());
+        } else if let Err(error) = crate::projections::record(db, kind, &mut filtered["record"]) {
+            crate::logf!("events: {} {record_id}: {error}", kind.name());
         }
-        return frame("change", event.get("revision"), &filtered);
+        return frame("change", Some(id), &filtered);
     }
     if event.get("land_request").is_some() {
         let mut change = event.clone();
         if let Some(fields) = change.as_object_mut() {
             fields.remove("land_request");
         }
-        return frame("change", change.get("revision"), &change);
+        return frame("change", Some(id), &change);
     }
-    frame("change", event.get("revision"), event)
+    frame("change", Some(id), event)
 }
 
-fn change_frames(store: &Store, client: &Client, event: &Value) -> Vec<Bytes> {
-    let visible_change = visible(store, client, event, true);
-    let mut frames = Vec::new();
-    if visible_change {
-        frames.push(change_frame(store, client, event));
+fn land_request_visible(db: &ScopedConnection, client: &Client, event: &Value) -> bool {
+    if event["record"]["conversation_id"].is_string() {
+        return visible(db, client, event, true);
     }
-    if let Some(land) = event.get("land_request") {
-        let allowed = if event["record"]["conversation_id"].is_string() {
-            visible_change
-        } else {
+    crate::policy::allows(
+        client,
+        crate::policy::Capability::Land,
+        crate::policy::Target::Org(&db.scope().org_id),
+    ) && event["id"]
+        .as_str()
+        .is_some_and(|id| crate::lead_land::standalone_visible(db, client, id).unwrap_or(false))
+}
+
+fn render(
+    store: &Store,
+    client: &Client,
+    epoch: &str,
+    batch: &[(i64, Event)],
+    ours: &impl Fn(&Value, bool) -> bool,
+) -> Vec<Bytes> {
+    batch
+        .iter()
+        .filter_map(|(seq, event)| {
             let db = store.db();
-            crate::policy::allows(
-                client,
-                crate::policy::Capability::Land,
-                crate::policy::Target::Org(&db.scope().org_id),
-            ) && event["id"].as_str().is_some_and(|id| {
-                crate::lead_land::standalone_visible(&db, client, id).unwrap_or(false)
-            })
-        };
-        if allowed {
-            frames.push(frame("land_request.updated", None, land));
+            let _visibility = crate::policy::enter_read_context(client);
+            let id = cursor_id(epoch, *seq);
+            match event {
+                Event::Change(e) if ours(e, true) && visible(&db, client, e, true) => {
+                    Some(change_frame(&db, &id, e))
+                }
+                _ => render_other(&db, client, &id, event, ours),
+            }
+        })
+        .collect()
+}
+
+fn render_other(
+    db: &ScopedConnection,
+    client: &Client,
+    id: &str,
+    event: &Event,
+    ours: &impl Fn(&Value, bool) -> bool,
+) -> Option<Bytes> {
+    match event {
+        Event::LandRequest(e) if ours(e, true) && land_request_visible(db, client, e) => {
+            Some(frame("land_request.updated", Some(id), &e["land_request"]))
+        }
+        Event::Run(e) if ours(e, false) && visible(db, client, e, false) => {
+            Some(frame("run_event", Some(id), e))
+        }
+        Event::Land(e) if ours(e, false) && visible(db, client, e, false) => {
+            Some(frame("run.land", Some(id), e))
+        }
+        _ => None,
+    }
+}
+
+fn current_change(db: &ScopedConnection, event: &Value) -> Option<Value> {
+    let id = event["id"].as_str()?;
+    let name = event["kind"].as_str()?;
+    let record = if name == "chief_of_staff" {
+        crate::chief_of_staff::read(db).ok()?
+    } else {
+        match Record::named(name)? {
+            Record::Land => current_land(db, id)?,
+            kind => records::one(db, kind, id).ok()??,
+        }
+    };
+    Some(json!({"kind": name, "id": id, "revision": record["revision"], "record": record}))
+}
+
+fn current_land(db: &ScopedConnection, id: &str) -> Option<Value> {
+    let current = db
+        .prepare_cached(
+            "SELECT 1 FROM lands l WHERE +org_id = :org_id AND l.land_id = ?1 AND l.current = 1
+             AND EXISTS (SELECT 1 FROM runs WHERE +org_id = :org_id AND run_id = l.run_id)",
+        )
+        .ok()?
+        .exists([id])
+        .ok()?;
+    if !current {
+        return None;
+    }
+    records::one(db, Record::Land, id).ok()?
+}
+
+fn current_event(db: &ScopedConnection, event: Event) -> Option<Event> {
+    match event {
+        Event::Removed => None,
+        Event::Change(e) => current_change(db, &e).map(Event::Change),
+        Event::LandRequest(e) => {
+            let mut change = current_change(db, &e)?;
+            let id = e["id"].as_str()?;
+            let approval = crate::action_approvals::record(db, id).ok()??;
+            if approval["kind"] != "land" {
+                return None;
+            }
+            change["land_request"] = json!({
+                "id": id, "job_id": approval["job_id"], "revision": approval["revision"],
+                "stage": crate::lead_land::stage(&approval), "progress": approval["progress"],
+            });
+            Some(Event::LandRequest(change))
+        }
+        Event::Run(e) => crate::live::replay_event(db, &e).ok()?.map(Event::Run),
+        Event::Land(mut e) => {
+            let id = e["land"]["land_id"].as_str()?;
+            let land = current_land(db, id)?;
+            e["job_id"] = land["job_id"].clone();
+            if land["intent_id"].is_string() {
+                e["intent_id"] = land["intent_id"].clone();
+            } else if let Some(fields) = e.as_object_mut() {
+                fields.remove("intent_id");
+            }
+            e["land"] = land;
+            crate::live::refresh_event_tags(db, &mut e);
+            Some(Event::Land(e))
         }
     }
-    frames
+}
+
+fn replay_frames(
+    store: &Store,
+    client: &Client,
+    epoch: &str,
+    after: i64,
+    head: i64,
+    ours: &impl Fn(&Value, bool) -> bool,
+) -> rusqlite::Result<Option<Vec<Bytes>>> {
+    let db = store.event_reader()?;
+    let tx = db.unchecked_transaction()?;
+    let Some(events) = replay(&tx, after, head)? else {
+        return Ok(None);
+    };
+    let _visibility = crate::policy::enter_read_context(client);
+    let mut frames = Vec::new();
+    let mut bytes = 0;
+    for (seq, event) in events {
+        let Some(event) = current_event(&tx, event) else {
+            continue;
+        };
+        let id = cursor_id(epoch, seq);
+        let chunk = match &event {
+            Event::Change(e) if ours(e, true) && visible(&tx, client, e, true) => {
+                Some(frame("change", Some(&id), e))
+            }
+            _ => render_other(&tx, client, &id, &event, ours),
+        };
+        if let Some(chunk) = chunk {
+            bytes += chunk.len();
+            if bytes > REPLAY_BYTES {
+                return Ok(None);
+            }
+            frames.push(chunk);
+        }
+    }
+    Ok(Some(frames))
 }
 
 /// `GET events`: open a stream. It begins with `hello` naming the newest published revision; every later
@@ -299,8 +560,13 @@ fn change_frames(store: &Store, client: &Client, event: &Value) -> Vec<Bytes> {
 ///
 /// With `conversation`, only that conversation's events pass: records whose `conversation_id` is it,
 /// `change` events for intents and jobs whose `lead_conversation_id` is it, and its runs' live events.
-pub fn stream(state: &Arc<State>, client: &Client, conversation: Option<&str>) -> Reply {
-    stream_inner(state, client, conversation, HEARTBEAT)
+pub fn stream(
+    state: &Arc<State>,
+    client: &Client,
+    conversation: Option<&str>,
+    last_event_id: Option<&str>,
+) -> Reply {
+    stream_inner(state, client, conversation, last_event_id, HEARTBEAT)
 }
 
 fn event_stream_response(body: mpsc::Receiver<Bytes>) -> Reply {
@@ -338,13 +604,27 @@ fn stream_inner(
     state: &Arc<State>,
     client: &Client,
     conversation: Option<&str>,
+    last_event_id: Option<&str>,
     heartbeat: Duration,
 ) -> Reply {
     if let Err(no) = crate::policy::stream_target(state, client, conversation) {
         return no;
     }
-    let mut changes = state.hub.tx.subscribe();
-    let from = state.hub.published();
+    // Subscribe under the same lock used to append and broadcast. The snapshot and
+    // the live receiver then cover disjoint, consecutive ranges of IDs.
+    let (mut changes, from, head) = {
+        let db = state.store.db();
+        let Ok(head) = cursor(&db) else {
+            return crate::server::internal(&"could not read event cursor");
+        };
+        (state.hub.tx.subscribe(), state.hub.published(), head)
+    };
+    let resume = last_event_id.is_some();
+    let after = last_event_id
+        .and_then(|raw| raw.split_once(':'))
+        .filter(|(epoch, _)| *epoch == state.hub.epoch)
+        .and_then(|(_, seq)| seq.parse::<i64>().ok())
+        .filter(|id| (head - RETAINED).max(0) <= *id && *id <= head);
     let (out, body) = mpsc::channel::<Bytes>(64);
     let state = Arc::clone(state);
     let client = client.clone();
@@ -365,11 +645,47 @@ fn stream_inner(
     tokio::spawn(async move {
         let revoke = || deliver(&out, [frame("revoked", None, &json!({}))], heartbeat);
         let authorized = || live(&state.store, &client);
+        let epoch = &state.hub.epoch;
         if !authorized() {
             revoke().await;
             return;
         }
-        let mut hello = json!({"revision": from, "replay": false, "credential_id": me});
+        let missed = if let Some(after) = after {
+            let replay_state = Arc::clone(&state);
+            let replay_client = client.clone();
+            let filter = ours.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                replay_frames(
+                    &replay_state.store,
+                    &replay_client,
+                    &replay_state.hub.epoch,
+                    after,
+                    head,
+                    &filter,
+                )
+            })
+            .await;
+            match result {
+                Ok(Ok(frames)) => frames,
+                Ok(Err(e)) => {
+                    crate::logf!("event replay: {e}");
+                    None
+                }
+                Err(e) => {
+                    crate::logf!("event replay task: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if resume && !authorized() {
+            revoke().await;
+            return;
+        }
+        let reset = resume && missed.is_none();
+        let mut hello = json!({"revision": from, "epoch": epoch, "cursor": cursor_id(epoch, head),
+            "replay": missed.is_some(), "credential_id": me});
         if let Some(c) = hello_conversation {
             hello["conversation"] = json!(c);
         }
@@ -381,6 +697,20 @@ fn stream_inner(
         {
             return;
         }
+        if reset && !deliver(&out, [frame("reset", None, &json!({}))], heartbeat).await {
+            return;
+        }
+        if let Some(frames) = missed {
+            for chunk in frames.chunks(64) {
+                if !authorized() {
+                    revoke().await;
+                    return;
+                }
+                if !deliver(&out, chunk.iter().cloned(), heartbeat).await {
+                    return;
+                }
+            }
+        }
         let mut beat = tokio::time::interval(heartbeat);
         beat.tick().await;
         loop {
@@ -389,34 +719,20 @@ fn stream_inner(
                 () = out.closed() => break,
                 _ = beat.tick() => vec![Bytes::from_static(b": ping\n\n")],
                 m = changes.recv() => match m {
-                    Ok(Msg::Changes(events)) => events
-                        .iter()
-                        .filter(|e| ours(e, true))
-                        .flat_map(|e| change_frames(&state.store, &client, e))
-                        .collect(),
+                    Ok(Msg::Events(events)) => render(&state.store, &client, epoch, &events, &ours),
                     Ok(Msg::Revoked(id)) if id == me => {
                         revoke().await;
                         break;
                     }
                     Ok(Msg::AuthorizationChanged(id, seq)) if id == client.member_id() => {
                         if client.kind != Kind::Lead {
-                            deliver(&out, [frame("change", Some(&json!(seq)),
+                            deliver(&out, [frame("change", None,
                                 &json!({"kind":"authorization_changed","id":id,"revision":seq}))], heartbeat).await;
                         }
                         revoke().await;
                         break;
                     }
                     Ok(Msg::Revoked(_) | Msg::AuthorizationChanged(..)) => continue,
-                    Ok(Msg::RunEvents(events)) => events
-                        .iter()
-                        .filter(|e| ours(e, false) && visible(&state.store, &client, e, false))
-                        .map(|e| frame("run_event", None, e))
-                        .collect(),
-                    Ok(Msg::LandEvents(events)) => events
-                        .iter()
-                        .filter(|e| ours(e, false) && visible(&state.store, &client, e, false))
-                        .map(|e| frame("run.land", None, e))
-                        .collect(),
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let _ = out
                             .try_send(frame("resync", None, &json!({"reason": "this stream fell behind"})));
@@ -470,6 +786,67 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn journal_keeps_its_cursor_and_window_across_reopen() -> Res {
+        let (_tmp, state, _) = fixture()?;
+        let dir = state.store.dir.clone();
+        let epoch = state.hub.epoch.clone();
+        let batch = (0..=RETAINED)
+            .map(|n| Event::Run(json!({"seq": n})))
+            .collect();
+        assert!(state.hub.send(&state.store.db(), batch));
+        drop(state);
+
+        let store = Store::open(&dir)?;
+        let hub = Hub::new(&store)?;
+        assert_ne!(hub.epoch, epoch);
+        let db = store.db();
+        let head = cursor(&db)?;
+        assert_eq!(head, RETAINED + 1);
+        let retained = replay(&db, head - RETAINED, head)?.ok_or("retained range unavailable")?;
+        assert_eq!(retained.first().map(|entry| entry.0), Some(2));
+        assert_eq!(retained.last().map(|entry| entry.0), Some(head));
+        assert_eq!(retain(&db, vec![Event::Land(json!({}))])?[0].0, head + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_reads_through_head_independently_of_writer_lock() -> Res {
+        let (_tmp, state, client) = fixture()?;
+        crate::access::register_node(&state.store, "home")?;
+        let db = state.store.db();
+        let event = || Event::Change(json!({"kind": "node", "id": "home"}));
+        assert!(state.hub.send(&db, vec![event()]));
+        let head = cursor(&db)?;
+        assert!(state.hub.send(&db, vec![event()]));
+        let frames = replay_frames(&state.store, &client, &state.hub.epoch, 0, head, &|_, _| {
+            true
+        })?
+        .ok_or("replay unexpectedly reset")?;
+        drop(db);
+        assert_eq!(frames.len(), 1);
+        assert!(String::from_utf8_lossy(&frames[0]).contains(&cursor_id(&state.hub.epoch, head)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replay_over_byte_limit_resets() -> Res {
+        let (_tmp, state, client) = fixture()?;
+        let payload = "x".repeat(60 * 1024);
+        let events = (0..72).map(|_| Event::Run(json!({"payload": payload})));
+        assert!(state.hub.send(&state.store.db(), events.collect()));
+        let cursor = cursor_id(&state.hub.epoch, 0);
+        let mut reply = stream(&state, &client, None, Some(&cursor));
+        opened(&mut reply).await?;
+        let next = tokio::time::timeout(Duration::from_secs(1), reply.body_mut().frame())
+            .await?
+            .ok_or("stream closed")??
+            .into_data()
+            .map_err(|_| "not data")?;
+        assert_eq!(next, frame("reset", None, &json!({})));
+        Ok(())
+    }
+
+    #[test]
     fn conversation_filter_matches_lead_lanes() {
         let matches = |v: &Value, c: &str| {
             v.get("conversation_id").and_then(Value::as_str) == Some(c)
@@ -483,15 +860,15 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn conversation_stream_skips_chief_of_staff_change() -> Res {
         let (_tmp, state, client) = fixture()?;
-        let mut reply = stream(&state, &client, Some("c1"));
+        let mut reply = stream(&state, &client, Some("c1"), None);
         opened(&mut reply).await?;
-        let _ = state.hub.tx.send(Msg::Changes(
+        state.hub.send(
+            &state.store.db(),
             vec![
-                json!({"kind":"chief_of_staff", "record":{"conversation_id":"c1"}}),
-                json!({"kind":"conversation", "id":"c1", "record":{}}),
-            ]
-            .into(),
-        ));
+                Event::Change(json!({"kind":"chief_of_staff", "record":{"conversation_id":"c1"}})),
+                Event::Change(json!({"kind":"conversation", "id":"c1", "record":{}})),
+            ],
+        );
         let frame = tokio::time::timeout(Duration::from_secs(1), reply.body_mut().frame())
             .await?
             .ok_or("stream closed")??
@@ -524,7 +901,7 @@ pub(crate) mod tests {
             minted["token"].as_str().ok_or("missing token")?,
         )?
         .ok_or("missing lead actor")?;
-        let mut reply = stream(&state, &lead, None);
+        let mut reply = stream(&state, &lead, None, None);
         opened(&mut reply).await?;
         assert_eq!(
             crate::lead_node::issue_credential(&state, node, "home", "c1").status(),
@@ -550,9 +927,11 @@ pub(crate) mod tests {
         let (id, _, token) =
             crate::access::exchange_pairing(&state.store, &code)?.ok_or("pairing refused")?;
         let client = crate::access::client(&state.store, &token)?.ok_or("device refused")?;
-        let mut reply = stream(&state, &client, None);
+        let mut reply = stream(&state, &client, None, None);
         opened(&mut reply).await?;
-        state.hub.run_events(vec![json!({"message": "first"})]);
+        state
+            .hub
+            .run_events(&state.store.db(), vec![json!({"message": "first"})]);
         let first = tokio::time::timeout(Duration::from_secs(1), reply.body_mut().frame())
             .await?
             .ok_or("stream closed")??
@@ -564,9 +943,10 @@ pub(crate) mod tests {
             "UPDATE credentials SET revoked_at = 'now' WHERE +org_id = :org_id AND id = ?1",
             params![id],
         )?;
-        state
-            .hub
-            .run_events(vec![json!({"message": "after revocation"})]);
+        state.hub.run_events(
+            &state.store.db(),
+            vec![json!({"message": "after revocation"})],
+        );
         let bytes = tokio::time::timeout(Duration::from_secs(1), reply.into_body().collect())
             .await??
             .to_bytes();

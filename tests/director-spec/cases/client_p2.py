@@ -26,7 +26,7 @@ def _(ctx):
     n.accept(job["job_id"])
     s = c.stream()
     try:
-        s.until(lambda name, _d: name == "hello")
+        hello, _ = s.until(lambda name, _d: name == "hello")
         run = "%s-run" % ctx.serial_tag()  # the run id finish() reports below
         n.events(run, job["job_id"], [delta(1, "Hel"), delta(2, "lo")])
         n.events(run, job["job_id"], [delta(3, "!"), stop(4)])
@@ -37,7 +37,7 @@ def _(ctx):
             if ev[0] == "change" and ev[1]["kind"] == "job" and run in ev[1]["record"]["live_run_ids"]:
                 listed = True
             if ev[0] == "run_event" and ev[1]["run_id"] == run:
-                ctx.expect(ev[2] is None, "run_event has no id line", ev)
+                ctx.expect(int(ev[2].split(":")[1]) > 0, "run_event has a stream ID", ev)
                 got.append(ev[1])
         ctx.expect(listed, "the job lists the live run")
         ctx.expect([g["seq"] for g in got] == [1, 2, 3, 4] and got[0]["payload"] == {"text": "Hel"}
@@ -46,6 +46,17 @@ def _(ctx):
         caught = c.call("GET", "runs/%s/events?after=2" % run).json
         ctx.expect([x["seq"] for x in caught["events"]] == [3, 4] and caught["finished"] is False
                    and caught["confirmed"] == 4, "catch up from a seq", caught)
+    finally:
+        s.close()
+    s = c.stream(last_event_id=hello[1]["cursor"])
+    try:
+        ctx.expect(s.next()[1]["replay"], "live run cursor is replayable")
+        replayed = []
+        for seq in range(1, 5):
+            event, _ = s.until(lambda name, data: name == "run_event" and data["run_id"] == run)
+            ctx.expect(event is not None and event[1]["seq"] == seq, "run output replays in order", event)
+            replayed.append(event[1])
+        ctx.expect(replayed == got, "replay matches the current live output", replayed)
     finally:
         s.close()
     refused(ctx, c.call("GET", "runs/no-such-run/events"), 404, "not_found", "unknown run")

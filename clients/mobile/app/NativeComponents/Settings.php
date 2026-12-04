@@ -3,6 +3,7 @@
 namespace App\NativeComponents;
 
 use App\Client\ConnectionStore;
+use App\Client\DirectorMove;
 use App\Client\Exceptions\DirectorRefused;
 use App\Client\Exceptions\DirectorUnavailable;
 use App\Client\Exceptions\NotConnected;
@@ -27,6 +28,9 @@ use Native\Mobile\Facades\Biometrics;
  * A member renames themselves here (`PATCH members/{id}` with `display_name` alone). An owner
  * (`manage_org_settings`) also sets the Director's advertised URL, the origin its invite and pairing links name
  * (`GET`/`PUT advertised-url`). Both go to the Director straight away: past the app lock, actions need no unlock.
+ *
+ * When the Director moves, Director address points this device at its new address without pairing again, once the
+ * new address answers with the stored installation (DirectorMove; this catches a wrong address, not an impostor, since the installation id is public). That changes only this device, not the advertised URL.
  */
 class Settings extends DirectorScreen
 {
@@ -57,6 +61,11 @@ class Settings extends DirectorScreen
     public string $advertisedInput = '';
 
     public string $advertisedProblem = '';
+
+    /** The Director's new address as it is being typed. */
+    public string $moveInput = '';
+
+    public string $moveProblem = '';
 
     public function mount(): void
     {
@@ -217,6 +226,41 @@ class Settings extends DirectorScreen
         $this->advertisedUrl = Json::nullableString($answer['url'] ?? null);
         $this->advertisedInput = (string) $this->advertisedUrl;
         $this->advertisedProblem = '';
+    }
+
+    /**
+     * Whether the address being typed would send this device's token over plain HTTP outside loopback and Tailscale.
+     */
+    public function plainHttpWarning(): bool
+    {
+        return DirectorMove::plainHttp($this->moveInput);
+    }
+
+    /**
+     * Point this device at the Director's new address, once that address answers with the stored installation (a wrong-address check, not authentication).
+     */
+    public function moveDirector(): void
+    {
+        try {
+            $this->moveProblem = (new DirectorMove(app(ConnectionStore::class), self::timeout()))->to($this->moveInput);
+        } catch (NotConnected|TokenUnreadable $unusable) {
+            $this->moveProblem = $unusable->getMessage();
+        }
+        if ($this->moveProblem !== '') {
+            return;
+        }
+
+        $this->url = app(ConnectionStore::class)->url();
+        $this->moveInput = '';
+        app(IdentityStore::class)->forget();
+        $this->readAdvertisedUrl();
+    }
+
+    private static function timeout(): int
+    {
+        $timeout = config('client.timeout');
+
+        return is_int($timeout) ? $timeout : 15;
     }
 
     /**

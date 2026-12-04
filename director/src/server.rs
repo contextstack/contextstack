@@ -205,6 +205,8 @@ async fn handle(
     };
     if path.starts_with(crate::node_api::PREFIX) {
         crate::node_api::stamp(&mut reply, &state.store.installation);
+    } else if path.starts_with(crate::client_api::PREFIX) {
+        crate::node_api::stamp_installation(&mut reply, &state.store.installation);
     }
     crate::logf!(
         "{} {method} {path} {} {}ms",

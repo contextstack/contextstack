@@ -18,5 +18,6 @@ final readonly class Connection
         public string $mode,
         public ?string $credentialId = null,
         public ?string $name = null,
+        public ?string $installation = null,
     ) {}
 }

@@ -1,0 +1,37 @@
+{
+    "namespace": "DirectorEvents",
+    "platforms": [
+        "ios"
+    ],
+    "bridge_functions": [
+        {
+            "name": "DirectorEvents.Start",
+            "ios": "DirectorEventsFunctions.Start",
+            "description": "Follow the Director's event stream at a URL with a bearer token"
+        },
+        {
+            "name": "DirectorEvents.Stop",
+            "ios": "DirectorEventsFunctions.Stop",
+            "description": "Stop following the Director's event stream"
+        }
+    ],
+    "android": {
+        "min_version": 26
+    },
+    "ios": {
+        "min_version": "18.2",
+        "info_plist": {
+            "NSAppTransportSecurity": {
+                "NSAllowsLocalNetworking": true
+            }
+        },
+        "dependencies": {
+            "swift_packages": [],
+            "pods": []
+        }
+    },
+    "events": [
+        "ContextStack\\DirectorEvents\\Events\\StreamEvent",
+        "ContextStack\\DirectorEvents\\Events\\StreamStatus"
+    ]
+}

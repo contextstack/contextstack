@@ -3,6 +3,7 @@
 use App\Client\LandRequest;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
+use Livewire\Features\SupportTesting\Testable;
 use Livewire\Livewire;
 
 beforeEach(fn () => connectClientWeb());
@@ -533,4 +534,351 @@ it('picks up a land request named by an event on the approvals page', function (
 it('reads a land request\'s stage from `stage` alone, never from its status', function () {
     expect(LandRequest::stage(['status' => 'needs_owner']))->toBe('')
         ->and(LandRequest::stage(['status' => 'expired', 'stage' => 'landing']))->toBe('landing');
+});
+
+/**
+ * job_lane's page with a red land request whose `actions` are $actions (null: the record has none).
+ *
+ * @param  array<string, mixed>|null  $actions
+ * @param  array<string, mixed>  $more
+ */
+function laneWithRedLand(?array $actions, array $more = [], string $stage = 'red'): void
+{
+    meOnDirector(meAs('owner'));
+    $request = jobLandRequest(['status' => 'approved', 'stage' => $stage, 'revision' => 60, 'reason' => 'check failed: 2 rules']);
+    if ($actions === null) {
+        unset($request['actions']);
+    } else {
+        $request['actions'] = $actions;
+    }
+    fakeLandableLane(landableJob(['actions' => ['land' => false], 'land_request' => ['id' => 'act_land', 'stage' => $stage, 'revision' => 60]]), more: [
+        ...$more,
+        director('land-requests/act_land') => Http::response($request),
+    ]);
+}
+
+it('shows Retry and Send back only when the red request\'s actions say so', function (?array $actions, bool $retry, bool $sendBack) {
+    laneWithRedLand($actions);
+
+    $page = Livewire::test('pages::client.lane', ['job' => 'job_lane'])->assertSeeHtml('data-test="land-red"');
+    $retry ? $page->assertSeeHtml('data-test="retry-land"')->assertSee('Retry the land') : $page->assertDontSeeHtml('data-test="retry-land"');
+    $sendBack ? $page->assertSeeHtml('data-test="send-back"') : $page->assertDontSeeHtml('data-test="send-back"');
+})->with([
+    'no actions' => [null, false, false],
+    'both false' => [['retry' => false, 'send_back' => false], false, false],
+    'retry only' => [['retry' => true, 'send_back' => false], true, false],
+    'send back only' => [['retry' => false, 'send_back' => true], false, true],
+    'both true' => [['retry' => true, 'send_back' => true], true, true],
+]);
+
+it('shows neither control outside red, even if the record says true', function (string $stage) {
+    laneWithRedLand(['retry' => true, 'send_back' => true], stage: $stage);
+
+    Livewire::test('pages::client.lane', ['job' => 'job_lane'])
+        ->assertSeeHtml('data-stage="'.$stage.'"')
+        ->assertDontSeeHtml('data-test="retry-land"')
+        ->assertDontSeeHtml('data-test="send-back"');
+})->with(['refused', 'landed', 'waiting_on_owner']);
+
+it('retries with a keyed empty body and follows the new request', function () {
+    $pinning = jobLandRequest(['id' => 'act_land2', 'status' => 'pending', 'stage' => 'pinning', 'revision' => 70, 'commit' => null, 'base' => null,
+        'diff_stat' => null, 'protected' => null, 'tracing' => null, 'land_check' => null, 'actions' => ['retry' => false, 'send_back' => false]]);
+    laneWithRedLand(['retry' => true, 'send_back' => true], more: [
+        director('land-requests/act_land/retry') => Http::response($pinning),
+        director('land-requests/act_land2') => Http::response($pinning),
+    ]);
+
+    $page = Livewire::test('pages::client.lane', ['job' => 'job_lane']);
+    $key = $page->get('retryLandKey');
+    $page->call('retryLand')
+        ->assertSet('problem', '')
+        ->assertSeeHtml('data-stage="pinning"')
+        ->assertSeeHtml('wire:poll.5s="refreshLandRequest"')
+        ->assertDontSeeHtml('data-test="retry-land"')
+        ->assertDontSeeHtml('data-test="land-red"');
+    expect($page->get('retryLandKey'))->not->toBe($key);
+
+    Http::assertSent(fn (Request $request) => $request->method() === 'POST' && $request->url() === director('land-requests/act_land/retry')
+        && $request->body() === '{}' && $request->header('Idempotency-Key') === [$key]);
+
+    $page->call('refreshLandRequest');
+    Http::assertSent(fn (Request $request) => $request->method() === 'GET' && $request->url() === director('land-requests/act_land2'));
+});
+
+it('shows the Director\'s reason when a retry is refused, reads the request again and keeps the key', function () {
+    laneWithRedLand(['retry' => true, 'send_back' => true], more: [
+        director('land-requests/act_land/retry') => Http::response(['error' => 'Conflict', 'code' => 'conflict',
+            'detail' => 'The approved lane pin or finished run changed before execution.'], 409),
+    ]);
+
+    $page = Livewire::test('pages::client.lane', ['job' => 'job_lane']);
+    $key = $page->get('retryLandKey');
+    $before = count(Http::recorded(fn (Request $request) => $request->url() === director('land-requests/act_land')));
+    $page->call('retryLand')
+        ->assertSee('The approved lane pin or finished run changed before execution.')
+        ->assertSeeHtml('data-stage="red"')
+        ->assertSet('retryLandKey', $key);
+
+    expect(count(Http::recorded(fn (Request $request) => $request->url() === director('land-requests/act_land'))))->toBeGreaterThan($before);
+});
+
+it('sends back with a keyed note, or none, and links to the new job', function (string $note, array $body) {
+    laneWithRedLand(['retry' => true, 'send_back' => true], more: [
+        director('land-requests/act_land/send-back') => Http::response(['job_id' => 'job_back', 'intent_id' => 'int_lane', 'state' => 'queued', 'revision' => 1], 201),
+    ]);
+
+    $page = Livewire::test('pages::client.lane', ['job' => 'job_lane']);
+    $key = $page->get('sendBackKey');
+    $page->set('sendBackNote', $note)
+        ->call('sendBackLand')
+        ->assertSet('problem', '')
+        ->assertSee('Sent back as a new job')
+        ->assertSeeHtml('href="'.route('lanes.show', 'job_back').'"');
+
+    Http::assertSent(fn (Request $request) => $request->method() === 'POST' && $request->url() === director('land-requests/act_land/send-back')
+        && $request->body() === json_encode($body === [] ? new stdClass : $body) && $request->header('Idempotency-Key') === [$key]);
+})->with([
+    'with a note' => ['Keep the line cap; split the file.', ['note' => 'Keep the line cap; split the file.']],
+    'without a note' => ['', []],
+]);
+
+it('offers no second Send back for a red request already sent back from the page, and reads it again', function () {
+    laneWithRedLand(['retry' => true, 'send_back' => true], more: [
+        director('land-requests/act_land/send-back') => Http::response(['job_id' => 'job_back', 'intent_id' => 'int_lane', 'state' => 'queued', 'revision' => 1], 201),
+    ]);
+    $reads = fn (): int => count(Http::recorded(fn (Request $request) => $request->url() === director('land-requests/act_land')));
+
+    $page = Livewire::test('pages::client.lane', ['job' => 'job_lane'])->assertSeeHtml('data-test="send-back"');
+    $before = $reads();
+    $page->call('sendBackLand')
+        ->assertSee('Sent back as a new job')
+        ->assertDontSeeHtml('data-test="send-back"')
+        ->call('sendBackLand');
+
+    expect($reads())->toBeGreaterThan($before)
+        ->and(count(Http::recorded(fn (Request $request) => $request->method() === 'POST')))->toBe(1);
+});
+
+/**
+ * A red land whose first Send back is answered by $first (a lost answer), and the check that follows by $check. The
+ * request no longer offers Send back once it is read again; the check reads it once more, at $stage.
+ */
+function laneWithLostSendBack(mixed $first, mixed $check, string $stage = 'red'): void
+{
+    $red = jobLandRequest(['status' => 'approved', 'stage' => 'red', 'revision' => 60, 'reason' => 'check failed: 2 rules']);
+    $off = [...$red, 'revision' => 61, 'actions' => ['retry' => false, 'send_back' => false]];
+    // Registered first so it wins over laneWithRedLand's own answer (with Http::fake the first match wins).
+    Http::fake([director('land-requests/act_land') => Http::sequence()
+        ->push([...$red, 'actions' => ['retry' => true, 'send_back' => true]])
+        ->push($off)
+        ->push([...$off, 'stage' => $stage])
+        ->whenEmpty(Http::response($off))]);
+    $answers = [$first, $check];
+    laneWithRedLand(['retry' => true, 'send_back' => true], more: [director('land-requests/act_land/send-back') => function (Request $request) use (&$answers) {
+        $answer = array_shift($answers);
+
+        return $answer === 'lost' ? Http::failedConnection()($request) : Http::response(...$answer);
+    }]);
+}
+
+/**
+ * @return list<array{string, list<string>}> every POST, as its body and Idempotency-Key
+ */
+function landPosts(): array
+{
+    return array_values(collect(Http::recorded(fn (Request $request) => $request->method() === 'POST'))
+        ->map(fn (array $pair): array => [$pair[0]->body(), $pair[0]->header('Idempotency-Key')])->all());
+}
+
+/**
+ * Sends back with $note, loses the answer, then applies the Director's change to the red request.
+ */
+function sendBackLostThenRead(string $note): Testable
+{
+    $page = Livewire::test('pages::client.lane', ['job' => 'job_lane']);
+    $page->set('sendBackNote', $note)->call('sendBackLand')->assertSee('Sending back again with the same note is safe')
+        ->assertSet('sendBackPending', $note);
+
+    $page->call('applyStream', [['kind' => 'land_request', 'id' => 'act_land', 'job_id' => 'job_lane', 'revision' => 61, 'stage' => 'red', 'progress' => null]])
+        ->assertDontSeeHtml('data-test="send-back"')
+        ->assertDontSeeHtml('data-test="sent-back"')
+        ->assertSeeHtml('data-test="check-send-back"')
+        ->assertSee('If it did not and can still be sent, this sends it.');
+    // Reading the request sends nothing, and a newer job on the lane proves nothing.
+    expect(landPosts())->toHaveCount(1);
+
+    return $page;
+}
+
+it('finds out whether a lost send-back arrived by repeating it exactly, and links its job', function (mixed $first, string $note, int $status, array $headers, string $words) {
+    laneWithLostSendBack($first, [['job_id' => 'job_back', 'intent_id' => 'int_lane', 'state' => 'queued'], $status, $headers]);
+
+    sendBackLostThenRead($note)->call('sendBackLand')
+        ->assertSet('sendBackPending', null)
+        ->assertSet('sentBackJobId', 'job_back')
+        ->assertSet('sendBackNote', '')
+        ->assertSet('problem', '')
+        ->assertSee($words)
+        ->assertDontSeeHtml('data-test="check-send-back"');
+
+    $posts = landPosts();
+    expect($posts)->toHaveCount(2)->and($posts[1])->toBe($posts[0])
+        ->and($posts[0][0])->toBe($note === '' ? '{}' : json_encode(['note' => $note], JSON_UNESCAPED_SLASHES));
+})->with([
+    'it had arrived' => ['lost', 'first note', 200, ['Idempotent-Replayed' => 'true'], 'Your earlier Send back had arrived, as job'],
+    'it goes out now' => ['lost', 'first note', 201, [], 'Sent back as a new job'],
+    'no note' => ['lost', '', 200, ['Idempotent-Replayed' => 'true'], 'Your earlier Send back had arrived, as job'],
+    'a note with odd spacing, sent byte for byte' => ['lost', "  two\r\nlines \n", 200, ['Idempotent-Replayed' => 'true'], 'Your earlier Send back had arrived, as job'],
+    'a 502 after the write' => [['Bad Gateway', 502], 'first note', 200, ['Idempotent-Replayed' => 'true'], 'Your earlier Send back had arrived, as job'],
+    'the Director\'s own 500' => [[['error' => 'x', 'code' => 'internal', 'detail' => 'boom'], 500], 'first note', 200, ['Idempotent-Replayed' => 'true'], 'Your earlier Send back had arrived, as job'],
+]);
+
+it('says a lost send-back never arrived only when a still-red request refuses it as the Director\'s record shows', function (string $code) {
+    laneWithLostSendBack('lost', [['error' => 'Conflict', 'code' => $code, 'detail' => 'the lane moved on'], 409]);
+
+    sendBackLostThenRead('first note')->call('sendBackLand')
+        ->assertSet('sendBackPending', null)
+        ->assertSet('sendBackNote', 'first note')
+        ->assertSet('sentBackJobId', '')
+        ->assertSee('The Director has no record of your Send back.')
+        ->assertSeeHtml('data-test="send-back-kept-note"')
+        ->assertDontSeeHtml('data-test="check-send-back"');
+})->with(['conflict', 'intent_finished']);
+
+it('keeps a lost send-back unknown, with its note and key, when the answer proves nothing', function (mixed $check, string $stage) {
+    laneWithLostSendBack('lost', $check, $stage);
+
+    $page = sendBackLostThenRead('first note');
+    $key = $page->get('sendBackKey');
+    $page->call('sendBackLand')
+        ->assertSet('sendBackPending', 'first note')
+        ->assertSet('sendBackKey', $key)
+        ->assertSet('sendBackUndelivered', false)
+        ->assertSet('sentBackJobId', '')
+        ->assertSeeHtml('data-test="check-send-back"')
+        ->assertDontSee('The Director has no record');
+})->with([
+    'the key names another write' => [[['error' => 'x', 'code' => 'idempotency_conflict', 'detail' => 'x'], 409], 'red'],
+    'another 409' => [[['error' => 'x', 'code' => 'something_new', 'detail' => 'x'], 409], 'red'],
+    'no longer red' => [[['error' => 'x', 'code' => 'conflict', 'detail' => 'x'], 409], 'landed'],
+    'forbidden' => [[['error' => 'x', 'code' => 'forbidden', 'detail' => 'x'], 403], 'red'],
+    'not found' => [[['error' => 'x', 'code' => 'not_found', 'detail' => 'x'], 404], 'red'],
+    'unprocessable' => [[['error' => 'x', 'code' => 'invalid_request', 'detail' => 'x'], 422], 'red'],
+    'too many' => [[['error' => 'x', 'code' => 'rate_limited', 'detail' => 'x'], 429], 'red'],
+    'lost again' => ['lost', 'red'],
+    'a 502 again' => [['Bad Gateway', 502], 'red'],
+]);
+
+it('keeps a lost send-back\'s note on the page when the Director refuses the credential', function () {
+    laneWithLostSendBack('lost', [['error' => 'Unauthorized', 'code' => 'unauthenticated', 'detail' => 'x'], 401]);
+
+    $page = sendBackLostThenRead('first note')->call('sendBackLand')
+        ->assertSet('signedOut', true)
+        ->assertSee('You were signed out before the Director answered your Send back')
+        ->assertSeeHtml('data-test="send-back-kept-note"')->assertSee('first note')
+        ->assertDontSeeHtml('data-test="check-send-back"')
+        ->assertDontSee('Fix the widget');
+
+    $posts = count(landPosts());
+    $page->call('sendBackLand');
+    expect(landPosts())->toHaveCount($posts);
+});
+
+it('can still check a lost send-back when its request is gone from the page', function () {
+    laneWithLostSendBack('lost', [['job_id' => 'job_back'], 200, ['Idempotent-Replayed' => 'true']]);
+
+    sendBackLostThenRead('first note')
+        ->call('applyStream', [['kind' => 'job', 'id' => 'job_lane', 'deleted' => true, 'revision' => 70]])
+        ->assertDontSeeHtml('data-test="lane-land-request"')
+        ->assertSeeHtml('data-test="check-send-back"')
+        ->call('sendBackLand')
+        ->assertSet('sentBackJobId', 'job_back')->assertSet('sendBackPending', null)
+        ->assertSee('Your earlier Send back had arrived, as job')
+        ->assertSeeHtml('href="'.route('lanes.show', 'job_back').'"');
+});
+
+it('keeps the Retry key when a 5xx may have followed the write', function () {
+    laneWithRedLand(['retry' => true, 'send_back' => true], more: [director('land-requests/act_land/retry') => Http::response('Bad Gateway', 502)]);
+
+    $page = Livewire::test('pages::client.lane', ['job' => 'job_lane']);
+    $key = $page->get('retryLandKey');
+    $page->call('retryLand')->assertSee('Asking again is safe')->assertSet('retryLandKey', $key)
+        ->call('retryLand');
+
+    $posts = landPosts();
+    expect($posts)->toHaveCount(2)->and($posts[1])->toBe($posts[0]);
+});
+
+it('keeps a lost send-back\'s note until the Director answers, so asking again never starts a second job', function () {
+    $answers = Http::sequence()
+        ->pushFailedConnection()
+        ->push(['job_id' => 'job_back', 'intent_id' => 'int_lane', 'state' => 'queued', 'revision' => 1], 201);
+    laneWithRedLand(['retry' => true, 'send_back' => true], more: [director('land-requests/act_land/send-back') => $answers]);
+    $posts = fn () => collect(Http::recorded(fn (Request $request) => $request->method() === 'POST'))->map(fn (array $pair) => [$pair[0]->body(), $pair[0]->header('Idempotency-Key')])->values();
+
+    $page = Livewire::test('pages::client.lane', ['job' => 'job_lane']);
+    $page->set('sendBackNote', 'first note')->call('sendBackLand')
+        ->assertSee('Sending back again with the same note is safe')
+        ->assertSet('sendBackPending', 'first note');
+
+    // An edited note is put back and nothing is sent.
+    $page->set('sendBackNote', 'a different note')->call('sendBackLand')
+        ->assertSet('sendBackNote', 'first note')
+        ->assertSee('will not start a second job');
+    expect($posts())->toHaveCount(1);
+
+    // Asking again repeats the same body under the same key.
+    $page->call('sendBackLand')->assertSee('Sent back as a new job')->assertSet('sendBackPending', null);
+    $sent = $posts();
+    expect($sent)->toHaveCount(2)->and($sent[1])->toBe($sent[0])->and($sent[0][0])->toBe(json_encode(['note' => 'first note']));
+});
+
+it('refuses a send-back note over 4,000 bytes and sends nothing', function () {
+    laneWithRedLand(['retry' => true, 'send_back' => true]);
+
+    Livewire::test('pages::client.lane', ['job' => 'job_lane'])
+        ->set('sendBackNote', str_repeat('é', 2001))
+        ->call('sendBackLand')
+        ->assertSee('at most 4,000')
+        ->assertSet('sentBackJobId', '');
+
+    Http::assertNotSent(fn (Request $request) => $request->method() === 'POST');
+});
+
+it('shows the Director\'s reason when a send-back is refused', function () {
+    laneWithRedLand(['retry' => true, 'send_back' => true], more: [
+        director('land-requests/act_land/send-back') => Http::response(['error' => 'Conflict', 'code' => 'conflict',
+            'detail' => 'the land request is no longer in the required state'], 409),
+    ]);
+
+    Livewire::test('pages::client.lane', ['job' => 'job_lane'])
+        ->call('sendBackLand')
+        ->assertSee('the land request is no longer in the required state')
+        ->assertSet('sentBackJobId', '')
+        ->assertDontSee('Sent back as a new job');
+});
+
+it('sends nothing when Retry or Send back is called without its action', function (string $method, ?array $actions) {
+    laneWithRedLand($actions);
+
+    Livewire::test('pages::client.lane', ['job' => 'job_lane'])->call($method)->assertSet('problem', '');
+
+    Http::assertNotSent(fn (Request $request) => $request->method() === 'POST');
+})->with([
+    'retry, false' => ['retryLand', ['retry' => false, 'send_back' => true]],
+    'retry, no actions' => ['retryLand', null],
+    'send back, false' => ['sendBackLand', ['retry' => true, 'send_back' => false]],
+    'send back, no actions' => ['sendBackLand', null],
+]);
+
+it('signs out when a retry is refused with 401', function () {
+    laneWithRedLand(['retry' => true, 'send_back' => true], more: [
+        director('land-requests/act_land/retry') => Http::response(['error' => 'Unauthorized', 'code' => 'unauthenticated', 'detail' => 'revoked'], 401),
+    ]);
+
+    Livewire::test('pages::client.lane', ['job' => 'job_lane'])
+        ->call('retryLand')
+        ->assertSet('approvals', [])
+        ->assertSee('no longer accepts this device')
+        ->assertDontSeeHtml('data-test="land-red"');
 });
