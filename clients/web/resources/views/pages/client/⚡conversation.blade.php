@@ -2,6 +2,7 @@
 
 use App\Client\ChiefOfStaff;
 use App\Client\ConversationOrder;
+use App\Client\ConnectionTag;
 use App\Client\DirectorClient;
 use App\Client\Identity;
 use App\Client\MemberNames;
@@ -11,6 +12,8 @@ use App\Client\ReleaseApproval;
 use App\Client\Leads;
 use App\Client\Exceptions\DirectorRefused;
 use App\Client\Exceptions\DirectorUnavailable;
+use App\Client\Exceptions\PairedAgain;
+use App\Client\Exceptions\TooManyUnanswered;
 use App\Client\LiveUpdates;
 use App\Client\ModelCatalog;
 use App\Client\TurnFailure;
@@ -81,13 +84,22 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
     /** @var array<string, string> turn id => model name for "try with another model" */
     public array $retryModel = [];
 
-    /** @var array<string, array{conversation_id: string, model: string, label: string}> */
+    /**
+     * By turn: each new conversation it was continued in, newest last; `lost` while the answer to the message sent there
+     * is lost, when "Send the message again" replays it. Another model switch adds one and drops none.
+     *
+     * @var array<string, list<array{conversation_id: string, model: string, label: string, lost: bool}>>
+     */
     #[Locked]
     public array $continuedIn = [];
 
-    /** @var array<string, string> idempotency keys for starting a continued conversation */
+    /**
+     * By turn: the message it was continued with, once for all its continuations.
+     *
+     * @var array<string, string>
+     */
     #[Locked]
-    public array $continueKeys = [];
+    public array $continuedWith = [];
 
     public string $notice = '';
 
@@ -116,6 +128,10 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
     public bool $isLead = false;
 
     /** The chief of staff's own conversation (ChiefOfStaff), named as the slot is; not archived or deleted while the slot is on. */
+    /** The connection this page was opened with (ConnectionTag). */
+    #[Locked]
+    public string $openedAs = '';
+
     #[Locked]
     public string $chiefName = '';
 
@@ -126,6 +142,7 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
     public function mount(string $conversation): void
     {
         $this->conversationId = $conversation;
+        $this->openedAs = ConnectionTag::now();
         $this->postKey = DirectorClient::newKey();
         $this->stopKey = DirectorClient::newKey();
         $this->resumeKey = DirectorClient::newKey();
@@ -511,9 +528,20 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
             return;
         }
         $this->validate(['message' => ['required', 'string', 'max:'.self::MaxMessage]]);
+        // Checked on the client that sends: one connection is both the one looked at and the one used.
+        $director = $this->director();
+        $now = ConnectionTag::of($director->connection);
+        if ($this->openedAs !== $now) {
+            // Paired anew since: what was written stays, its key was the earlier pairing's, and nothing is sent unasked.
+            $this->openedAs = $now;
+            $this->postKey = DirectorClient::newKey();
+            $this->problem = __('This device was paired again since you opened this page. Nothing was sent. Check what you wrote, and press Send again to send it with the new pairing.');
+
+            return;
+        }
 
         $answer = $this->send('conversations/'.rawurlencode($this->conversationId).'/turns', ['message' => $this->message], 'postKey',
-            __('The answer was lost: :why. Sending again is safe: it replays the same message.'));
+            __('The answer was lost: :why. Sending again is safe: it replays the same message.'), $director);
         if ($answer === null) {
             return;
         }
@@ -607,53 +635,101 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
                 : (string) $conversation['project_id'],
         ], fn ($value) => $value !== null);
 
-        $continueKey = $this->continueKeys[$turnId] ??= DirectorClient::newKey();
-        $postKey = DirectorClient::newKey();
-
+        $director = $this->director();
         try {
-            $answer = $this->director()->write('conversations', $body, $continueKey);
+            $answer = $this->writeKept($director, 'conversations', $body, $this->continuing($turnId));
+        } catch (TooManyUnanswered|PairedAgain $notSent) {
+            $this->problem = $notSent->getMessage();
+
+            return;
         } catch (DirectorUnavailable $unavailable) {
             $this->problem = __('The answer was lost: :why. Starting again is safe; it replays the same request.', ['why' => $unavailable->getMessage()]);
 
             return;
         } catch (DirectorRefused $refused) {
-            if ($refused->is('idempotency_conflict')) {
-                $this->continueKeys[$turnId] = DirectorClient::newKey();
-            }
             $this->problem = $refused->explain();
 
             return;
         }
 
-        $this->continueKeys[$turnId] = DirectorClient::newKey();
         $newId = (string) $answer->body['conversation']['conversation_id'];
-
         $label = ModelCatalog::labelFor($model, $this->modelChoices);
         // The new conversation exists either way: link it, so a second click does not start another.
-        $this->continuedIn[$turnId] = [
-            'conversation_id' => $newId,
-            'model' => $model,
-            'label' => $label,
-        ];
-
-        try {
-            $this->director()->write(
-                'conversations/'.rawurlencode($newId).'/turns',
-                ['message' => $message],
-                $postKey,
-            );
-        } catch (DirectorUnavailable|DirectorRefused $e) {
-            $this->notice = '';
-            $this->problem = __('A new conversation on :model started, but your message did not reach it: :why. Open it and send the message again.', [
-                'model' => $label,
-                'why' => $e instanceof DirectorRefused ? $e->explain() : $e->getMessage(),
-            ]);
-
+        $at = count($this->continuedIn[$turnId] ?? []);
+        $this->continuedIn[$turnId][$at] = ['conversation_id' => $newId, 'model' => $model, 'label' => $label, 'lost' => false];
+        $this->continuedWith[$turnId] = $message;
+        if (! $this->sendContinued($director, $turnId, $at)) {
             return;
         }
 
         $this->notice = __('Continued in a new conversation on :model.', ['model' => $label]);
         $this->problem = '';
+    }
+
+    /**
+     * Send a message whose answer was lost to the conversation it was for, as the same request.
+     */
+    public function sendUnanswered(string $turnId, int $at): void
+    {
+        if (! ($this->continuedIn[$turnId][$at]['lost'] ?? false)) {
+            return;
+        }
+        if ($this->sendContinued($this->director(), $turnId, $at)) {
+            $this->notice = __('Sent to the new conversation on :model.', ['model' => $this->continuedIn[$turnId][$at]['label']]);
+            $this->problem = '';
+        }
+    }
+
+    /**
+     * Send a continuation's message to its conversation. True when the Director took it.
+     */
+    private function sendContinued(DirectorClient $director, string $turnId, int $at): bool
+    {
+        $continued = $this->continuedIn[$turnId][$at];
+        $path = 'conversations/'.rawurlencode($continued['conversation_id']).'/turns';
+        $body = ['message' => $this->continuedWith[$turnId] ?? ''];
+
+        try {
+            $this->writeKept($director, $path, $body, $this->continuing($turnId));
+        } catch (PairedAgain $notSent) {
+            $this->notice = '';
+            $this->problem = $notSent->getMessage();
+
+            return false;
+        } catch (TooManyUnanswered $full) {
+            $this->notice = '';
+            $this->problem = __('A new conversation on :model started, but your message was not sent to it.', ['model' => $continued['label']]).' '.$full->getMessage();
+
+            return false;
+        } catch (DirectorRefused $refused) {
+            $this->continuedIn[$turnId][$at]['lost'] = $this->isUnanswered($path, $body, $this->continuing($turnId));
+            $this->notice = '';
+            $this->problem = __('A new conversation on :model started, but the Director refused your message: :why. Open it and send the message again.', ['model' => $continued['label'], 'why' => $refused->explain()]);
+
+            return false;
+        } catch (\Throwable $lost) {
+            // Whatever else went wrong, nothing says the message did not arrive: it can be sent again as the same request.
+            $this->continuedIn[$turnId][$at]['lost'] = true;
+            if (! $lost instanceof DirectorUnavailable) {
+                throw $lost;
+            }
+            $this->notice = '';
+            $this->problem = __('The answer to your message in the new conversation on :model was lost: :why. It may have arrived: open it and look first. "Send the message again" here never queues it twice; reloading this page loses that.', ['model' => $continued['label'], 'why' => rtrim($lost->getMessage(), '.')]);
+
+            return false;
+        }
+        $this->continuedIn[$turnId][$at]['lost'] = false;
+
+        return true;
+    }
+
+    /**
+     * What a continuation's writes are for: this conversation's failed turn. The same start, or the same message, from
+     * another turn is another request.
+     */
+    private function continuing(string $turnId): string
+    {
+        return 'continue:'.$this->conversationId.':'.$turnId;
     }
 
     private function suggestedRetryModel(string $currentModel): string
@@ -980,10 +1056,10 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
      * @param  array<string, mixed>  $body
      * @return array<string, mixed>|null
      */
-    private function send(string $path, array $body, string $keyProperty, string $lost): ?array
+    private function send(string $path, array $body, string $keyProperty, string $lost, ?DirectorClient $director = null): ?array
     {
         try {
-            $answer = $this->director()->write($path, $body, $this->{$keyProperty});
+            $answer = ($director ?? $this->director())->write($path, $body, $this->{$keyProperty});
         } catch (DirectorUnavailable $unavailable) {
             $this->problem = str_replace(':why', $unavailable->getMessage(), $lost);
 
@@ -1217,13 +1293,17 @@ new #[Layout('layouts::client')] #[Title('Conversation')] class extends Approval
                                                 @endif
                                             </div>
                                             @endallowed
-                                            @if (isset($continuedIn[$turn['turn_id']]))
-                                                <p class="text-sm" data-test="continued-conversation">
-                                                    <flux:link :href="route('conversations.show', $continuedIn[$turn['turn_id']]['conversation_id'])" wire:navigate>
-                                                        {{ __('Continued in a new conversation on :model', ['model' => $continuedIn[$turn['turn_id']]['label']]) }}
+                                            {{-- Another pairing's continuations are not this one's to show or send. --}}
+                                            @foreach ($this->samePairing() ? ($continuedIn[$turn['turn_id']] ?? []) : [] as $at => $continued)
+                                                <p class="flex flex-wrap items-center gap-2 text-sm" data-test="continued-conversation" wire:key="continued-{{ $turn['turn_id'] }}-{{ $at }}">
+                                                    <flux:link :href="route('conversations.show', $continued['conversation_id'])" wire:navigate>
+                                                        {{ __('Continued in a new conversation on :model', ['model' => $continued['label']]) }}
                                                     </flux:link>
+                                                    @if ($continued['lost'])
+                                                        <flux:button size="xs" wire:click="sendUnanswered({{ Js::from($turn['turn_id']) }}, {{ $at }})" data-test="send-unanswered">{{ __('Send the message again') }}</flux:button>
+                                                    @endif
                                                 </p>
-                                            @endif
+                                            @endforeach
                                         </div>
                                     @elseif (in_array($turn['state'], ['running', 'queued'], true) && \App\Client\TurnWaiting::words($turn) !== '')
                                         <p class="flex items-center gap-2 text-sm text-zinc-500" data-test="turn-waiting">

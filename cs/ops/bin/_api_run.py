@@ -18,7 +18,7 @@ from _roots import runs_dir, transcript_id, workspace_dir
 RECEIPT = "execution-receipt.json"
 
 
-def finish_harness(code_root, run_dir, receipt, *, foreground=False):
+def finish_harness(code_root, run_dir, receipt, *, foreground=False, lane_binding=None):
     run_dir = run_dir.resolve()
     if run_dir.parent != runs_dir(code_root).resolve() or not run_dir.is_dir():
         raise ValueError("run_dir must be a directory under the runs root")
@@ -63,11 +63,14 @@ def finish_harness(code_root, run_dir, receipt, *, foreground=False):
         # receive the resolved environment through child_env and harness_lane_env.
         names.extend(("CS_REPOS_FILE", "CS_TOOLCHAINS_FILE"))
     env = {key: os.environ[key] for key in names if key in os.environ} if foreground else None
+    request = {"run_dir": str(run_dir)}
+    if lane_binding:
+        request["lane_binding"] = lane_binding
     with subprocess.Popen([str(code_root / "ops/bin/finalize-run")], cwd=code_root, env=env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           text=True, start_new_session=True) as child:
         try:
-            out, _ = child.communicate(json.dumps({"run_dir": str(run_dir)}), timeout=120 + window)
+            out, _ = child.communicate(json.dumps(request), timeout=120 + window)
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(child.pid, signal.SIGKILL)

@@ -196,7 +196,7 @@ fn reply_with(status: u16, v: rusqlite::Result<Value>, replayed: bool) -> Reply 
     }
 }
 
-/// The body of a create, normalised so equal requests hash equal.
+/// The resolved create body used to validate and write the conversation.
 fn normalise(m: &Map<String, Value>) -> Result<Value, No> {
     let need = |f: &str| {
         m.get(f)
@@ -225,6 +225,22 @@ fn normalise(m: &Map<String, Value>) -> Result<Value, No> {
         want["project_id"] = json!(p);
     }
     Ok(want)
+}
+
+/// Fingerprint the submitted fields before resolving the model, bundle or home node.
+fn create_content(m: &Map<String, Value>) -> String {
+    let mut submitted = Map::new();
+    for field in ["spec", "model", "harness", "files", "from_job"] {
+        if let Some(value) = m.get(field) {
+            submitted.insert(field.into(), value.clone());
+        }
+    }
+    for field in ["node", "title", "intent_id", "project_id"] {
+        if let Some(value) = m.get(field).filter(|value| !value.is_null()) {
+            submitted.insert(field.into(), value.clone());
+        }
+    }
+    content("conversation", "", &Value::Object(submitted))
 }
 
 /// The conversation's project: the one named, else its intent's. Naming another than its intent's is refused.
@@ -322,7 +338,9 @@ fn collect_lead_bundle_files(
     Ok(())
 }
 
-pub(crate) fn lead_bundle(state: &State, m: &mut Map<String, Value>) -> Result<(), No> {
+type BundleObjects = Vec<(String, Vec<u8>)>;
+
+fn build_lead_bundle(m: &Map<String, Value>) -> Result<BundleObjects, No> {
     let model = m
         .get("model")
         .and_then(Value::as_str)
@@ -382,17 +400,35 @@ pub(crate) fn lead_bundle(state: &State, m: &mut Map<String, Value>) -> Result<(
             let template = std::str::from_utf8(&data).map_err(|e| No::internal(&e))?;
             data = lead_spec(template, model).into_bytes();
         }
+        files.push((path.to_string_lossy().into_owned(), data));
+    }
+    Ok(files)
+}
+
+fn store_bundle(
+    state: &State,
+    m: &mut Map<String, Value>,
+    objects: BundleObjects,
+) -> Result<(), No> {
+    if objects.is_empty() {
+        return Ok(());
+    }
+    let mut files = Vec::new();
+    for (path, data) in objects {
         state
             .store
             .put_object(&data)
             .map_err(|e| No::internal(&e))?;
-        files.push(
-            json!({"path": path.to_string_lossy(), "sha256": util::sha256_hex(&data), "mode": 420}),
-        );
+        files.push(json!({"path": path, "sha256": util::sha256_hex(&data), "mode": 420}));
     }
     m.insert("spec".into(), json!("spec.yaml"));
     m.insert("files".into(), json!(files));
     Ok(())
+}
+
+pub(crate) fn lead_bundle(state: &State, m: &mut Map<String, Value>) -> Result<(), No> {
+    let objects = build_lead_bundle(m)?;
+    store_bundle(state, m, objects)
 }
 
 const CHAT_SYSTEM: &str =
@@ -404,16 +440,20 @@ fn chat_spec(model: &str) -> String {
     )
 }
 
-fn default_bundle(state: &State, m: &mut Map<String, Value>, paired: bool) -> Result<(), No> {
+fn default_bundle(
+    state: &State,
+    m: &Map<String, Value>,
+    paired: bool,
+) -> Result<BundleObjects, No> {
     if m.get("spec").and_then(Value::as_str) == Some(thread::HOSTED_LEAD_SPEC_ID) {
-        return lead_bundle(state, m);
+        return build_lead_bundle(m);
     }
     let built_chat = m.get("spec").and_then(Value::as_str) == Some("chat");
     if built_chat && !m.contains_key("model") {
         return Err(No::invalid("a chat conversation names its model"));
     }
     let Some(model) = m.get("model") else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let model = model
         .as_str()
@@ -440,18 +480,10 @@ fn default_bundle(state: &State, m: &mut Map<String, Value>, paired: bool) -> Re
             return Err(No::invalid(&format!("unknown model {model}")));
         }
     }
-    let spec = chat_spec(model);
-    let mut files = Vec::new();
-    for (path, data) in [
-        ("spec.yaml", spec.as_bytes()),
-        ("prompts/system.md", CHAT_SYSTEM.as_bytes()),
-    ] {
-        state.store.put_object(data).map_err(|e| No::internal(&e))?;
-        files.push(json!({"path": path, "sha256": util::sha256_hex(data), "bytes": data.len(), "mode": 420}));
-    }
-    m.insert("spec".into(), json!("spec.yaml"));
-    m.insert("files".into(), json!(files));
-    Ok(())
+    Ok(vec![
+        ("spec.yaml".into(), chat_spec(model).into_bytes()),
+        ("prompts/system.md".into(), CHAT_SYSTEM.as_bytes().to_vec()),
+    ])
 }
 
 fn conversation_source_files(
@@ -525,9 +557,7 @@ fn validate_create_targets(
 fn create_bundle(
     state: &State,
     m: &mut Map<String, Value>,
-    built_lead: bool,
-) -> Result<Option<String>, No> {
-    let built_chat = m.get("spec").and_then(Value::as_str) == Some("chat");
+) -> Result<(Option<String>, BundleObjects), No> {
     if !m.contains_key("harness")
         && m.get("model")
             .and_then(Value::as_str)
@@ -551,20 +581,36 @@ fn create_bundle(
         m.remove("harness");
         m.insert("model".into(), json!(model));
     }
-    {
-        let mut db = state.store.db();
-        let tx = crate::store::write_tx(&mut db).map_err(|e| No::internal(&e))?;
-        default_bundle(state, m, pair.is_some())?;
-        tx.commit().map_err(|e| No::internal(&e))?;
-    }
-    crate::lead_node::apply_create_node(&state.store.db(), m, built_lead)?;
+    let objects = default_bundle(state, m, pair.is_some())?;
+    Ok((pair, objects))
+}
+
+fn prepare_create_request(
+    state: &State,
+    db: &ScopedConnection,
+    mut m: Map<String, Value>,
+    objects: BundleObjects,
+) -> Result<(Value, bool), No> {
+    let spec = m.get("spec").and_then(Value::as_str);
+    let built_lead = spec == Some(thread::HOSTED_LEAD_SPEC_ID);
+    let built_chat = spec == Some("chat");
+    store_bundle(state, &mut m, objects)?;
+    crate::lead_node::apply_create_node(db, &mut m, built_lead)?;
     if built_chat && m.get("node").is_none_or(Value::is_null) {
-        let node = crate::lead_node::effective(&state.store.db())
+        let node = crate::lead_node::effective(db)
             .map_err(|e| No::internal(&e))?
             .ok_or_else(|| No::invalid("register a node before creating a chat"))?;
         m.insert("node".into(), json!(node));
     }
-    Ok(pair)
+    Ok((normalise(&m)?, built_lead))
+}
+
+fn create_prior(db: &ScopedConnection, key: &str, sha: &str, client: &Client) -> Option<Reply> {
+    match scoped_prior(db, key, sha, client) {
+        Ok(Some((_, id))) => Some(reply_with(200, answer(db, &id, false), true)),
+        Ok(None) => None,
+        Err(r) => Some(r.reply()),
+    }
 }
 
 /// `POST conversations`: a conversation on a spec bundle, talking to one node.
@@ -573,24 +619,28 @@ fn create(state: &State, call: &Call, client: &Client) -> Reply {
         (Ok(k), Ok(m)) => (k, m),
         (Err(r), _) | (_, Err(r)) => return r.reply(),
     };
-    // Only the Director builds a hosted-lead bundle (from the installed release); a client bundle may not claim the id.
-    let built_lead = m.get("spec").and_then(Value::as_str) == Some(thread::HOSTED_LEAD_SPEC_ID);
-    let pair = match create_bundle(state, &mut m, built_lead) {
-        Ok(pair) => pair,
-        Err(e) => return e.reply(),
-    };
-    let want = match normalise(&m) {
-        Ok(w) => w,
-        Err(r) => return r.reply(),
-    };
-    let sha = content("conversation", "", &want);
-    let mut db = state.store.db();
-    match scoped_prior(&db, &key, &sha, client) {
-        Ok(Some((_, id))) => return reply_with(200, answer(&db, &id, false), true),
-        Ok(None) => {}
-        Err(r) => return r.reply(),
+    let sha = create_content(&m);
+    if let Some(reply) = create_prior(&state.store.db(), &key, &sha, client) {
+        return reply;
     }
-    let files = match conversation_source_files(state, &db, &want) {
+    let bundle = create_bundle(state, &mut m);
+    let mut db = state.store.db();
+    let tx = match crate::store::write_tx(&mut db) {
+        Ok(tx) => tx,
+        Err(e) => return internal(&e),
+    };
+    // Another create can finish while we fetch the catalog or build the bundle.
+    if let Some(reply) = create_prior(&tx, &key, &sha, client) {
+        return reply;
+    }
+    let (pair, want, built_lead) = match bundle.and_then(|(pair, objects)| {
+        let (want, built_lead) = prepare_create_request(state, &tx, m, objects)?;
+        Ok((pair, want, built_lead))
+    }) {
+        Ok(prepared) => prepared,
+        Err(r) => return r.reply(),
+    };
+    let files = match conversation_source_files(state, &tx, &want) {
         Ok(f) => f,
         Err(r) => return *r,
     };
@@ -604,6 +654,7 @@ fn create(state: &State, call: &Call, client: &Client) -> Reply {
         .find(|f| f.path == s("spec"))
         .and_then(|f| state.store.read_object(&f.sha256))
         .is_some_and(|y| thread::is_lead_spec(&y));
+    // Hosted-lead bundles come from the installed release.
     if lead && !built_lead {
         return refusal(
             422,
@@ -612,13 +663,13 @@ fn create(state: &State, call: &Call, client: &Client) -> Reply {
             Value::Null,
         );
     }
-    if let Err(r) = validate_create_targets(&db, &want, &s("node")) {
+    if let Err(r) = validate_create_targets(&tx, &want, &s("node")) {
         return *r;
     }
     if let Some(value) = pair.as_deref() {
         let gateway_model = value.strip_prefix("harness:");
         if let Err(detail) = crate::capabilities::refuse_dispatch(
-            &db,
+            &tx,
             &s("node"),
             gateway_model.unwrap_or(value),
             gateway_model.is_some(),
@@ -626,13 +677,12 @@ fn create(state: &State, call: &Call, client: &Client) -> Reply {
             return No::invalid(&detail).reply();
         }
     }
-    let project = match project_of(&db, &want) {
+    let project = match project_of(&tx, &want) {
         Ok(p) => p,
         Err(r) => return r.reply(),
     };
     let made = (|| -> Result<String, String> {
         let id = format!("con_{}", util::ulid()?.to_lowercase());
-        let tx = crate::store::write_tx(&mut db).map_err(|e| e.to_string())?;
         let spec_version = jobs::bundle_sha(&files);
         let lead_i = i64::from(lead);
         tx.execute(
@@ -1429,6 +1479,163 @@ mod lead_bundle_tests {
 
 #[cfg(test)]
 mod chat_bundle_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    async fn answer_overlapping_catalog_reads(gateway: TcpListener) -> std::io::Result<()> {
+        let mut pending = Vec::new();
+        // Each paired create has passed the early lookup when it asks for the catalog.
+        for _ in 0..2 {
+            let (stream, _) = gateway.accept().await?;
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await?;
+            assert_eq!(line, "GET /v1/models?available_only=false HTTP/1.1\r\n");
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await? == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            pending.push(reader.into_inner());
+        }
+        let catalog = include_str!("../../gateway/models.json");
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{catalog}",
+            catalog.len()
+        );
+        for mut stream in pending {
+            stream.write_all(answer.as_bytes()).await?;
+        }
+        Ok(())
+    }
+
+    fn assert_chat_objects(
+        state: &State,
+        model: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let objects = state.store.dir.join("objects");
+        let mut stored = Vec::new();
+        for shard in std::fs::read_dir(objects)? {
+            for object in std::fs::read_dir(shard?.path())? {
+                stored.push(
+                    object?
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| "invalid object name")?,
+                );
+            }
+        }
+        stored.sort();
+        let mut expected = [
+            util::sha256_hex(chat_spec(model).as_bytes()),
+            util::sha256_hex(CHAT_SYSTEM.as_bytes()),
+        ];
+        expected.sort();
+        assert_eq!(stored, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overlapping_creates_replay_or_conflict()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use http_body_util::BodyExt;
+
+        for same_body in [true, false] {
+            let (_tmp, mut state, client) = crate::events::tests::fixture()?;
+            state.store.db().execute(
+                "INSERT INTO nodes (org_id, name, token_hash, created_at)
+                 VALUES (:org_id, 'home', 'hash', 'then')",
+                params![],
+            )?;
+            let gateway = TcpListener::bind("127.0.0.1:0").await?;
+            std::sync::Arc::get_mut(&mut state)
+                .ok_or("fixture state is already shared")?
+                .settings
+                .gateway
+                .addr = gateway.local_addr()?;
+            let request = |harness: &'static str, model: &'static str| {
+                let state = state.clone();
+                let client = client.clone();
+                tokio::task::spawn_blocking(move || {
+                    let call = Call {
+                        method: "POST".into(),
+                        path: "/api/v1/client/conversations".into(),
+                        query: String::new(),
+                        headers: [(
+                            hyper::header::HeaderName::from_static("idempotency-key"),
+                            hyper::header::HeaderValue::from_static("overlap"),
+                        )]
+                        .into_iter()
+                        .collect(),
+                        body: json!({"node": "home", "spec": "chat", "harness": harness, "model": model})
+                            .to_string()
+                            .into(),
+                    };
+                    crate::client_api::handle_as(&state, &call, &client)
+                })
+            };
+            let first = request("codex", "gpt-6.2-sol");
+            let second = if same_body {
+                request("codex", "gpt-6.2-sol")
+            } else {
+                request("claude-code", "sonnet")
+            };
+            tokio::time::timeout(
+                Duration::from_secs(4),
+                answer_overlapping_catalog_reads(gateway),
+            )
+            .await??;
+            let mut replies = [first.await?, second.await?];
+            replies.sort_by_key(|r| r.status() != 201);
+            let [created, other] = replies;
+            assert_eq!(created.status(), 201);
+            let expected = if same_body { 200 } else { 409 };
+            let status = other.status();
+            let replayed = other.headers().get("idempotent-replayed").cloned();
+            let other_body = other.into_body().collect().await?.to_bytes();
+            assert_eq!(status, expected, "{}", String::from_utf8_lossy(&other_body));
+            let body = created.into_body().collect().await?.to_bytes();
+            if same_body {
+                assert_eq!(
+                    replayed.as_ref().and_then(|v| v.to_str().ok()),
+                    Some("true")
+                );
+                assert_eq!(other_body, body);
+            } else {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&other_body)?["code"],
+                    "idempotency_conflict"
+                );
+            }
+            let db = state.store.db();
+            for (sql, expected) in [
+                (
+                    "SELECT count(*) FROM conversations WHERE +org_id = :org_id",
+                    1,
+                ),
+                ("SELECT count(*) FROM writes WHERE +org_id = :org_id", 1),
+                (
+                    "SELECT count(*) FROM conversation_files WHERE +org_id = :org_id",
+                    2,
+                ),
+            ] {
+                assert_eq!(
+                    db.query_row(sql, params![], |row| row.get::<_, i64>(0))?,
+                    expected
+                );
+            }
+            let made: Value = serde_json::from_slice(&body)?;
+            let model = made["conversation"]["model"]
+                .as_str()
+                .ok_or("missing model")?;
+            assert_chat_objects(&state, model)?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn chat_spec_has_desktop_fields() -> Result<(), Box<dyn std::error::Error>> {
         let spec = super::chat_spec("codex");

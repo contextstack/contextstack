@@ -59,8 +59,8 @@ trait AnswersNeedsYou
             }
 
             return;
-        } catch (DirectorUnavailable) {
-            $this->problem = 'The Director could not be reached, so the answer may not have arrived. Answering again is safe.';
+        } catch (DirectorUnavailable $failure) {
+            $this->problem = $this->sayLost($failure, 'the answer may not have arrived', 'Answering again is safe.', fn () => $this->refresh());
 
             return;
         }

@@ -207,25 +207,6 @@ def listing():
     return {"dir": str(agents_dir()), "agents": out}
 
 
-def as_check(body):
-    return body if not body or body.startswith("#!") else "#!/bin/sh\n" + body + ("" if body.endswith("\n") else "\n")
-
-
-def read_only_guard(name, check):
-    """A read-only agent's check in a lane worktree: fail if it left the worktree changed, then run `check`."""
-    inner = check if check and check.strip() else "#!/bin/sh\nexit 0\n"
-    guard = ("#!/bin/sh\n# agent %s is read-only (writes: false): the lane worktree must be unchanged\n"
-             "if git rev-parse --is-inside-work-tree >/dev/null 2>&1 && [ -n \"$(git status --porcelain)\" ]; then\n"
-             "  echo \"read-only agent %s changed the worktree:\"; git status --porcelain | head -20; exit 1\nfi\n" % (name, name))
-    sentinel = "CS_AGENT_INNER_CHECK"
-    while sentinel in inner:
-        sentinel += "_"
-    return guard + ('inner=$(mktemp "${TMPDIR:-/tmp}/check-inner.XXXXXX") || {\n'
-                    '  echo "check: FAIL — agent %s: could not create a temp file"; exit 1\n}\n'
-                    'cat > "$inner" <<\'%s\'\n%s%s\n%s\nchmod +x "$inner"\n"$inner"\nstatus=$?\nrm -f "$inner"\nexit $status\n'
-                    % (name, sentinel, as_check(inner), "" if inner.endswith("\n") else "\n", sentinel))
-
-
 def _limits_rows(node_status=None, state_root=None):
     rows = []
     if isinstance(node_status, dict):
@@ -343,34 +324,3 @@ def pick_retry_model(prior_model, profile, limits_rows, explicit=None, *, allow_
     if not chosen or chosen == prior_model:
         raise Refused("no available fallback model after %s: pass model= explicitly" % prior_model)
     return chosen, prior_model
-
-
-def resolve(agent, args, default_model):
-    """start_task's arguments with the profile's defaults filled in (explicit ones win); refuses before any upload.
-    Returns (args, profile or None, meta extras)."""
-    budget = args.get("budget")
-    if budget is not None and not isinstance(budget, dict):
-        raise Refused("budget must be an object {turns, tool_calls, usd, seconds}")
-    if not agent:
-        check_budget(budget)
-        return dict(args, model=args.get("model") or default_model), None, {}
-    p = load(agent)
-    out = dict(args)
-    explicit = args.get("model")
-    out["model"] = explicit or p["model"]
-    out["system"] = args.get("system") or p["system"]
-    out["task_type"] = args.get("task_type") or p.get("task_type")
-    out["budget"] = dict(p.get("budget") or {}, **(budget or {}))
-    check = args.get("check")
-    if check is None:
-        check = as_check(p.get("check") or "")
-    has_lane = bool(args.get("repo"))
-    if p["lane"] and not has_lane:
-        raise Refused("agent %s works in a lane worktree: give repo and lane" % agent)
-    if not p["lane"] and has_lane:
-        raise Refused("agent %s works in a scratch workspace (lane: false): leave out repo and lane" % agent)
-    if not p["writes"] and has_lane:
-        check = read_only_guard(agent, check)
-    out["check"] = check
-    check_budget(out["budget"])
-    return out, p, {"agent": agent, "agent_sha256": p["sha256"]}

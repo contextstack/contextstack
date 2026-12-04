@@ -1,6 +1,8 @@
 <?php
 
 use App\Client\ConnectionStore;
+use App\Client\DirectorClient;
+use App\Client\Exceptions\TokenUnreadable;
 use App\Native\AppLock;
 use App\Native\When;
 use App\NativeComponents\Connect;
@@ -1181,3 +1183,203 @@ it('offers Revoke only on a device whose actions allow it, and sends nothing oth
 
     Http::assertNotSent(fn (Request $request) => $request->method() === 'DELETE');
 });
+
+it('repeats a change under its key when a 5xx may have followed it', function () {
+    pairDevice();
+    Http::fake([DirectorUrl.'/api/v1/client/projects/prj_1/backlog/bli_1/update' => Http::sequence()
+        ->push('Bad Gateway', 502)
+        ->push(['item' => ['item_id' => 'bli_1', 'title' => 'Pick a database', 'status' => 'now', 'priority' => 1, 'revision' => 8, 'blocked_on' => []]])]);
+    fakeBacklog(['start' => true]);
+
+    Native::visit('/projects/prj_1')->call('select', 'bli_1')->tap('Start')->assertSee('Trying again is safe')->tap('Start')->assertSee('Now');
+
+    $keys = collect(Http::recorded(fn (Request $request) => $request->method() === 'POST'))->map(fn (array $pair) => $pair[0]->header('Idempotency-Key')[0])->values();
+    expect($keys)->toHaveCount(2)->and($keys[1])->toBe($keys[0]);
+});
+
+it('says a lost pairing code cannot be shown again, and never claims the same one', function (string $how) {
+    pairDevice();
+    Http::fake([
+        DirectorUrl.'/api/v1/client/pairings' => $how === 'a 502' ? Http::response('Bad Gateway', 502) : Http::failedConnection(),
+        DirectorUrl.'/api/v1/client/credentials' => Http::response(['credentials' => [], 'pairings' => []]),
+    ]);
+
+    Native::test(Devices::class)->input('name', 'phone2')->call('pair')->assertSee('Asking again makes another one')->assertDontSee('same code');
+})->with(['a 502', 'no answer']);
+
+it('does not keep a decision\'s key after a 5xx, and keeps a lost connection\'s', function (string $how) {
+    pairDevice();
+    Http::fake([
+        DirectorUrl.'/api/v1/client/action-approvals/aa_1/decide' => $how === 'a 502' ? Http::response('Bad Gateway', 502) : Http::failedConnection(),
+        DirectorUrl.'/api/v1/client/action-approvals?*' => Http::response(['action_approvals' => [needsOwner()]]),
+        DirectorUrl.'/api/v1/client/conversations?*' => Http::response(['conversations' => []]),
+    ]);
+
+    Native::test(Waiting::class)->call('select', 'aa_1')->tap('Approve')->tap('Approve');
+    $keys = collect(Http::recorded())->filter(fn (array $pair): bool => str_ends_with($pair[0]->url(), 'aa_1/decide'))->map(fn (array $pair): string => $pair[0]->header('Idempotency-Key')[0])->values()->all();
+    expect($keys)->toHaveCount(2)->and($keys[0] === $keys[1])->toBe($how !== 'a 502');
+})->with(['a 502', 'no answer']);
+
+it('does not take a selected approval that was read for a list that was not', function () {
+    pairDevice();
+    $written = false;
+    Http::fake(function (Request $request) use (&$written) {
+        if (str_ends_with($request->url(), 'aa_1/decide')) {
+            $written = true;
+
+            return Http::response('Bad Gateway', 502);
+        }
+
+        // The list no longer has it, so it is read on its own, and well; the conversations are not.
+        return match (true) {
+            str_ends_with($request->url(), '/action-approvals/aa_1') => Http::response(needsOwner()),
+            $written && str_contains($request->url(), '/conversations?') => Http::response('Bad Gateway', 502),
+            str_contains($request->url(), 'action-approvals?') => Http::response(['action_approvals' => $written ? [] : [needsOwner()]]),
+            default => Http::response(['conversations' => [], 'projects' => []]),
+        };
+    });
+
+    Native::test(Waiting::class)->call('select', 'aa_1')->tap('Approve')
+        ->assertSee('could not be read')->assertDontSee('This screen shows what the Director has now');
+});
+
+/**
+ * A new conversation, con_9, whose first messages are sent in turn as $messages; the Director answers each with the
+ * next of $answers ('lost', 'refused' or 'ok'). Returns each message sent and its key.
+ *
+ * @param  list<string>  $messages
+ * @param  list<string>  $answers
+ * @return list<array{string, string}>
+ */
+function firstMessagesSent(array $messages, array $answers): array
+{
+    pairDevice();
+    Http::fake(function (Request $request) use (&$answers) {
+        return match (true) {
+            str_ends_with($request->url(), '/models') => Http::response(['models' => [['name' => 'codex', 'label' => 'Codex']]]),
+            str_ends_with($request->url(), '/client/conversations') => Http::response(['conversation' => ['conversation_id' => 'con_9']], 201),
+            str_ends_with($request->url(), '/con_9/turns') => match (array_shift($answers) ?? 'ok') {
+                'lost' => Http::response('Bad Gateway', 502),
+                'refused' => Http::response(['error' => 'x', 'code' => 'invalid_turn', 'detail' => 'no'], 422),
+                default => Http::response(['turn' => ['state' => 'running']], 201),
+            },
+            default => null,
+        };
+    });
+    $screen = Native::test(NewConversation::class);
+    foreach ($messages as $message) {
+        $screen->set('message', $message)->call('start');
+    }
+    $GLOBALS['cs_test_screen'] = $screen;
+
+    return array_values(collect(Http::recorded())->filter(fn (array $pair): bool => str_ends_with($pair[0]->url(), '/con_9/turns'))
+        ->map(fn (array $pair): array => [(string) $pair[0]['message'], $pair[0]->header('Idempotency-Key')[0]])->all());
+}
+
+it('sends a first message A again under its own key after B was lost', function () {
+    $sent = firstMessagesSent(['A', 'B', 'A'], ['lost', 'lost', 'ok']);
+
+    expect(array_column($sent, 0))->toBe(['A', 'B', 'A'])->and($sent[2])->toBe($sent[0])->and($sent[1][1])->not->toBe($sent[0][1]);
+});
+
+it('replays a first message A after eight others were refused', function () {
+    $others = array_map(fn (int $n): string => 'r'.$n, range(1, 8));
+    $sent = firstMessagesSent(['A', ...$others, 'A'], ['lost', ...array_fill(0, 8, 'refused'), 'ok']);
+
+    expect($sent)->toHaveCount(10)->and($sent[9])->toBe($sent[0]);
+});
+
+it('sends no ninth new first message while eight answers are lost, and still replays one of them', function () {
+    $lost = array_map(fn (int $n): string => 'r'.$n, range(1, 8));
+    $sent = firstMessagesSent([...$lost, 'new', 'r3', 'new'], array_fill(0, 9, 'lost'));
+
+    expect(array_column($sent, 0))->toBe([...$lost, 'r3'])->and($sent[8])->toBe($sent[2]);
+    $GLOBALS['cs_test_screen']->assertSee('Nothing was sent. 8 earlier requests here are still unanswered');
+});
+
+it('makes room for a new first message once one of eight lost ones is refused', function () {
+    $lost = array_map(fn (int $n): string => 'r'.$n, range(1, 8));
+    $sent = firstMessagesSent([...$lost, 'r3', 'new'], [...array_fill(0, 8, 'lost'), 'refused', 'lost']);
+
+    expect(array_column($sent, 0))->toBe([...$lost, 'r3', 'new'])->and($sent[8])->toBe($sent[2])->and($sent[9][1])->not->toBeIn(array_column(array_slice($sent, 0, 9), 1));
+});
+
+it('lets the key of a lost first message go once it is answered', function () {
+    firstMessagesSent(['r1', 'r2', 'r1'], ['lost', 'lost', 'ok']);
+
+    expect(array_values($GLOBALS['cs_test_screen']->instance()->keptKeys))->toHaveCount(1);
+});
+
+it('sends nothing held under another pairing, and starts afresh after saying so', function () {
+    firstMessagesSent(['A'], ['lost', 'ok']);
+    app(ConnectionStore::class)->saveDevice(DirectorUrl, 'csd_other', 'cred_other', 'iPad', 'inst_fixture');
+    $GLOBALS['cs_test_screen']->set('message', 'A')->call('start')->assertSee('paired again');
+
+    $posts = fn (): array => collect(Http::recorded())->filter(fn (array $pair): bool => $pair[0]->method() === 'POST')->map(fn (array $pair): string => (string) $pair[0]->url())->values()->all();
+    expect($posts())->toHaveCount(2);
+
+    // Asked again: a new conversation under the new pairing, never the earlier one's.
+    $GLOBALS['cs_test_screen']->call('start');
+    expect(array_slice($posts(), 2))->toBe([DirectorUrl.'/api/v1/client/conversations', DirectorUrl.'/api/v1/client/conversations/con_9/turns']);
+});
+
+it('creates nothing when eight first messages are unanswered and a new conversation would be needed', function () {
+    $lost = array_map(fn (int $n): string => 'r'.$n, range(1, 8));
+    firstMessagesSent($lost, array_fill(0, 8, 'lost'));
+    $GLOBALS['cs_test_screen']->set('title', 'another')->set('message', 'new')->call('start')->assertSee('Nothing was sent. 8 earlier requests');
+
+    expect(collect(Http::recorded())->filter(fn (array $pair): bool => str_ends_with($pair[0]->url(), '/client/conversations'))->count())->toBe(1);
+});
+
+it('creates nothing under a new pairing before it has said the screen is the earlier one\'s', function () {
+    firstMessagesSent(['A'], ['refused']);
+    app(ConnectionStore::class)->saveDevice(DirectorUrl, 'csd_other', 'cred_other', 'iPad', 'inst_fixture');
+    $GLOBALS['cs_test_screen']->set('title', 'changed')->set('message', 'B')->call('start')->assertSee('paired again');
+
+    expect(collect(Http::recorded())->filter(fn (array $pair): bool => $pair[0]->method() === 'POST')->count())->toBe(2);
+});
+
+it('creates and posts with the very connection whose pairing it checked', function () {
+    pairDevice();
+    Http::fake(function (Request $request) {
+        return match (true) {
+            str_ends_with($request->url(), '/models') => Http::response(['models' => [['name' => 'codex', 'label' => 'Codex']]]),
+            str_ends_with($request->url(), '/client/conversations') => Http::response(['conversation' => ['conversation_id' => 'con_9']], 201),
+            str_ends_with($request->url(), '/con_9/turns') => Http::response(['turn' => ['state' => 'running']], 201),
+            default => null,
+        };
+    });
+    $screen = Native::test(NewConversation::class)->set('message', 'Hello');
+
+    // The pairing changes right after the screen has made its client for this Start.
+    $made = 0;
+    $real = app()->getBindings()[DirectorClient::class]['concrete'];
+    app()->bind(DirectorClient::class, function ($app) use (&$made, $real) {
+        if (++$made === 2) {
+            app(ConnectionStore::class)->saveDevice(DirectorUrl, 'csd_other', 'cred_other', 'iPad', 'inst_fixture');
+        }
+
+        return $real($app);
+    });
+    $screen->call('start');
+
+    expect(collect(Http::recorded())->filter(fn (array $pair): bool => $pair[0]->method() === 'POST' && $pair[0]->header('Authorization') === ['Bearer csd_other'])->count())->toBe(0);
+});
+
+it('goes to Connect, or says why, when Start finds no connection it can use', function (string $how) {
+    pairDevice();
+    Http::fake([DirectorUrl.'/api/v1/client/models' => Http::response(['models' => [['name' => 'codex', 'label' => 'Codex']]])]);
+    $screen = Native::test(NewConversation::class)->set('message', 'Hello');
+
+    if ($how === 'unpaired') {
+        app(ConnectionStore::class)->forget();
+        $screen->call('start')->assertReplacedWith('/connect');
+    } else {
+        $store = Mockery::mock(app(ConnectionStore::class))->makePartial();
+        $store->shouldReceive('resolve')->andThrow(new TokenUnreadable('The Keychain could not be read just now.'));
+        app()->instance(ConnectionStore::class, $store);
+        $screen->call('start')->assertSee('The Keychain could not be read just now.');
+    }
+
+    expect(collect(Http::recorded())->filter(fn (array $pair): bool => $pair[0]->method() === 'POST')->count())->toBe(0);
+})->with(['unpaired', 'an unreadable token']);

@@ -8,6 +8,7 @@ use App\Client\Exceptions\DirectorRefused;
 use App\Client\Exceptions\DirectorUnavailable;
 use App\Client\Exceptions\NotConnected;
 use App\Client\Exceptions\TokenUnreadable;
+use App\Client\Identity;
 use App\Client\IdentityStore;
 use App\Client\Json;
 use App\Native\AppLock;
@@ -142,8 +143,29 @@ class Settings extends DirectorScreen
             $this->nameProblem = $refused->status === 401 ? '' : $this->refused($refused);
 
             return;
-        } catch (DirectorUnavailable) {
-            $this->nameProblem = 'The Director could not be reached, so the new name may not have arrived. Renaming again is safe.';
+        } catch (DirectorUnavailable $failure) {
+            $this->lost($key, $failure);
+            $now = null;
+            if ($failure->status !== null) {
+                // The one held stays until another is read: without one this card, and its warning, would not show.
+                try {
+                    $me = Identity::fromMe($this->director()->get('me'));
+                    $now = $me->memberName;
+                    app(IdentityStore::class)->hold($me);
+                } catch (DirectorRefused $refused) {
+                    if ($refused->status === 401) {
+                        $this->refused($refused);
+
+                        return;
+                    }
+                } catch (DirectorUnavailable) {
+                }
+            }
+            $this->nameProblem = $this->sayLost($failure, 'the new name may not have arrived', match (true) {
+                $failure->status === null => 'Renaming again is safe.',
+                $now !== null => 'The Director has your name as '.$now.' now: check it before renaming again.',
+                default => 'The name the Director has now could not be read: check it before renaming again.',
+            });
 
             return;
         }
@@ -216,8 +238,10 @@ class Settings extends DirectorScreen
             }
 
             return;
-        } catch (DirectorUnavailable) {
-            $this->advertisedProblem = 'The Director could not be reached, so the change may not have arrived. Saving again is safe.';
+        } catch (DirectorUnavailable $failure) {
+            $this->lost($key, $failure);
+            $this->advertisedProblem = $failure->status !== null ? $failure->getMessage()
+                : 'The Director could not be reached, so the change may not have arrived. Saving again is safe.';
 
             return;
         }

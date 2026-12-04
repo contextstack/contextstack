@@ -63,6 +63,101 @@ class LanesTests(unittest.TestCase):
         self.assertEqual(self.g('rev-parse', 'HEAD'), before)
         self.assertEqual(self.g('status', '--porcelain'), '')
 
+    def test_lane_loss_without_reservation_metadata_checks_workspace(self):
+        first = lanes.ensure_lane(self.cfg, 'safe')
+        second = lanes.ensure_lane(self.cfg, 'safe')
+        self.assertNotEqual(first['reservation'], second['reservation'])
+        self.assertEqual(lanes.lane_loss(first), 'lane_superseded')
+        self.assertIsNone(lanes.lane_loss(second))
+        legacy = {key: value for key, value in first.items()
+                  if key not in ('reservation', 'worktree_identity')}
+        self.assertIsNone(lanes.lane_loss(legacy))
+
+        pointer = Path(legacy['path']) / '.git'
+        original = pointer.read_text()
+        pointer.write_text('invalid pointer\n')
+        self.assertEqual(lanes.lane_loss(legacy), 'lane_superseded')
+        pointer.write_text(original)
+        self.g('worktree', 'remove', '--force', legacy['path'])
+        self.assertEqual(lanes.lane_loss(legacy), 'workspace_missing')
+        self.assertEqual(lanes.lane_loss(second), 'workspace_missing')
+
+    def test_lane_loss_defers_until_checkout_and_worktree_return(self):
+        volume = self.root / 'volume'
+        volume.mkdir()
+        self.cfg['path'] = self.main.rename(volume / 'main')
+        lane = lanes.ensure_lane(self.cfg, 'safe')
+        unmounted = volume.rename(self.root / 'unmounted')
+        with self.assertRaisesRegex(lanes.LaneUnavailable, 'lane repository unavailable'):
+            lanes.lane_loss(lane)
+        unmounted.rename(volume)
+        self.assertIsNone(lanes.lane_loss(lane))
+
+    def test_lane_loss_rechecks_worktree_after_remount(self):
+        lane = lanes.ensure_lane(self.cfg, 'safe')
+        path = Path(lane['path'])
+        unmounted = path.rename(self.root / 'unmounted')
+
+        def remount(lane):
+            unmounted.rename(path)
+            require_repo(lane)
+
+        require_repo = lanes.require_lane_repo
+        with patch.object(lanes, 'require_lane_repo', side_effect=remount):
+            self.assertIsNone(lanes.lane_loss(lane))
+
+    def test_unavailable_lane_exits_when_repo_is_removed_or_relocated(self):
+        lane = lanes.ensure_lane(self.cfg, 'safe')
+        self.main.rename(self.root / 'unmounted')
+        for repos in ({}, {'repo': {'path': str(self.root / 'relocated')}}):
+            with self.subTest(repos=repos):
+                lanes.repos_file().write_text(json.dumps(repos))
+                self.assertEqual(lanes.lane_finish_exit(self.root, lane), ('workspace', 'workspace_missing'))
+
+    def test_unavailable_lane_expires_from_first_pending_attempt(self):
+        lane = lanes.ensure_lane(self.cfg, 'safe')
+        self.main.rename(self.root / 'unmounted')
+        with self.assertRaises(lanes.LaneUnavailable):
+            lanes.lane_finish_exit(self.root, lane)
+        first = (self.root / 'lane-unavailable.log').stat().st_mtime
+        expires = first + lanes.LANE_UNAVAILABLE_MAX_AGE_S
+        with patch.object(lanes.time, 'time', return_value=expires - 1):
+            with self.assertRaises(lanes.LaneUnavailable):
+                lanes.lane_finish_exit(self.root, lane)
+        with patch.object(lanes.time, 'time', return_value=expires):
+            self.assertEqual(lanes.lane_finish_exit(self.root, lane), ('workspace', 'workspace_missing'))
+
+    def test_unavailable_lane_restarts_timeout_after_recovery(self):
+        lane = lanes.ensure_lane(self.cfg, 'safe')
+        unmounted = self.main.rename(self.root / 'unmounted')
+        log = self.root / 'lane-unavailable.log'
+        with self.assertRaises(lanes.LaneUnavailable):
+            lanes.lane_finish_exit(self.root, lane)
+        first = log.stat().st_mtime - lanes.LANE_UNAVAILABLE_MAX_AGE_S - 1
+        os.utime(log, (first, first))
+
+        unmounted.rename(self.main)
+        self.assertIsNone(lanes.lane_finish_exit(self.root, lane))
+        self.main.rename(unmounted)
+        with self.assertRaises(lanes.LaneUnavailable):
+            lanes.lane_finish_exit(self.root, lane)
+        self.assertGreater(log.stat().st_mtime, first + lanes.LANE_UNAVAILABLE_MAX_AGE_S)
+
+    def test_director_cancel_ends_pending_lane_even_after_remount(self):
+        lane = lanes.ensure_lane(self.cfg, 'safe')
+        run_dir = self.root / 'runs' / 'run'
+        run_dir.mkdir(parents=True)
+        unmounted = self.main.rename(self.root / 'unmounted')
+        with self.assertRaises(lanes.LaneUnavailable):
+            lanes.lane_finish_exit(run_dir, lane, 'job-1')
+        marker = self.root / 'node' / 'cancelled' / 'job-1'
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+        self.assertEqual(lanes.lane_finish_exit(run_dir, lane, 'job-1'), ('cancelled', 'director_cancel'))
+        unmounted.rename(self.main)
+        (run_dir / '.dispatch-job').write_text('job-1')
+        self.assertEqual(lanes.lane_finish_exit(run_dir, lane), ('cancelled', 'director_cancel'))
+
     def test_empty_commit_leaves_lane_tree_unchanged(self):
         from _machine_finish import Check, task
 
@@ -197,6 +292,9 @@ class LanesTests(unittest.TestCase):
 
     def test_green_gate_commits_with_owner_identity_full_message_and_cleanup(self):
         ws = self.lane()
+        (ws / '.vite').mkdir()
+        (ws / '.vite/index').write_text('cache')
+        (self.main / '.git/info/exclude').write_text('/.vite/\n')
         self.g('commit', '--amend', '--no-edit', '--author=Lane Agent <agent@example.test>', cwd=ws)
         self.configure(gate='printf green')
         code, result = lanes.land('repo', 'safe')
@@ -206,6 +304,57 @@ class LanesTests(unittest.TestCase):
                          'Repo Owner <owner@example.test>|Repo Owner <owner@example.test>')
         self.assertEqual(result['removed']['branch'], 'lane/safe')
         self.assertFalse((self.root / 'safe').exists())
+
+    def test_land_cleans_leftovers_after_git_unregisters_the_lane(self):
+        outside = self.root / 'outside'
+        outside.mkdir()
+        sentinel = outside / 'keep'
+        sentinel.write_text('owner data')
+        names = ('.vite', 'node_modules', 'vendor')
+        (self.main / '.git/info/exclude').write_text(''.join('/%s/\n' % name for name in names))
+        real_git = lanes.git
+        for name, fail in (('clean-leftovers', False), ('failed-cleanup', True)):
+            with self.subTest(fail=fail):
+                ws = self.lane(name=name, content=name + '\n')
+                for cache in names:
+                    (ws / cache).mkdir()
+                    (ws / cache / 'cache').write_text('build output')
+                (ws / '.vite/outside').symlink_to(outside, target_is_directory=True)
+
+                def leave_ignored_files(main, *args, **kwargs):
+                    if args != ('worktree', 'remove', str(ws)):
+                        return real_git(main, *args, **kwargs)
+                    # Keep the original directory inode while Git unregisters the worktree.
+                    parked = self.root / 'parked'
+                    ws.rename(parked)
+                    try:
+                        removed = real_git(main, *args, **kwargs)
+                        self.assertEqual(removed.returncode, 0, removed.stderr)
+                        (parked / '.git').unlink()
+                        (parked / 'file').unlink()
+                        return removed
+                    finally:
+                        parked.rename(ws)
+
+                with patch.object(lanes, 'git', side_effect=leave_ignored_files):
+                    if fail:
+                        with patch.object(lanes.shutil, 'rmtree', side_effect=PermissionError('fixture denied')):
+                            code, result = lanes.land('repo', name)
+                    else:
+                        code, result = lanes.land('repo', name)
+                self.assertEqual((code, result['status']), (0, 'landed'), result)
+                self.assertEqual((self.main / 'file').read_text(), name + '\n')
+                self.assertNotIn(str(ws), lanes.worktrees(self.main))
+                self.assertEqual(sentinel.read_text(), 'owner data')
+                if fail:
+                    self.assertIn(str(ws), result['cleanup'])
+                    self.assertIn('fixture denied', result['cleanup'])
+                    self.assertTrue((ws / '.vite/cache').is_file())
+                    self.assertIsNone(result['removed']['worktree'])
+                else:
+                    self.assertNotIn('cleanup', result)
+                    self.assertFalse(ws.exists())
+                    self.assertEqual(result['removed']['worktree'], str(ws))
 
     def test_red_gate_restores_main_and_keeps_lane_for_retry(self):
         self.lane()

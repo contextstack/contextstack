@@ -234,8 +234,16 @@ class Lane extends DirectorScreen
         $action = 'land:'.$this->jobId;
         try {
             $answer = $this->director()->write('jobs/'.rawurlencode($this->jobId).'/land', [], $this->keyFor($action));
-        } catch (DirectorUnavailable) {
-            $this->problem = 'The Director could not be reached, so the land request may not have arrived. Asking again is safe.';
+        } catch (DirectorUnavailable $failure) {
+            // This route takes no key: what there is now is the answer, so it is read, and never asked again for them.
+            $this->answered($action);
+            $read = $this->reread(fn () => $this->refresh());
+            if ($this->signedOut) {
+                return;
+            }
+            $this->problem = $this->sayLost($failure, 'the land may not have been asked for', $read
+                ? 'This screen shows what the Director has now; ask again only if no new land request shows.'
+                : 'What the Director has now could not be read: pull to refresh before asking again.');
 
             return;
         } catch (DirectorRefused $refused) {
@@ -285,8 +293,8 @@ class Lane extends DirectorScreen
         $action = 'land-retry:'.$id;
         try {
             $answer = $this->director()->write('land-requests/'.rawurlencode($id).'/retry', [], $this->keyFor($action));
-        } catch (DirectorUnavailable) {
-            $this->problem = 'The Director could not be reached, so the retry may not have arrived. Retrying again is safe.';
+        } catch (DirectorUnavailable $failure) {
+            $this->problem = $this->sayLost($failure, 'the retry may not have arrived', 'Retrying again is safe.');
 
             return;
         } catch (DirectorRefused $refused) {
@@ -347,8 +355,8 @@ class Lane extends DirectorScreen
         try {
             $wasRed = $asked !== null && $this->readsRed($id);
             $answer = $this->director()->write('land-requests/'.rawurlencode($id).'/send-back', $note !== '' ? ['note' => $note] : [], $this->keyFor($action));
-        } catch (DirectorUnavailable) {
-            $this->sendBackLost($id, $note, 'The Director could not be reached, so the send-back may not have arrived.');
+        } catch (DirectorUnavailable $failure) {
+            $this->sendBackLost($id, $note, $this->sayLost($failure, 'the send-back may not have arrived'));
 
             return;
         } catch (DirectorRefused $refused) {
@@ -497,8 +505,8 @@ class Lane extends DirectorScreen
     {
         try {
             $this->director()->write('jobs/'.rawurlencode($this->jobId).'/cancel', [], $this->cancelKey);
-        } catch (DirectorUnavailable) {
-            $this->problem = 'The Director could not be reached, so the cancel may not have arrived. Asking again is safe.';
+        } catch (DirectorUnavailable $failure) {
+            $this->problem = $this->sayLost($failure, 'the cancel may not have arrived', 'Asking again is safe.', fn () => $this->refresh());
 
             return;
         } catch (DirectorRefused $refused) {
@@ -625,8 +633,8 @@ class Lane extends DirectorScreen
 
         try {
             $this->director()->write('runs/'.rawurlencode($runId).'/decision', ['decision' => $decision], $this->decisionKey);
-        } catch (DirectorUnavailable) {
-            $this->problem = 'The Director could not be reached, so the decision may not have arrived. Deciding again is safe.';
+        } catch (DirectorUnavailable $failure) {
+            $this->problem = $this->sayLost($failure, 'the decision may not have arrived', 'Deciding again is safe.', fn () => $this->refresh());
 
             return;
         } catch (DirectorRefused $refused) {

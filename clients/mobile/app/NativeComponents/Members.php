@@ -310,15 +310,28 @@ class Members extends DirectorScreen
             }
 
             return;
-        } catch (DirectorUnavailable) {
+        } catch (DirectorUnavailable $failure) {
+            $fresh = in_array($action, ['member-role', 'member-status', 'member-rename'], true);
+            if ($fresh) {
+                $this->lost($key, $failure);
+            }
             if (in_array($action, ['invite', 'invite-reissue'], true)) {
                 // An invite has no replay: asking again would make a second pending member or a second code.
-                $this->refresh();
-                $this->problem = 'The Director could not be reached, so the invite may have been created without reaching you. Check Invites below once the Director answers, and reissue it from there instead of inviting again.';
+                $read = $this->reread(fn () => $this->refresh());
+                if (! $this->signedOut) {
+                    $this->problem = ($failure->status === null ? 'The Director could not be reached, so the invite' : $failure->getMessage().' The invite')
+                        .' may have been created without reaching you. Check Invites below'.($read ? '' : ' once the Director answers').', and reissue it from there instead of inviting again.';
+                }
 
                 return;
             }
-            $this->problem = 'The Director could not be reached, so the change may not have arrived. Doing it again is safe.';
+            if ($action === 'recovery-pair') {
+                $this->answered($key);
+                $this->problem = $this->pairingLost($failure);
+
+                return;
+            }
+            $this->problem = $this->sayLost($failure, 'the change may not have arrived', 'Doing it again is safe.', fn () => $this->refresh(), $fresh);
 
             return;
         }

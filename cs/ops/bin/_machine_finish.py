@@ -24,6 +24,7 @@ from _grant import covers_path
 from _roots import runs_dir, transcript_id, workspace_dir
 from _job_reason import redact
 from _muse import Cancelled, run_process
+from _read_only_lane import changes, comparison_timeout, load_baseline, save_baseline
 
 
 def emit(CODE_ROOT, run_dir, ws, row, spec_id, task_ref, started, check_window,
@@ -156,6 +157,7 @@ class Check:
     interruption_note: str = ""
     resource: dict | None = None
     grader: dict | None = None
+    read_only_failure: bool = False
 
 
 def interrupted_check(error):
@@ -197,6 +199,25 @@ def collect_check(run):
     return check
 
 
+def compare_lane(run_dir, ws, lane, baseline, timeout):
+    try:
+        with comparison_timeout(timeout):
+            changed = changes(ws, lane, load_baseline(run_dir, baseline))
+    except subprocess.TimeoutExpired as error:
+        failure = interrupted_check(error)
+        failure.read_only_failure = True
+        return failure
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return Check(1, "", "cannot verify read-only lane baseline or Git metadata", "check_error",
+                     read_only_failure=True)
+    if changed:
+        names = "\n".join(json.dumps(name)[:240] for name in changed[:20])
+        if len(changed) > 20:
+            names += f"\n({len(changed) - 20} more paths)"
+        return Check(1, "read-only agent changed the worktree or left Git operation state:\n" + names,
+                     "", read_only_failure=True)
+
+
 def footer(run_dir, stop, verdict, row):
     path = run_dir / "transcript.md"
     if path.is_file() and re.search(r"\n---\nstop [^\n]+ · verdict \*\*(pass|fail|void)\*\* · turns \d+ · tools \d+ · cost [^\n]+\n\Z".encode(),
@@ -236,6 +257,8 @@ def publish(run_dir, ws, row, chk, verdict, stop, run_op, code_root, emit, *, la
     }
     if lane:
         payload.update(archive="changed_files", lane_git={key: lane[key] for key in ("main", "lane")})
+    if chk.read_only_failure:
+        payload["archive"] = "omit"
     published, error = run_op(code_root, "publish-evidence", payload)
     if error:
         emit("fail", "publish_evidence", extra={"note": "publish-evidence: " + error})
@@ -311,7 +334,7 @@ def last_words(reply):
 
 
 def task(run_dir, ws, row, check, emit, run_op, code_root, native_stop,
-         lane, repo_view, paths, grant_paths, task_name, cleanup, *, recover=False, writes=False, writer_reply=None):
+         lane, repo_view, paths, grant_paths, task_name, cleanup, *, recover=False, writes=False, writer_reply=None, read_only_lane=False):
     run_id = run_dir.name
     chk = check()
     if chk.interruption and native_stop == "done":
@@ -335,6 +358,8 @@ def task(run_dir, ws, row, check, emit, run_op, code_root, native_stop,
         if bad:
             emit("fail", "grant_paths", extra={"note": "path not in grant.paths: " + ", ".join(bad)})
 
+    if read_only_lane:
+        emit("pass", "done")
     if lane:  # the lane branch keeps the work; the repo's gate runs when it lands (_lanes.land)
         message = "lane %s: %s (%s)" % (lane["lane"], task_name, run_id)
         head = partial(_lanes.lane_git, lane["main"], lane["lane"], ws)
@@ -364,12 +389,12 @@ def task(run_dir, ws, row, check, emit, run_op, code_root, native_stop,
 
 
 def profiled(run_dir, ws, row, check, emit, run_op, code_root, stop, verdict, lane, read_only,
-             paths, grant_paths, task_name):
+             paths, grant_paths, task_name, *, read_only_lane=False):
     if verdict is None:
         # The profiled check uses its original sandbox and shares recovery and
         # the candidate publication/commit sequence with the other CLI templates.
         task(run_dir, ws, row, check, emit, run_op, code_root, stop, lane, read_only,
-             paths, grant_paths, task_name, lambda: None, recover=True)
+             paths, grant_paths, task_name, lambda: None, recover=True, read_only_lane=read_only_lane)
     footer(run_dir, stop, verdict, row)
     payload = {"run_dir": str(run_dir), "adapter": "executor", "workspace": str(ws),
                "verdict": verdict, "stop": stop, "check_skipped": True, "check_exit": None,
@@ -391,12 +416,15 @@ WORK_ORDER_ENV = (
 def execution_receipt(run_dir, ws, row, spec_id, task_ref, task_name, started, check_window,
                       mode, stop, verdict, extra, trace, lane, read_only, grant_paths,
                       policy, caller, read_roots, protected, env_drop, memory_cap_mb, child_env, *, execution_id=None, deadline=None,
-                      writes=False, writer_reply=None):
+                      writes=False, writer_reply=None, read_only_baseline=None):
     row.update(extra or {})
     usage = {key: row[key] for key in (
         "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens",
         "reasoning_tokens", "cost_usd", "est_usd", "est_basis", "turns", "tool_calls",
     ) if key in row}
+    baseline = {} if read_only_baseline is None else {
+        "read_only_baseline_sha256": save_baseline(run_dir, read_only_baseline),
+    }
     receipt = {
         "version": 1, "adapter": "executor", "run_id": run_dir.name,
         "job_id": os.environ.get("CS_JOB_ID") or None, "execution_id": execution_id,
@@ -406,6 +434,7 @@ def execution_receipt(run_dir, ws, row, spec_id, task_ref, task_name, started, c
         "workspace": str(ws), "usage": usage, "row": row,
         "finish": {"mode": mode, "verdict": verdict, "lane": lane, "read_only": read_only,
                    "grant_paths": grant_paths, "check_window": check_window, "memory_cap_mb": memory_cap_mb, "writes": writes,
+                   **baseline,
                    **({"deadline": deadline} if deadline is not None else {}),
                    **({"writer_reply": writer_reply} if writer_reply is not None else {})},
         "sandbox": {"policy": "policy/sandbox.json",
@@ -443,9 +472,13 @@ def validate_receipt(code_root, run_dir, receipt):
     if not (run_dir / "stimulus/check").is_file():
         raise ValueError("missing frozen check")
     lane = finish["lane"]
-    ws = Path(receipt["workspace"]).resolve()
-    expected = Path(lane["path"]) if lane else workspace_dir(run_dir, code_root)
-    if ws != expected.resolve() or not ws.is_dir():
+    ws = Path(receipt["workspace"])
+    if lane:
+        valid_workspace = ws == Path(lane["path"])
+    else:
+        ws = ws.resolve()
+        valid_workspace = ws == workspace_dir(run_dir, code_root).resolve() and ws.is_dir()
+    if not valid_workspace:
         raise ValueError("receipt workspace differs from run workspace")
     sandbox = receipt["sandbox"]
     policy = code_root / "policy/sandbox.json"
@@ -457,7 +490,7 @@ def validate_receipt(code_root, run_dir, receipt):
     return ws
 
 
-def finish_receipt(code_root, run_dir, receipt):
+def finish_receipt(code_root, run_dir, receipt, *, lane_exit=None):
     from _executor import allowlist_env, changed_paths, trusted_op_env
 
     run_dir = run_dir.resolve()
@@ -482,16 +515,28 @@ def finish_receipt(code_root, run_dir, receipt):
         if "lane" in row:
             row["lane"] = dict(row["lane"])
         settings, sandbox = receipt["finish"], receipt["sandbox"]
-        protected = run_dir / sandbox["protected"] if sandbox["protected"] else None
-        env = allowlist_env(sandbox["env_drop"], run_dir / "tmp", ws)
-        for key in WORK_ORDER_ENV:
-            env.pop(key, None)
-        env.update(sandbox["work_order_env"])
+        lane = dict(settings["lane"]) if settings["lane"] else None
         window, mode = settings["check_window"], settings["mode"]
         started = receipt["started"]
         observed = dict(receipt["trace"])
         if "observed_trace" in observed:
             observed["observed_trace"] = dict(observed["observed_trace"], finalization_started=_run_record.trace_clock())
+        if lane_exit is None and lane and (reason := _lanes.lane_loss(lane)):
+            lane_exit = "workspace", reason
+        if lane_exit:
+            stop, reason = lane_exit
+            for key in ("branch", "lane"):
+                row.pop(key, None)
+            (run_dir / "check.json").unlink(missing_ok=True)
+            return emit(code_root, run_dir, ws, row, receipt["spec_id"], receipt["task_ref"],
+                        started, window, "void", stop, {"reason": reason}, observed_trace=observed)
+
+        protected = run_dir / sandbox["protected"] if sandbox["protected"] else None
+        env = allowlist_env(sandbox["env_drop"], run_dir / "tmp", ws)
+        for key in WORK_ORDER_ENV:
+            env.pop(key, None)
+        env.update(sandbox["work_order_env"])
+        baseline = settings.get("read_only_baseline_sha256")
 
         class Finished(Exception):
             pass
@@ -527,9 +572,17 @@ def finish_receipt(code_root, run_dir, receipt):
             limit = min(window, row.pop("profiled_timeout")) if mode == "profiled" else window
 
             def run_with_grader():
+                remaining = limit
+                deadline = settings.get("deadline")
                 try:
+                    if baseline is not None:
+                        began = time.monotonic()
+                        failure = compare_lane(run_dir, ws, lane, baseline, remaining_check_time(limit, deadline))
+                        if failure:
+                            return failure
+                        remaining -= time.monotonic() - began
                     with lane_grader(lane, ws, run_dir) as grader:
-                        timeout = remaining_check_time(limit, settings.get("deadline"))
+                        timeout = remaining_check_time(remaining, deadline)
                         if timeout <= 0:
                             chk = interrupted_check(subprocess.TimeoutExpired("check", 0))
                         else:
@@ -549,7 +602,6 @@ def finish_receipt(code_root, run_dir, receipt):
 
             return record_check(run_dir, row, window, run_with_grader, recover=True, hosted=mode == "hosted")
 
-        lane = dict(settings["lane"]) if settings["lane"] else None
         paths = partial(changed_paths, ws, row["base_sha"], lane, env=env)
         run_op = partial(estate_run_op, env=trusted_op_env(env))
         stop = receipt["native"]["stop"]
@@ -583,12 +635,12 @@ def finish_receipt(code_root, run_dir, receipt):
             elif mode == "profiled":
                 profiled(run_dir, ws, row, check, conclude, run_op, code_root, stop,
                          settings["verdict"], lane, settings["read_only"], paths,
-                         settings["grant_paths"], receipt["task_name"])
+                         settings["grant_paths"], receipt["task_name"], read_only_lane=baseline is not None)
             else:
                 task(run_dir, ws, row, check, conclude, run_op, code_root, stop, lane,
                      settings["read_only"], paths, settings["grant_paths"], receipt["task_name"], lambda: None, recover=True,
                      writes=settings.get("writes", settings.get("writer_reply") is not None),
-                     writer_reply=settings.get("writer_reply"))
+                     writer_reply=settings.get("writer_reply"), read_only_lane=baseline is not None)
         except Finished as done:
             if settings["read_only"]:
                 for root in map(Path, sandbox["read_roots"]):

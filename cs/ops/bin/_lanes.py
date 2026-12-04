@@ -57,12 +57,14 @@ from _lane_policy import lane_changed_names, refuse_agent_configs
 from _harvest_git import environment as git_environment, host_git
 from _land_prefetch import check_build, projects, validate_build, validate_override
 from _job_reason import diagnostic_tail
+from _estate_io import write_atomic
 
 LANE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 DEFAULTS = {"branch": "main", "hooks_path": None, "gate": None, "gate_steps": None, "hook_gated": [],
             "gate_timeout_s": 3600, "land": "squash", "land_check": "host", "land_prefetch": None,
             "land_build": None, "tracked_secret_allowlist": []}
 TAIL = 4000
+LANE_UNAVAILABLE_MAX_AGE_S = 24 * 60 * 60
 
 
 class LaneError(ValueError):
@@ -71,6 +73,17 @@ class LaneError(ValueError):
 
 class LaneBusy(LaneError):
     """A lock another process holds: says nothing about the lane's content (never a Director land record)."""
+
+
+class LaneUnavailable(LaneError):
+    """The main checkout is inaccessible, so lane loss cannot be established."""
+
+    def record_once(self, run_dir):
+        try:
+            with (run_dir / "lane-unavailable.log").open("x", encoding="utf-8") as log:
+                log.write(str(self) + "\n")
+        except OSError:
+            pass  # Already recorded, or the run directory cannot accept the log.
 
 
 def repos_file():
@@ -387,7 +400,7 @@ def check_lane(cfg, lane):
 def worktrees(main):
     """{resolved path: branch ref or ''} for every registered worktree of the repo."""
     found, current = {}, None
-    for line in out(main, "worktree", "list", "--porcelain").splitlines():
+    for line in out(main, "worktree", "list", "--porcelain", "-z").split("\0"):
         if line.startswith("worktree "):
             current = str(Path(line[9:]).resolve())
             found[current] = ""
@@ -398,6 +411,27 @@ def worktrees(main):
 
 def lane_path(cfg, lane):
     return cfg["path"].parent / lane
+
+
+def _remove_landed_worktree(cfg, lane, path, identity):
+    main = cfg["path"]
+    if path != lane_path(cfg, lane) or path.parent != main.parent or path.resolve() != path:
+        raise LaneError("path no longer matches the configured lane")
+    if path.exists() and worktree_identity(path) != identity:
+        raise LaneError("lane directory was replaced during landing")
+    if worktrees(main).get(str(path)) != "refs/heads/lane/" + lane:
+        raise LaneError("worktree registration no longer matches the lane branch")
+    removal = git(main, "worktree", "remove", str(path))
+    if str(path) in worktrees(main):
+        raise LaneError((removal.stderr or removal.stdout).strip() or "worktree is still registered")
+    # Git's registration can be gone while the original working directory remains.
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.resolve() != path or worktree_identity(path) != identity:
+        raise LaneError("lane directory was replaced during worktree removal")
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise LaneError("symlink-safe directory removal is unavailable")
+    shutil.rmtree(path)
 
 
 SECRET_NAMES = (".env", ".env.*", ".env_*", ".env-*", ".envrc*", "*.env", "*.env.*")
@@ -649,6 +683,108 @@ def lane_admin(main, lane):
     return git_common_dir(main) / "cs-lanes" / lane
 
 
+def require_lane_repo(lane):
+    # Lanes are siblings of the main checkout. If main is inaccessible too,
+    # a missing lane may be on a temporarily unavailable filesystem.
+    main = Path(lane["main"])
+    try:
+        if main.is_dir():
+            return
+    except OSError:
+        pass
+    raise LaneUnavailable("lane repository unavailable: %s" % main)
+
+
+def lane_finish_exit(run_dir, lane, job_id=None):
+    """Return a terminal (stop, reason) when an unavailable lane should stop waiting."""
+    from _node_spool import cancelled
+
+    log = run_dir / "lane-unavailable.log"
+    if not job_id:
+        try:
+            job_id = (run_dir / ".dispatch-job").read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            pass
+    if log.is_file() and cancelled(run_dir.parent.parent, job_id):
+        return "cancelled", "director_cancel"
+    try:
+        require_lane_repo(lane)
+    except LaneUnavailable as error:
+        if cancelled(run_dir.parent.parent, job_id):
+            return "cancelled", "director_cancel"
+        if lane_repo_reconfigured(lane):
+            return "workspace", "workspace_missing"
+        error.record_once(run_dir)
+        try:
+            # The log is created exclusively and never rewritten by retries.
+            first_unavailable = log.stat().st_mtime
+        except OSError:
+            pass
+        else:
+            if time.time() - first_unavailable >= LANE_UNAVAILABLE_MAX_AGE_S:
+                return "workspace", "workspace_missing"
+        raise
+    log.unlink(missing_ok=True)
+    return None
+
+
+def lane_repo_reconfigured(lane):
+    name = lane.get("repo")
+    if not name:
+        return False
+    try:
+        repos = read_repos()
+        if name not in repos:
+            return True
+        entry = repos[name]
+        if isinstance(entry, str):
+            entry = {"path": entry}
+        if not isinstance(entry, dict):
+            return False
+        configured = str(entry.get("path") or "")
+        return bool(configured.strip() and Path(os.path.expanduser(configured)).resolve() != Path(lane["main"]))
+    except (ValueError, OSError, RuntimeError):
+        return False
+
+
+def lane_loss(lane):
+    """Identify a lost workspace before grading, publishing, or committing it."""
+    path = Path(lane["path"])
+    workspace_present = path.is_dir()
+    require_lane_repo(lane)
+    if not workspace_present and not path.is_dir():
+        return "workspace_missing"
+    try:
+        gitdir = assert_lane_git_pointer(path, lane["main"], lane["lane"])
+        assert_lane_git_admin(gitdir, lane["main"], lane["lane"], path)
+    except LaneError:
+        require_lane_repo(lane)
+        return "lane_superseded"
+    except FileNotFoundError:
+        return "workspace_missing"
+    if path.resolve() != path:
+        return "lane_superseded"
+    if not {"reservation", "worktree_identity"} <= lane.keys():
+        return None
+    try:
+        if worktree_identity(path) != lane["worktree_identity"]:
+            return "lane_superseded"
+    except FileNotFoundError:
+        return "workspace_missing"
+    reservation = lane_admin(lane["main"], lane["lane"]) / "reservation"
+    try:
+        if reservation.read_text() != lane["reservation"]:
+            return "lane_superseded"
+    except FileNotFoundError:
+        return "lane_superseded"
+    return None
+
+
+def worktree_identity(path):
+    info = path.stat()
+    return [info.st_dev, info.st_ino]
+
+
 @contextmanager
 def _lane_flock(path, lane):
     with path.open("a+") as lock:
@@ -730,10 +866,15 @@ def ensure_lane(cfg, lane):
     dirty = bool(lane_out(main, lane, path, "status", "--porcelain"))
     base = lane_out(main, lane, path, "rev-parse", "HEAD")
     grader_base = base if base == head else out(main, "merge-base", head, base)
+    # Only execution setup supersedes the previous reservation. Land and
+    # recovery also acquire lane ownership, but do not rotate this marker.
+    reservation = secrets.token_hex(16)
+    write_atomic(lane_admin(main, lane) / "reservation", reservation)
     return {"repo": cfg["name"], "lane": lane, "path": str(path.resolve()), "branch": branch,
             "base": base, "grader_base_sha": grader_base,
             "main": str(main), "created": created,
-            "dirty_at_start": dirty}
+            "dirty_at_start": dirty, "reservation": reservation,
+            "worktree_identity": worktree_identity(path)}
 
 
 def sandbox_read_roots(main, lane, lane_dir):
@@ -975,8 +1116,13 @@ def _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, st
     if expected and expected != (lane_tip, before):
         return refused("the approved lane commit or main base changed")
     path = lane_path(cfg, lane)
-    registered = str(path.resolve()) in worktrees(main)
+    trees = worktrees(main)
+    registered = str(path.resolve()) in trees
+    identity = None
     if registered and path.is_dir():
+        if path.resolve() != path or trees[str(path)] != "refs/heads/" + branch:
+            return refused("%s is not the configured worktree for %s" % (path, branch))
+        identity = worktree_identity(path)
         untracked = [p for p in lane_out(main, lane, path, "ls-files", "--others", "--exclude-standard").splitlines()
                      if p]
         if untracked:
@@ -1322,11 +1468,11 @@ def _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, st
 
     result.update(ok=True, status="landed", commit=after, removed={"worktree": None, "branch": None})
     if registered:
-        removal = git(main, "worktree", "remove", str(path))
-        if removal.returncode == 0:
+        try:
+            _remove_landed_worktree(cfg, lane, path, identity)
             result["removed"]["worktree"] = str(path)
-        else:
-            result["cleanup"] = "worktree not removed: " + (removal.stderr or removal.stdout).strip()
+        except (OSError, LaneError, RuntimeError) as error:
+            result["cleanup"] = "lane cleanup failed for %s: %s" % (path, error)
     if not result.get("cleanup"):
         if git(main, "update-ref", "-d", "refs/heads/" + branch, lane_tip).returncode == 0:
             result["removed"]["branch"] = branch

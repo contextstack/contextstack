@@ -606,7 +606,7 @@ class Tools:
         root = str(prior_meta.get("retry_root") or job_id)
         extra = {"retry_of": job_id, "retry_root": root, "attempt": attempt + 1}
         task_type = prior_meta.get("task_type")
-        tags = {k: prior_meta[k] for k in ("agent", "agent_sha256") if k in prior_meta}
+        tags = {k: prior_meta[k] for k in ("agent", "agent_sha256", "writes") if k in prior_meta}
         validate_model(chosen)
         spec = re.sub(r"^intent:.*\n?", "", spec, flags=re.M)  # Director stamps the same intent
         native = bool(agents.harness_model(chosen))

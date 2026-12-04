@@ -248,8 +248,12 @@ def main():
     lane_git = args.get("lane_git")
     if not (isinstance(lane_git, dict) and lane_git.get("main") and lane_git.get("lane")):
         lane_git = None
-    diff_text, files, complete, note, candidate_tree = candidate_diff(
-        ws, manifest.get("base") or {}, lane_git=lane_git)
+    omit_candidate = args.get("archive") == "omit"
+    if omit_candidate:
+        diff_text, files, complete, note, candidate_tree = "", [], False, "candidate omitted because the read-only lane comparison did not pass", ""
+    else:
+        diff_text, files, complete, note, candidate_tree = candidate_diff(
+            ws, manifest.get("base") or {}, lane_git=lane_git)
 
     # The frozen snapshot is what the run consumed, so integrity is checked
     # against the snapshot, never against the live task: editing a task after
@@ -339,20 +343,21 @@ def main():
             "check": check_result,
             "transcript": transcript_ref,
         }
-        try:
-            evidence["candidate_archive"] = archive_candidate(
-                ws, candidate_tree, manifest.get("base") or {}, staging, files,
-                changed_only=args.get("archive") == "changed_files")
-            from _lifecycle_evidence import inspection_workspace
-            with inspection_workspace(run_dir, evidence, evidence_dir=staging) as frozen_ws:
-                if (manifest.get("base") or {}).get("kind") == "manifest":
-                    _, frozen_files, frozen_ok, _, frozen_tree = candidate_diff(frozen_ws, manifest["base"])
-                    if not frozen_ok or frozen_tree != candidate_tree or frozen_files != files:
-                        raise ValueError("plain candidate changed during publication")
-                evidence["files"] = file_modes(frozen_ws, files)
-        except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError) as error:
-            evidence["capture_state"] = "incomplete"
-            evidence["incomplete_reasons"].append(str(error))
+        if not omit_candidate:
+            try:
+                evidence["candidate_archive"] = archive_candidate(
+                    ws, candidate_tree, manifest.get("base") or {}, staging, files,
+                    changed_only=args.get("archive") == "changed_files")
+                from _lifecycle_evidence import inspection_workspace
+                with inspection_workspace(run_dir, evidence, evidence_dir=staging) as frozen_ws:
+                    if (manifest.get("base") or {}).get("kind") == "manifest":
+                        _, frozen_files, frozen_ok, _, frozen_tree = candidate_diff(frozen_ws, manifest["base"])
+                        if not frozen_ok or frozen_tree != candidate_tree or frozen_files != files:
+                            raise ValueError("plain candidate changed during publication")
+                    evidence["files"] = file_modes(frozen_ws, files)
+            except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError) as error:
+                evidence["capture_state"] = "incomplete"
+                evidence["incomplete_reasons"].append(str(error))
         # evidence_sha binds stimulus and output manifests together.
         evidence["evidence_sha"] = digest({k: v for k, v in evidence.items()
                                            if k != "evidence_sha"})

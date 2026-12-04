@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
+import fcntl
 import json
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 sys.path.insert(0, str(next(p / "tasks/regressions/_lib" for p in Path(__file__).resolve().parents if (p / "tasks/regressions/_lib").is_dir())))  # frozen copies too
 from scratch import scratch_dir
@@ -82,14 +84,28 @@ with scratch_dir(prefix="prune-workspaces-") as raw:
     assert (settled / "workspace").is_dir()
     assert (unsettled / "workspace").is_dir()
 
-    code, applied = call(code_root, {"code_root": str(code_root), "family": "exp-*", "apply": True})
-    assert code == 0, applied
+    stage_root = runs.parent
+    abandoned, active, fresh = (stage_root / (".prune-rebuild-" + name)
+                                for name in ("abandoned", "active", "fresh"))
+    for path in (abandoned, active, fresh):
+        path.mkdir()
+    old = time.time() - 25 * 60 * 60
+    for path in (abandoned, active):
+        os.utime(path, (old, old))
+    fd = os.open(active, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        code, applied = call(code_root, {"code_root": str(code_root), "family": "exp-*", "apply": True})
+        assert code == 0, applied
+        assert set(stage_root.glob(".prune-rebuild-*")) == {active, fresh}
+    finally:
+        os.close(fd)
     assert not (settled / "workspace").exists(), applied
     assert (unsettled / "workspace").is_dir(), "unsettled workspace was removed"
-    rows = [json.loads(line) for line in (code_root / "ledger/workspace-pruned.jsonl").read_text().splitlines()]
+    rows = [json.loads(line) for line in (stage_root / "workspace-pruned.jsonl").read_text().splitlines()]
     assert len(rows) == 1 and rows[0]["run_id"] == settled.name, rows
-    rebuilt = mod.reconstruct(origin, rows[0]["base_sha"],
-                              settled / "evidence/candidate.diff")
+    rebuilt = mod.reconstruct(origin, rows[0]["base_sha"], settled / "evidence/candidate.diff")
+    assert set(stage_root.glob(".prune-rebuild-*")) == {active, fresh}
     assert rebuilt == before, (rebuilt, before)
     assert applied["counts"]["pruned"] == 1
     assert applied["counts"]["unsettled"] == 1

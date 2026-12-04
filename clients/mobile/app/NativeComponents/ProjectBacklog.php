@@ -219,8 +219,8 @@ class ProjectBacklog extends DirectorScreen
             $this->problem = $refused->explain();
 
             return;
-        } catch (DirectorUnavailable) {
-            $this->problem = 'The Director could not be reached, so the change may not have arrived. Trying again is safe.';
+        } catch (DirectorUnavailable $failure) {
+            $this->problem = $this->sayLost($failure, 'the change may not have arrived', 'Trying again is safe.', fn () => $this->refresh());
 
             return;
         }

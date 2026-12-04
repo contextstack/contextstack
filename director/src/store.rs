@@ -1,5 +1,6 @@
 //! The Director's own state under one data directory: an SQLite database, a content-addressed object
 //! store, and the local credential file. Nothing is shared with the Laravel web client.
+//! Preserve existing SQLite rowids explicitly when rebuilding a table, including via any INTEGER PRIMARY KEY alias.
 //!
 //! ```text
 //! <data>/                    0700
@@ -28,6 +29,8 @@ mod teams;
 pub use scoped::{OrgScope, ScopedConnection, ScopedTransaction, write_tx};
 #[cfg(test)]
 mod plan_regressions;
+#[cfg(test)]
+mod rowid_regressions;
 #[cfg(test)]
 mod teams_tests;
 
@@ -493,8 +496,8 @@ fn rebuild_lands(conn: &RawConnection) -> rusqlite::Result<()> {
            landed_by TEXT NOT NULL, landed_at TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
            attempts TEXT NOT NULL DEFAULT '[]', current INTEGER NOT NULL DEFAULT 1);
          INSERT INTO lands_next (
-           land_id, run_id, state, repo, lane, main, \"commit\", reason, landed_by, landed_at, revision)
-         SELECT land_id, run_id, state, repo, lane, main, \"commit\", reason, landed_by, landed_at, revision
+           rowid, land_id, run_id, state, repo, lane, main, \"commit\", reason, landed_by, landed_at, revision)
+         SELECT rowid, land_id, run_id, state, repo, lane, main, \"commit\", reason, landed_by, landed_at, revision
          FROM lands;
          DROP TABLE lands;
          ALTER TABLE lands_next RENAME TO lands;",
@@ -1265,20 +1268,20 @@ mod tests {
                land_id TEXT PRIMARY KEY, run_id TEXT NOT NULL UNIQUE REFERENCES runs(run_id), state TEXT NOT NULL,
                repo TEXT NOT NULL, lane TEXT NOT NULL, main TEXT NOT NULL, \"commit\" TEXT, reason TEXT,
                landed_by TEXT NOT NULL, landed_at TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0);
-             INSERT INTO lands (land_id, run_id, state, repo, lane, main, reason, landed_by, landed_at)
-             VALUES ('lnd_old', 'run_1', 'failed', 'r', 'lane/x', 'main', 'check failed', 'owner', 't1');",
+             INSERT INTO lands (rowid, land_id, run_id, state, repo, lane, main, reason, landed_by, landed_at)
+             VALUES (73, 'lnd_old', 'run_1', 'failed', 'r', 'lane/x', 'main', 'check failed', 'owner', 't1');",
         )?;
         drop(old);
         let store = Store::open(&dir)?;
         let db = store.db();
-        let (state, attempts, current): (String, String, i64) = db.query_row(
-            "SELECT state, attempts, current FROM lands WHERE land_id = 'lnd_old'",
+        let (rowid, state, attempts, current): (i64, String, String, i64) = db.query_row(
+            "SELECT rowid, state, attempts, current FROM lands WHERE land_id = 'lnd_old'",
             params![],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         assert_eq!(
-            (state.as_str(), attempts.as_str(), current),
-            ("failed", "[]", 1)
+            (rowid, state.as_str(), attempts.as_str(), current),
+            (73, "failed", "[]", 1)
         );
         db.execute(
             "UPDATE lands SET current = 0 WHERE land_id = 'lnd_old'",

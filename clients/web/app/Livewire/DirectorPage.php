@@ -22,6 +22,8 @@ use Livewire\Component;
  */
 abstract class DirectorPage extends Component
 {
+    use KeepsKeys;
+
     /** @var array<string, array<string, mixed>> */
     #[Locked]
     public array $records = [];

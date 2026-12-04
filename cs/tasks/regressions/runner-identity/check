@@ -95,7 +95,8 @@ def estate(scratch):
     (e / "tasks/fx/check").chmod(0o755)
     shutil.copy2(CODE_ROOT / "prompts/coder-min.md", e / "prompts/coder-min.md")
     for p in (CODE_ROOT / "ops/bin").iterdir():
-        if p.is_file():
+        # Lane-less finalization must work in a fixture without lane helpers.
+        if p.is_file() and p.name != "_lanes.py":
             shutil.copy2(p, e / "ops/bin" / p.name)
     return e
 

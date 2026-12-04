@@ -115,6 +115,14 @@ class IdentityStore
     /**
      * Read `me` again on next use: after pairing, on return to the app, on a 401, 403 or 404, or on forgetting.
      */
+    /** Take what `me` just answered for the identity, so it is not read again. */
+    public function hold(Identity $identity): void
+    {
+        $this->forget();
+        $this->identity = $identity;
+        $this->tried = true;
+    }
+
     public function forget(): void
     {
         $this->identity = null;

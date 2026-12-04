@@ -5,10 +5,8 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -18,8 +16,10 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 from _estate_io import state_dir, append_jsonl, sha256_bytes
 from _harvest_git import host_git as git
+from _locked_staging import locked_staging, sweep_staging
 
 TS = re.compile(r"^(\d{8})-\d{6}")
+REBUILD_STAGING = ".prune-rebuild-"
 FAMILIES = ("corpus-*", "exp-*", "flowchart/director", "probes", "other")
 LIFECYCLE = "20260905"
 
@@ -158,20 +158,23 @@ def reconstruct_evidence(run_dir, source_repo, base_sha):
         with inspection_workspace(run_dir, manifest) as frozen:
             return tree_hash(frozen)
     blob = run_dir / "evidence" / str((manifest.get("diff") or {}).get("path") or "")
-    return reconstruct(source_repo, base_sha, blob)
+    return reconstruct(source_repo, base_sha, blob, scratch=run_dir.parent.parent)
 
 
-def reconstruct(source_repo, base_sha, diff_path):
-    staging = Path(tempfile.mkdtemp(prefix="prune-rebuild-"))
-    try:
-        cloned = git(staging, "clone", "--quiet", str(source_repo), str(staging / "ws"))
+def reconstruct(source_repo, base_sha, diff_path, *, scratch=None):
+    diff_path = Path(diff_path).absolute()
+    if scratch is None:
+        scratch = next((p.parent for p in diff_path.parents if p.name == "runs"), diff_path.parent)
+    # Local clones can hard-link objects with old access times and must not stage in $TMPDIR.
+    with locked_staging(scratch, REBUILD_STAGING) as (staging, lock_fd):
+        cloned = git(staging, "clone", "--quiet", str(source_repo), str(staging / "ws"),
+                     pass_fds=(lock_fd,))
         if cloned.returncode:
             raise ValueError(cloned.stderr or "clone failed")
         clone = staging / "ws"
-        checkout = git(clone, "checkout", "--force", base_sha)
+        checkout = git(clone, "checkout", "--force", base_sha, pass_fds=(lock_fd,))
         if checkout.returncode:
             raise ValueError(checkout.stderr or "checkout failed")
-        diff_path = Path(diff_path)
         if diff_path.is_file() and diff_path.stat().st_size:
             raw = diff_path.read_bytes()
             if diff_path.name.endswith(".gz") or raw[:2] == b"\x1f\x8b":
@@ -179,12 +182,10 @@ def reconstruct(source_repo, base_sha, diff_path):
                 raw = gzip.decompress(raw)
             patch = staging / "candidate.diff"
             patch.write_bytes(raw)
-            applied = git(clone, "apply", "--whitespace=nowarn", str(patch))
+            applied = git(clone, "apply", "--whitespace=nowarn", str(patch), pass_fds=(lock_fd,))
             if applied.returncode:
                 raise ValueError(applied.stderr or "apply failed")
         return tree_hash(clone)
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
 
 
 def safe_workspace(code_root, run_dir):
@@ -279,6 +280,8 @@ def main():
         print(json.dumps({"error": "unknown family"}))
         return 1
     code_root = Path(args["code_root"]).resolve() if args.get("code_root") else CODE_ROOT
+    if apply:
+        sweep_staging(state_dir(code_root), REBUILD_STAGING)
     index = ledger_index(code_root)
     counts = {"pruned": 0, "unsettled": 0, "unreconstructable": 0, "missing": 0,
               "would_prune": 0, "would_publish": 0}

@@ -191,8 +191,8 @@ class Conversation extends DirectorScreen
 
         try {
             $answer = $this->director()->write('conversations/'.rawurlencode($this->conversationId).'/turns', ['message' => $message], $this->postKey);
-        } catch (DirectorUnavailable) {
-            $this->problem = 'The Director could not be reached, so the message may not have arrived. Sending again is safe.';
+        } catch (DirectorUnavailable $failure) {
+            $this->problem = $this->sayLost($failure, 'the message may not have arrived', 'Sending again is safe.');
 
             return;
         } catch (DirectorRefused $refused) {
@@ -215,12 +215,12 @@ class Conversation extends DirectorScreen
 
     public function stopConversation(): void
     {
-        $this->control('stop', 'The Director could not be reached, so the conversation was not stopped.');
+        $this->control('stop', 'the stop may not have arrived');
     }
 
     public function resumeConversation(): void
     {
-        $this->control('resume', 'The Director could not be reached, so the conversation did not go on.');
+        $this->control('resume', 'the request to go on may not have arrived');
     }
 
     /**
@@ -359,8 +359,9 @@ class Conversation extends DirectorScreen
             }
 
             return;
-        } catch (DirectorUnavailable) {
-            $this->problem = 'The Director could not be reached, so the adoption may not have arrived. Adopting again is safe.';
+        } catch (DirectorUnavailable $failure) {
+            $this->lost('adopt:'.$me, $failure);
+            $this->problem = $this->sayLost($failure, 'the adoption may not have arrived', 'Adopting again is safe.', fn () => $this->reloadNow(), fresh: true);
 
             return;
         }
@@ -468,8 +469,9 @@ class Conversation extends DirectorScreen
         $key = $action.':'.$this->conversationId;
         try {
             $this->director()->write('conversations/'.rawurlencode($this->conversationId).'/'.$action, [], $this->keyFor($key));
-        } catch (DirectorUnavailable) {
-            $this->problem = 'The Director could not be reached, so the change may not have arrived. Trying again is safe.';
+        } catch (DirectorUnavailable $failure) {
+            $this->lost($key, $failure);
+            $this->problem = $this->sayLost($failure, 'the change may not have arrived', 'Trying again is safe.', fn () => $this->reloadNow(), fresh: true);
 
             return;
         } catch (DirectorRefused $refused) {
@@ -585,12 +587,12 @@ class Conversation extends DirectorScreen
         return view('native.conversation');
     }
 
-    private function control(string $action, string $unreachable): void
+    private function control(string $action, string $mayNot): void
     {
         try {
             $this->director()->write('conversations/'.rawurlencode($this->conversationId).'/'.$action, [], DirectorClient::newKey());
-        } catch (DirectorUnavailable) {
-            $this->problem = $unreachable;
+        } catch (DirectorUnavailable $failure) {
+            $this->problem = $this->sayLost($failure, $mayNot, reread: fn () => $this->reloadNow());
 
             return;
         } catch (DirectorRefused $refused) {

@@ -448,6 +448,36 @@ fn intent_origin_fields(
     crate::work_trace::resolve_origin(db, origin, client, from_job)
 }
 
+fn retry_meta(
+    db: &ScopedConnection,
+    want: &Value,
+    intent: &Value,
+) -> rusqlite::Result<Map<String, Value>> {
+    let mut meta = want["meta"].as_object().cloned().unwrap_or_default();
+    let source = match want["source"]["from_job"].as_str() {
+        Some(id) => records::one(db, Record::Job, id)?,
+        None => None,
+    };
+    let source_writes = source
+        .as_ref()
+        .and_then(|job| job["meta"]["writes"].as_str());
+    let intent_writes = intent["meta"]["writes"].as_str();
+    if [
+        meta.get("writes").and_then(Value::as_str),
+        source_writes,
+        intent_writes,
+    ]
+    .contains(&Some("false"))
+    {
+        meta.insert("writes".into(), json!("false"));
+    } else if let Some(writes) = source_writes {
+        meta.insert("writes".into(), json!(writes));
+    } else if let Some(writes) = intent_writes {
+        meta.entry("writes").or_insert_with(|| json!(writes));
+    }
+    Ok(meta)
+}
+
 fn submitted_job(
     state: &State,
     db: &ScopedConnection,
@@ -462,7 +492,7 @@ fn submitted_job(
         s("task"),
         u32::try_from(want["trials"].as_u64().unwrap_or(1)).unwrap_or(1),
         want["grant"].as_str(),
-        want["meta"].as_object().cloned().unwrap_or_default(),
+        retry_meta(db, want, &Value::Null).map_err(|e| No::internal(&e))?,
         files,
     )
     .map_err(|e| No::invalid(&e))?
@@ -650,6 +680,22 @@ pub fn add_job(state: &State, call: &Call, client: &Client, intent_id: &str) -> 
     add_job_in(state, tx, client, intent_id, (&key, &m), None)
 }
 
+fn additional_job_fingerprint(
+    retry: Option<(&Value, &str)>,
+    intent_id: &str,
+    want: &Value,
+) -> String {
+    match retry {
+        // Preserve the write fingerprint used before goal notes were fenced.
+        Some((request, note)) => content(
+            "land_send_back",
+            request["id"].as_str().unwrap_or_default(),
+            &json!(format!("{}{note}", crate::jobs::RED_LAND_SUMMARY)),
+        ),
+        None => content("intent_job", intent_id, want),
+    }
+}
+
 pub(crate) fn add_job_in(
     state: &State,
     tx: crate::store::ScopedTransaction<'_>,
@@ -665,15 +711,7 @@ pub(crate) fn add_job_in(
     if want["trials"] != 1 {
         return invalid("an additional job has exactly one trial");
     }
-    let sha = match retry {
-        // Preserve the write fingerprint used before goal notes were fenced.
-        Some((request, note)) => content(
-            "land_send_back",
-            request["id"].as_str().unwrap_or_default(),
-            &json!(format!("{}{note}", crate::jobs::RED_LAND_SUMMARY)),
-        ),
-        None => content("intent_job", intent_id, &want),
-    };
+    let sha = additional_job_fingerprint(retry, intent_id, &want);
     match scoped_prior(&tx, key, &sha, client) {
         Ok(Some((kind, id))) => return render(&tx, 200, kind, &id, true),
         Ok(None) => {}
@@ -704,6 +742,10 @@ pub(crate) fn add_job_in(
         Ok(f) => f,
         Err(r) => return r.reply(),
     };
+    let meta = match retry_meta(&tx, &want, &intent) {
+        Ok(meta) => meta,
+        Err(e) => return internal(&e),
+    };
     let mut plan = match Plan::new(
         &tx,
         intent["node"].as_str().unwrap_or_default(),
@@ -711,7 +753,7 @@ pub(crate) fn add_job_in(
         intent["task"].as_str().unwrap_or_default(),
         1,
         intent["grant"].as_str(),
-        want["meta"].as_object().cloned().unwrap_or_default(),
+        meta,
         files,
     ) {
         Ok(p) => p.under(crate::reservations::JobScope {

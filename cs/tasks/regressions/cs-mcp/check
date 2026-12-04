@@ -373,7 +373,7 @@ def main():
             (profile_link / (name + ".md")).write_text(text)
         profiles = Server(target.url, target.data / "local-credential", node.name, env={"CS_AGENTS_DIR": fixture})
         try:
-            agents_scenario(profiles, target, token)
+            agents_scenario(profiles, target, node, token)
         finally:
             profiles.close()
     finally:
@@ -855,7 +855,7 @@ def stored(target):
     return sorted(str(p) for p in target.data.rglob("*") if p.is_file() and "sqlite" not in p.name)
 
 
-def agents_scenario(server, target, token):
+def agents_scenario(server, target, node, token):
     owner = lambda path: wire.request(target.url, "GET", "/api/v1/client/" + path, token=token)
     listed, err = server.tool("list_agents")
     by = {a["name"]: a for a in listed.get("agents", [])}
@@ -908,9 +908,16 @@ def agents_scenario(server, target, token):
 
     started, err = server.tool("start_task", title="Look", goal="Review it.\n", agent="looker", repo="contextstack", lane="look")
     job, spec, system, check = bundle(started.get("job_id"), started.get("task")) if not err else ({}, "", "", "")
-    expect(not err and "read-only" in check and "git status --porcelain" in check and "test -f done.txt" in check
+    expect(not err and check == "#!/bin/sh\ntest -f done.txt\n"
+           and (job.get("meta") or {}).get("writes") == "false"
            and "\nlane: look\n" in spec and "LOOKER-PROMPT" in system,
-           "a read-only profile in a lane: its check fails if the worktree changed, then runs the profile's", check)
+           "a read-only lane carries the profile's unwrapped check and writes=false metadata", [job, check])
+    node.accept(started["job_id"])
+    finish(node, started["job_id"], None, state="error", reason="read-only attempt failed")
+    retried, err = server.tool("retry_task", job_id=started["job_id"])
+    retry_job = owner("jobs/" + retried["job_id"]).json if not err else {}
+    expect(not err and retry_job.get("meta", {}).get("writes") == "false",
+           "retry preserves read-only lane metadata", [retried, retry_job.get("meta")])
 
     before, intents = stored(target), len(owner("intents").json.get("intents", []))
     for args, says, what in (

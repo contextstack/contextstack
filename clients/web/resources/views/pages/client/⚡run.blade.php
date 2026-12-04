@@ -113,7 +113,7 @@ new #[Layout('layouts::client')] #[Title('Run')] class extends DirectorPage
 
         try {
             $answer = $this->director()->write('runs/'.rawurlencode($this->runId).'/decision',
-                array_filter(['decision' => $decision, 'note' => $this->note]), $this->decisionKey);
+                array_filter(['decision' => $decision, 'note' => $this->note], fn (string $value): bool => $value !== ''), $this->decisionKey);
         } catch (DirectorUnavailable $unavailable) {
             $this->problem = __('The answer was lost: :why. Deciding again is safe: it replays the same request.', ['why' => $unavailable->getMessage()]);
 

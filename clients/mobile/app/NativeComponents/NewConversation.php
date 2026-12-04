@@ -5,8 +5,13 @@ namespace App\NativeComponents;
 use App\Client\DirectorClient;
 use App\Client\Exceptions\DirectorRefused;
 use App\Client\Exceptions\DirectorUnavailable;
+use App\Client\Exceptions\NotConnected;
+use App\Client\Exceptions\PairedAgain;
+use App\Client\Exceptions\TokenUnreadable;
+use App\Client\Exceptions\TooManyUnanswered;
 use App\Client\Json;
 use App\Native\DirectorScreen;
+use App\Native\KeepsKeys;
 use App\Native\ModelPicker;
 use Illuminate\View\View;
 
@@ -18,6 +23,8 @@ use Illuminate\View\View;
  */
 class NewConversation extends DirectorScreen
 {
+    use KeepsKeys;
+
     public const Chat = 'Chat with a model';
 
     public const Lead = 'Lead: can run task lanes';
@@ -40,15 +47,13 @@ class NewConversation extends DirectorScreen
 
     public string $createKey = '';
 
-    public string $postKey = '';
-
     /** The conversation this screen created, once the Director has recorded it. */
     public string $conversationId = '';
 
     public function mount(): void
     {
+        $this->mountKeepsKeys();
         $this->createKey = DirectorClient::newKey();
-        $this->postKey = DirectorClient::newKey();
         $this->attempt(function (DirectorClient $director): void {
             $this->catalog = $director->get('models');
         });
@@ -101,11 +106,20 @@ class NewConversation extends DirectorScreen
      * A change to what the conversation is means a new one: forget one already created for the old choice (its
      * first message did not arrive) and start the requests on fresh keys.
      */
+    /**
+     * What this screen created, and its message's key, were the earlier pairing's: none of it goes out now.
+     */
+    private function startAfresh(): void
+    {
+        $this->forgetCreated();
+        $this->keepKeysForNow();
+        $this->problem = 'This device was paired again since this was opened. Nothing was sent. Start again to start the conversation with the new pairing.';
+    }
+
     private function forgetCreated(): void
     {
         $this->conversationId = '';
         $this->createKey = DirectorClient::newKey();
-        $this->postKey = DirectorClient::newKey();
     }
 
     public function picker(): ModelPicker
@@ -162,20 +176,49 @@ class NewConversation extends DirectorScreen
             return;
         }
 
-        if ($this->conversationId === '' && ! $this->create($model)) {
+        // One connection is both the one checked and the one used.
+        try {
+            $director = $this->director();
+        } catch (NotConnected) {
+            $this->replace('/connect');
+
+            return;
+        } catch (TokenUnreadable $unreadable) {
+            $this->problem = $unreadable->getMessage();
+
+            return;
+        }
+        if ($this->pairedAgain($director)) {
+            // Checked before anything is created: nothing goes out under a pairing this screen was not opened with.
+            $this->startAfresh();
+
+            return;
+        }
+        if ($this->conversationId === '' && ! $this->hasRoom()) {
+            // Checked before anything is created: a new conversation's first message would be a new request.
+            $this->problem = (new TooManyUnanswered(count($this->keptKeys)))->getMessage();
+
+            return;
+        }
+        if ($this->conversationId === '' && ! $this->create($director, $model)) {
             return;
         }
 
         try {
-            $this->director()->write('conversations/'.rawurlencode($this->conversationId).'/turns', ['message' => $message], $this->postKey);
-        } catch (DirectorUnavailable) {
-            $this->problem = 'The conversation started, but the Director could not be reached for the first message. Sending again is safe.';
+            $this->writeKept($director, 'conversations/'.rawurlencode($this->conversationId).'/turns', ['message' => $message]);
+        } catch (TooManyUnanswered $full) {
+            $this->problem = $full->getMessage();
+
+            return;
+        } catch (PairedAgain) {
+            $this->startAfresh();
+
+            return;
+        } catch (DirectorUnavailable $failure) {
+            $this->problem = 'The conversation started. '.$this->sayLost($failure, 'the first message may not have arrived', 'Sending again is safe.');
 
             return;
         } catch (DirectorRefused $refused) {
-            if ($refused->is('idempotency_conflict')) {
-                $this->postKey = DirectorClient::newKey();
-            }
             $this->problem = $refused->explain();
 
             return;
@@ -189,7 +232,7 @@ class NewConversation extends DirectorScreen
         return view('native.new-conversation');
     }
 
-    private function create(string $model): bool
+    private function create(DirectorClient $director, string $model): bool
     {
         $body = array_filter([
             'spec' => $this->isLead() ? 'hosted-lead' : 'chat',
@@ -198,9 +241,9 @@ class NewConversation extends DirectorScreen
         ], fn (?string $value): bool => $value !== null);
 
         try {
-            $answer = $this->director()->write('conversations', $body, $this->createKey);
-        } catch (DirectorUnavailable) {
-            $this->problem = 'The Director could not be reached, so the conversation may not have started. Starting again is safe.';
+            $answer = $director->write('conversations', $body, $this->createKey);
+        } catch (DirectorUnavailable $failure) {
+            $this->problem = $this->sayLost($failure, 'the conversation may not have started', 'Starting again is safe.');
 
             return false;
         } catch (DirectorRefused $refused) {

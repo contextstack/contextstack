@@ -370,6 +370,10 @@ def step_publish(run_dir, term, check, steps):
             payload.update(archive="changed_files", lane_git=lane)
     elif workspace_dir(run_dir) != run_dir / "workspace":  # a separate CS_WORKSPACES_ROOT; the default payload is unchanged
         payload["workspace"] = str(workspace_dir(run_dir))
+    execution_check = run_dir / "execution-check.json"
+    if "cli_row" in term and execution_check.is_file():
+        if json.loads(execution_check.read_text()).get("read_only_failure") is True:
+            payload["archive"] = "omit"
     done = subprocess.run([str(CODE_ROOT / "ops/bin/publish-evidence")], input=json.dumps(payload),
                           text=True, capture_output=True, cwd=str(CODE_ROOT), env=child_env())
     if done.returncode == 0 and (run_dir / "evidence/manifest.json").is_file():
@@ -457,8 +461,7 @@ def executed_by(run_dir):
                        "sha256": manifest.get("runner_build")}, "gateway": manifest.get("gateway")}
 
 
-def step_row(run_dir, term, check, steps, result, by_tool=None):
-    transcript = term["transcript"]
+def find_row(transcript, result):
     started, scanned, present = time.monotonic(), 0, False
     if LEDGER.is_file():
         needle = json.dumps(transcript).encode("utf-8")
@@ -476,7 +479,12 @@ def step_row(run_dir, term, check, steps, result, by_tool=None):
                         result["row_line"] = line.rstrip(b"\n")
                         break
     result["scan_rows"], result["scan_ms"] = scanned, round((time.monotonic() - started) * 1000, 3)
-    if present:
+    return present
+
+
+def step_row(run_dir, term, check, steps, result, by_tool=None):
+    transcript = term["transcript"]
+    if find_row(transcript, result):
         steps["row"] = "existing"
         return
     if "cli_row" in term:
@@ -498,7 +506,7 @@ def step_row(run_dir, term, check, steps, result, by_tool=None):
     row.update(spec_intent(term))
     if term.get("reason"):
         row["reason"] = term["reason"]
-    if lane := term.get("harness_lane"):
+    if (lane := term.get("harness_lane")) and not lost_lane(term):
         row.update(lane=lane, branch=lane["branch"])
     row.update({"ts": now(), "verdict": check["verdict"], "estate": ident, "row_version": ROW_VERSION})
     events = events_of(run_dir)
@@ -714,24 +722,63 @@ def mark_harness_no_changes(run_dir, term):
         write_json(run_dir / "terminal.json", term)
 
 
-def finalize(run_dir, term):
+def lost_lane(term):
+    return (term["stop"], term.get("reason")) in (
+        ("workspace", "workspace_missing"), ("workspace", "lane_superseded"), ("cancelled", "director_cancel"))
+
+
+def void_lost_harness_lane(run_dir, term, lane_exit):
+    if lost_lane(term):
+        return True
+    if not (lane := term.get("harness_lane")):
+        return False
+    from _lanes import lane_loss
+
+    if lane_exit is None:
+        reason = lane_loss(lane)
+        if reason is None:
+            return False
+        lane_exit = "workspace", reason
+    if find_row(term["transcript"], {}):
+        # The row is durable already. Its check and evidence belong to the original lane.
+        if not (run_dir / "check.json").is_file():
+            raise Pending("the recorded lane row has no check.json")
+        return True
+    (run_dir / "check.json").unlink(missing_ok=True)
+    transcript = run_dir / "transcript.md"
+    if transcript.is_file() and not (run_dir / "evidence/manifest.json").is_file():
+        write_atomic(transcript, FOOTER_RE.sub(b"", transcript.read_bytes()))
+    stop, reason = lane_exit
+    term.update(verdict="void", stop=stop, reason=reason)
+    if stop == "cancelled":
+        term.update(terminal_state="cancelled", cancel_reason=reason)
+    write_json(run_dir / "terminal.json", term)
+    return True
+
+
+def finalize(run_dir, term, *, workspace_lost=False):
     steps, result = {}, {}
     check = step_check(run_dir, term, steps)
     crash_after("check")
-    mark_harness_no_changes(run_dir, term)
+    if not workspace_lost:
+        mark_harness_no_changes(run_dir, term)
     if term["stop"] == "no_changes" and check["verdict"] != "fail":
         check = dict(check, verdict="fail")
         write_json(run_dir / "check.json", check)
     step_render(run_dir, steps)
     step_transcript(run_dir, term, check, steps)
     crash_after("transcript")
-    publish_error = step_publish(run_dir, term, check, steps)
+    if workspace_lost:
+        steps["publish"], publish_error = "skipped", ""
+    else:
+        publish_error = step_publish(run_dir, term, check, steps)
     crash_after("publish")
     if term.get("harness_lane") and publish_error:
         raise Pending(publish_error)
-    commit_harness_lane(run_dir, term, check, steps)
+    if not workspace_lost:
+        commit_harness_lane(run_dir, term, check, steps)
     events = events_of(run_dir)
-    by_tool, reports = step_sandbox(run_dir, term, events, steps)
+    by_tool, reports = ({}, []) if workspace_lost else step_sandbox(run_dir, term, events, steps)
     tools = sandbox_tools(events, term["stop"], term.get("turns"), by_tool)
     result["sandbox_tools"] = tools
     enospc_before("row")
@@ -775,6 +822,25 @@ def pending(run_dir, term, reason, record=True, cls=None):
     emit(out, 3)
 
 
+def finalize_harness_lane(run_dir, term, lane, binding):
+    from _lanes import LaneUnavailable, lane_execution, lane_finish_exit, lane_owner
+
+    try:
+        lease = nullcontext()
+        lane_exit = None
+        if not lost_lane(term):
+            lane_exit = lane_finish_exit(run_dir, lane)
+            if lane_exit is None:
+                lease = (lane_execution(lane["main"], lane["lane"], binding) if binding
+                         else lane_owner(lane["main"], lane["lane"]))
+        with lease:
+            workspace_lost = void_lost_harness_lane(run_dir, term, lane_exit)
+            return finalize(run_dir, term, workspace_lost=workspace_lost)
+    except LaneUnavailable as error:
+        error.record_once(run_dir)
+        pending(run_dir, term, str(error), record=False)
+
+
 def main():
     try:
         args = json.loads(sys.stdin.read() or "{}")
@@ -790,12 +856,13 @@ def main():
     terminal = run_dir / "terminal.json"
     if not terminal.is_file():
         emit({"ok": False, "error": "no terminal.json: execution has not ended"}, 2)
-    term = json.loads(terminal.read_text(encoding="utf-8"), parse_float=GoFloat)
     lock = open(run_dir / "finalize.lock", "a")
     try:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        term = json.loads(terminal.read_text(encoding="utf-8"), parse_float=GoFloat)
         pending(run_dir, term, "another finalizer holds the lock", record=False)
+    term = json.loads(terminal.read_text(encoding="utf-8"), parse_float=GoFloat)
     fsync_path(terminal)  # S0: neither runner fsyncs its temp+rename; the record is durable before any step
     fsync_path(run_dir)
     done = run_dir / "finalized.json"
@@ -806,7 +873,11 @@ def main():
               "publish": (prior.get("steps") or {}).get("publish", ""),
               **grader_report(prior)}, 0)
     try:
-        emit(finalize(run_dir, term), 0)
+        if lane := term.get("harness_lane"):
+            result = finalize_harness_lane(run_dir, term, lane, args.get("lane_binding"))
+        else:
+            result = finalize(run_dir, term, workspace_lost=lost_lane(term))
+        emit(result, 0)
     except Pending as error:
         pending(run_dir, term, str(error))
     except OSError as error:

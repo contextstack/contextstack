@@ -317,7 +317,6 @@ class StuckMonitorTests(unittest.TestCase):
         self.assertFalse(_stuck.resolve_stuck_writes(agent_writes=False))
         self.assertFalse(_stuck.resolve_stuck_writes(writes=False))
         self.assertFalse(_stuck.resolve_stuck_writes(repo_read_only=True))
-        self.assertFalse(_stuck.resolve_stuck_writes(read_only_check=True))
         self.assertFalse(_stuck.resolve_stuck_writes(has_grant=False, agent_named=True))
         self.assertTrue(_stuck.resolve_stuck_writes(agent_writes=True, has_grant=False, agent_named=True))
         self.assertTrue(_stuck.resolve_stuck_writes(has_grant=False, agent_named=False))

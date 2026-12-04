@@ -1,4 +1,5 @@
 """User-requested release updates. Channel indexes are documented in install.sh."""
+from contextlib import contextmanager
 from datetime import datetime
 import hashlib
 import json
@@ -9,11 +10,25 @@ import re
 import subprocess
 import sys
 import tarfile
-import tempfile
 import urllib.parse
 import urllib.request
 
 import cs_releases_manifest as manifest
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ops/bin"))
+from _locked_staging import locked_staging, sweep_staging
+
+
+STAGING_PREFIX = ".cs-update-"
+
+
+@contextmanager
+def update_staging(root):
+    root.mkdir(mode=0o700, exist_ok=True)
+    sweep_staging(root, STAGING_PREFIX, owner="cs update")
+    with locked_staging(root, STAGING_PREFIX, owner="cs update") as (directory, _):
+        yield directory
 
 
 def host_target():
@@ -62,6 +77,7 @@ def fetch(url):
 
 
 def install_archive(archive, directory):
+    root = Path(directory).resolve()
     with tarfile.open(archive, "r:gz") as tar:
         members = tar.getmembers()
         for member in members:
@@ -70,7 +86,9 @@ def install_archive(archive, directory):
                 raise ValueError("unsafe bundle archive member")
             if member.issym() or member.islnk():
                 link = Path(member.linkname)
-                if link.is_absolute() or ".." in link.parts:
+                # Tar symlinks are member-relative; hard links are archive-relative.
+                base = (root / path).parent if member.issym() else root
+                if link.is_absolute() or not (base / link).resolve().is_relative_to(root):
                     raise ValueError("unsafe bundle archive link")
         tar.extractall(directory, members=members, filter="data")
 
@@ -185,8 +203,8 @@ def run(args):
     print(f"Will download {base}/{name} and .sha256, verify both checksums, unpack, and run node-install install.\n"
           "Running jobs drain before activation; previous releases stay available for node-install rollback.\n"
           "No sudo. No telemetry.", flush=True)
-    with tempfile.TemporaryDirectory(prefix="cs-update-") as tmp:
-        directory = Path(tmp)
+    # Copies that keep old access times must not stage in $TMPDIR.
+    with update_staging(root) as directory:
         archive = directory / "bundle.tar.gz"
         sums = fetch(f"{base}/{name}.sha256").decode().split()
         if sums != [checksum, name]:

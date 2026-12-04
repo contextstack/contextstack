@@ -882,3 +882,41 @@ it('signs out when a retry is refused with 401', function () {
         ->assertSee('no longer accepts this device')
         ->assertDontSeeHtml('data-test="land-red"');
 });
+
+it('reads the job\'s land request after a lost land answer, and asks for none again', function () {
+    $job = landableJob();
+    Http::fake([director('jobs/job_lane') => Http::sequence()->push($job)
+        ->whenEmpty(Http::response([...$job, 'actions' => ['land' => false], 'land_request' => ['id' => 'act_land', 'stage' => 'pinning', 'revision' => 41]]))]);
+    meOnDirector(meAs('owner'));
+    fakeLandableLane($job, more: [
+        director('jobs/job_lane/land') => Http::response('Bad Gateway', 502),
+        director('land-requests/act_land') => Http::response(jobLandRequest(['stage' => 'pinning', 'revision' => 41])),
+    ]);
+
+    Livewire::test('pages::client.lane', ['job' => 'job_lane'])->call('requestLand')
+        ->assertSee('ask again only if no new land request shows')->assertDontSee('Asking again is safe')
+        ->assertSeeHtml('data-stage="pinning"')->assertDontSeeHtml('data-test="request-land"');
+    expect(landPosts())->toHaveCount(1);
+});
+
+it('keeps a literal 0 as a decision note', function () {
+    laneWithRedLand(['retry' => true, 'send_back' => true], more: [director('runs/run_lane/decision') => Http::response('Bad Gateway', 502)]);
+
+    Livewire::test('pages::client.lane', ['job' => 'job_lane'])->set('decisionNote', '0')->call('approve');
+    expect(landPosts()[0][0])->toBe('{"decision":"approve","note":"0"}');
+});
+
+it('does not say to ask for a land again when what there is could not be read', function (string $unread) {
+    $job = landableJob();
+    $named = [...$job, 'actions' => ['land' => false], 'land_request' => ['id' => 'act_land', 'stage' => 'pinning', 'revision' => 41]];
+    Http::fake([director('jobs/job_lane') => Http::sequence()->push($job)->whenEmpty($unread === 'the job' ? Http::response('Bad Gateway', 502) : Http::response($named))]);
+    meOnDirector(meAs('owner'));
+    fakeLandableLane($job, more: [
+        director('jobs/job_lane/land') => Http::response('Bad Gateway', 502),
+        director('land-requests/act_land') => Http::response('Bad Gateway', 502),
+    ]);
+
+    Livewire::test('pages::client.lane', ['job' => 'job_lane'])->call('requestLand')
+        ->assertSee('could not be read. Reload this page before asking again.')->assertDontSee('ask again only if');
+    expect(landPosts())->toHaveCount(1);
+})->with(['the job', 'its land request']);

@@ -1282,3 +1282,156 @@ it('offers each member control and device Revoke when its action is true', funct
         ->assertSee('Rename')->assertMissingElement('list_item', $roleChoice)->assertDontSee('Disable')
         ->assertMissingElement('list_item', revokable('ipad'));
 });
+
+/** Presses an action the given number of times, and returns its screen; then the method and path it writes. */
+dataset('settings a person presses', [
+    'archive' => [function (int $times) {
+        fakeThread(['actions' => ['control' => true, 'post' => true, 'archive' => true, 'adopt' => false]]);
+        $screen = Native::visit('/conversations/con_1');
+        for ($press = 0; $press < $times; $press++) {
+            $screen->call('askArchive')->tap('Archive it');
+        }
+
+        return $screen;
+    }, 'POST', 'conversations/con_1/archive'],
+    'unarchive' => [function (int $times) {
+        fakeThread(['actions' => ['control' => true, 'post' => false, 'archive' => true, 'adopt' => false], 'archived_at' => '2026-11-27T10:00:00Z']);
+        $screen = Native::visit('/conversations/con_1');
+        for ($press = 0; $press < $times; $press++) {
+            $screen->tap('Unarchive');
+        }
+
+        return $screen;
+    }, 'POST', 'conversations/con_1/unarchive'],
+    'adopt' => [function (int $times) {
+        Http::fake([DirectorUrl.'/api/v1/client/members' => Http::response(['members' => [['id' => 'mem_riley', 'display_name' => 'Riley', 'role' => 'member', 'status' => 'active']]])]);
+        fakeThread(['sponsor_member_id' => 'mem_riley', 'actions' => ['control' => true, 'post' => true, 'archive' => false, 'adopt' => true]]);
+        $screen = Native::visit('/conversations/con_1');
+        for ($press = 0; $press < $times; $press++) {
+            $screen->call('adopt');
+        }
+
+        return $screen;
+    }, 'PATCH', 'conversations/con_1'],
+    'a member\'s role' => [function (int $times) {
+        fakeMembers();
+        $screen = Native::test(Members::class)->call('select', 'mem_riley');
+        for ($press = 0; $press < $times; $press++) {
+            $screen->call('changeRole', 'mem_riley', 'viewer');
+        }
+
+        return $screen;
+    }, 'PATCH', 'members/mem_riley'],
+    'a member\'s status' => [function (int $times) {
+        fakeMembers();
+        $screen = Native::test(Members::class)->call('select', 'mem_riley');
+        for ($press = 0; $press < $times; $press++) {
+            $screen->tap('Disable');
+        }
+
+        return $screen;
+    }, 'PATCH', 'members/mem_riley'],
+    'a member\'s name' => [function (int $times) {
+        fakeMembers();
+        $screen = Native::test(Members::class)->call('select', 'mem_me')->input('renameName', 'Sam R');
+        for ($press = 0; $press < $times; $press++) {
+            $screen->tap('Rename');
+        }
+
+        return $screen;
+    }, 'PATCH', 'members/mem_me'],
+    'my name' => [function (int $times) {
+        $screen = Native::test(Settings::class)->input('myName', 'Sam R');
+        for ($press = 0; $press < $times; $press++) {
+            $screen->tap('Save name');
+        }
+
+        return $screen;
+    }, 'PATCH', 'members/mem_me'],
+]);
+
+it('does not keep a 5xx\'s key where a later press can mean another request, and keeps a lost connection\'s', function (Closure $press, string $method, string $path, string $how) {
+    Http::fake(function (Request $request) use ($method, $path, $how) {
+        return $request->method() === $method && $request->url() === DirectorUrl.'/api/v1/client/'.$path
+            ? ($how === 'a 502' ? Http::response('Bad Gateway', 502) : Http::failedConnection()($request))
+            : null;
+    });
+    Http::fake([DirectorUrl.'/api/v1/client/members/directory' => Http::response([['id' => 'mem_me', 'display_name' => 'Sam', 'role' => 'member', 'active' => true, 'actions' => ['rename' => true]]])]);
+    pairAs('admin', Admin);
+    $press(2);
+
+    $keys = collect(Http::recorded())->filter(fn (array $pair): bool => $pair[0]->method() === $method && $pair[0]->url() === DirectorUrl.'/api/v1/client/'.$path)
+        ->map(fn (array $pair): string => $pair[0]->header('Idempotency-Key')[0])->values()->all();
+    expect($keys)->toHaveCount(2)->and($keys[0] === $keys[1])->toBe($how !== 'a 502');
+})->with('settings a person presses')->with(['a 502', 'no answer']);
+
+it('shows the Director\'s words for a 5xx, reads the screen again, and advises only on what it read', function (Closure $press, string $method, string $path, bool $readable) {
+    $written = false;
+    $reads = 0;
+    Http::fake(function (Request $request) use ($method, $path, $readable, &$written, &$reads) {
+        if ($request->method() === $method && $request->url() === DirectorUrl.'/api/v1/client/'.$path) {
+            $written = true;
+
+            return Http::response(['error' => 'Internal', 'code' => 'internal', 'detail' => 'the disk is full'], 500);
+        }
+        if ($written && $request->method() === 'GET') {
+            $reads++;
+
+            return $readable ? null : Http::response('Bad Gateway', 502);
+        }
+
+        return null;
+    });
+    Http::fake([DirectorUrl.'/api/v1/client/members/directory' => Http::response([['id' => 'mem_me', 'display_name' => 'Sam', 'role' => 'member', 'active' => true, 'actions' => ['rename' => true]]])]);
+    pairAs('admin', Admin);
+
+    $press(1)->assertSee('the disk is full')->assertDontSee('could not be reached')->assertDontSee('is safe')
+        ->assertSee('check it before')
+        ->{$readable ? 'assertDontSee' : 'assertSee'}('could not be read');
+    expect($reads)->toBeGreaterThan(0);
+})->with('settings a person presses')->with(['read again' => [true], 'not readable' => [false]]);
+
+it('shows the Director\'s words for an advertised address after a 5xx', function () {
+    Http::fake(fn (Request $request) => $request->method() === 'PUT' ? Http::response(['error' => 'x', 'code' => 'internal', 'detail' => 'the disk is full'], 500) : null);
+    Http::fake([DirectorUrl.'/api/v1/client/advertised-url' => Http::response(['url' => 'https://old.example.ts.net'])]);
+    pairAs('owner', Everything);
+
+    Native::test(Settings::class)->input('advertisedInput', 'https://new.example.ts.net')->call('setAdvertisedUrl')
+        ->assertSee('the disk is full')->assertDontSee('could not be reached')->assertDontSee('is safe');
+});
+
+it('keeps the rename card and its warning when `me` fails after the one read for it', function () {
+    $written = false;
+    $mes = 0;
+    Http::fake(function (Request $request) use (&$written, &$mes) {
+        $written = $written || $request->method() === 'PATCH';
+        if ($request->method() === 'PATCH') {
+            return Http::response('Bad Gateway', 502);
+        }
+
+        return $written && str_ends_with($request->url(), '/client/me') && ++$mes > 1 ? Http::response('Bad Gateway', 502) : null;
+    });
+    Http::fake([DirectorUrl.'/api/v1/client/members/directory' => Http::response([['id' => 'mem_me', 'display_name' => 'Sam', 'role' => 'member', 'active' => true, 'actions' => ['rename' => true]]])]);
+    pairAs('admin', Admin);
+
+    $screen = Native::test(Settings::class)->input('myName', 'Sam R')->tap('Save name')->assertSee('The Director has your name as Sam now')->assertSee('Save name');
+    expect($mes)->toBe(1)->and($screen->instance()->mayRenameSelf())->toBeTrue();
+});
+
+it('says a screen may be out of date when Stop\'s answer was lost and it could not be read again', function (bool $readable) {
+    $written = false;
+    Http::fake(function (Request $request) use (&$written, $readable) {
+        if (str_ends_with($request->url(), '/con_1/stop')) {
+            $written = true;
+
+            return Http::response('Bad Gateway', 502);
+        }
+
+        return $written && ! $readable ? Http::response('Bad Gateway', 502) : null;
+    });
+    pairAs('member', Member);
+    fakeThread(['actions' => ['control' => true, 'post' => true, 'archive' => false, 'adopt' => false]]);
+
+    Native::visit('/conversations/con_1')->call('stopConversation')->assertSee('The stop may or may not have arrived.')
+        ->{$readable ? 'assertDontSee' : 'assertSee'}('may be out of date');
+})->with(['readable' => [true], 'not readable' => [false]]);

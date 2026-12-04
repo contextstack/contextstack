@@ -51,7 +51,7 @@ fn scoped_sql_uses_explicit_identity() -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
-fn sources(dir: &Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+pub(super) fn sources(dir: &Path) -> std::io::Result<Vec<std::path::PathBuf>> {
     let mut paths = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
@@ -71,14 +71,18 @@ fn legacy_migration_sql(sql: &str) -> bool {
         || sql.starts_with("CREATE TABLE lands_next (")
 }
 
-// The migration uses pre-scope SQL. The remaining files are test-only modules.
 fn exempt(relative: &Path) -> bool {
+    relative == Path::new("store/teams.rs")
+        || relative == Path::new("store/land_requests.rs")
+        || test_only_source(relative)
+}
+
+pub(super) fn test_only_source(relative: &Path) -> bool {
     [
-        "store/teams.rs",
-        "store/land_requests.rs",
         "store/teams_tests.rs",
         "store/scope_guard.rs",
         "store/plan_regressions.rs",
+        "store/rowid_regressions.rs",
         "review_regressions.rs",
     ]
     .iter()
@@ -275,6 +279,61 @@ impl Tokens {
                     .is_some_and(|j| self.scope_filter(j, table))
             })
     }
+}
+
+// A scoped subquery exposes rowid in its own SELECT, even when its caller
+// appends the ORDER BY from a separate Rust string.
+pub(super) fn rowid_tables(sql: &str) -> HashSet<String> {
+    let tokens = Tokens::new(sql);
+    let mut tables = HashSet::new();
+    let compound = |i| matches!(tokens.at(i), "union" | "intersect" | "except");
+    for (i, word) in tokens.words.iter().enumerate() {
+        if word.trim_matches(['"', '`', '[', ']']) != "rowid" {
+            continue;
+        }
+        let Some(select) = (0..i)
+            .rev()
+            .take_while(|&j| tokens.at(j) != ";")
+            .find(|&j| {
+                tokens.at(j) == "select"
+                    && (j + 1..=i).all(|k| {
+                        tokens.depth[k] >= tokens.depth[j]
+                            && !(tokens.depth[k] == tokens.depth[j] && compound(k))
+                    })
+            })
+        else {
+            continue;
+        };
+        let qualifier = (i >= 2 && tokens.at(i - 1) == ".")
+            .then(|| tokens.at(i - 2).trim_matches(['"', '`', '[', ']']));
+        for source in tokens
+            .same_level(select)
+            .take_while(|&j| !compound(j))
+            .filter(|&j| matches!(tokens.at(j), "from" | "join"))
+        {
+            let (table, after) = tokens.name(source + 1);
+            let (alias, _) = tokens.name(after + usize::from(tokens.at(after) == "as"));
+            if table.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
+                && qualifier.is_none_or(|name| name == table || name == alias)
+            {
+                tables.insert(table.to_owned());
+            }
+        }
+    }
+    tables
+}
+
+#[test]
+fn rowid_scan_finds_direct_and_scoped_reads() {
+    let sql = "SELECT p.name FROM projects AS p JOIN nodes n ON n.id = p.node_id
+               ORDER BY p.rowid DESC;
+               SELECT j.job_id FROM (SELECT rowid AS rowid, * FROM jobs) j;
+               SELECT name FROM cancels ORDER BY created_at, rowid DESC;
+               SELECT 'rowid' FROM runs /* ORDER BY rowid */;";
+    assert_eq!(
+        rowid_tables(sql),
+        ["projects", "jobs", "cancels"].map(str::to_owned).into()
+    );
 }
 
 fn boundary(word: &str) -> bool {

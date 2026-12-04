@@ -15,7 +15,11 @@ from http_fixture import read_request_body  # noqa: E402
 
 
 class FakeDirector:
-    def __init__(self):
+    def __init__(self, *, ping_s=None, chunked=False):
+        self.ping_s = ping_s
+        self.chunked = chunked
+        self.stream_requests = 0
+        self.job_reads = 0
         self.jobs: dict[str, dict] = {}
         self.turns: dict[str, list[dict]] = {}
         self._streams: list[queue.Queue] = []
@@ -85,24 +89,31 @@ class FakeDirector:
                     return
                 path = self.path.split("?", 1)[0]
                 if path.rstrip("/").endswith("/events"):
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.end_headers()
-                    self.wfile.write(b"retry: 2000\n\nevent: hello\ndata: {\"revision\": 1}\n\n")
-                    self.wfile.flush()
+                    def send_frame(frame):
+                        if director.chunked:
+                            frame = b"%x\r\n%s\r\n" % (len(frame), frame)
+                        self.wfile.write(frame)
+                        self.wfile.flush()
+
                     q: queue.Queue = queue.Queue()
                     with director._lock:
+                        director.stream_requests += 1
                         director._streams.append(q)
                     try:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        if director.chunked:
+                            self.send_header("Transfer-Encoding", "chunked")
+                        self.end_headers()
+                        send_frame(b"retry: 2000\n\nevent: hello\ndata: {\"revision\": 1}\n\n")
                         while True:
                             try:
-                                frame = q.get(timeout=0.5)
+                                frame = q.get(timeout=director.ping_s)
                             except queue.Empty:
-                                continue
+                                frame = b": ping\n\n"
                             if frame is None:
                                 return
-                            self.wfile.write(frame)
-                            self.wfile.flush()
+                            send_frame(frame)
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         return
                     finally:
@@ -156,6 +167,8 @@ class FakeDirector:
                     self.wfile.write(body)
                     return
                 if "/jobs/" in path:
+                    with director._lock:
+                        director.job_reads += 1
                     job_id = path.rsplit("/", 1)[-1]
                     job = director.jobs.get(job_id, {"job_id": job_id, "state": "missing"})
                     body = json.dumps({"job": job}).encode("utf-8")
@@ -212,6 +225,9 @@ class FakeDirector:
             {"kind": "job", "id": job_id, "revision": 2, "record": job}
         ).encode("utf-8")
         frame = b"id: 2\nevent: change\ndata: " + payload + b"\n\n"
+        self.emit(frame)
+
+    def emit(self, frame: bytes) -> None:
         with self._lock:
             for q in list(self._streams):
                 q.put(frame)

@@ -321,8 +321,9 @@ class Waiting extends DirectorScreen
                 : $refused->explain();
 
             return;
-        } catch (DirectorUnavailable) {
-            $this->problem = 'The Director could not be reached, so the decision may not have arrived. Deciding again is safe.';
+        } catch (DirectorUnavailable $failure) {
+            $this->lost('decide:'.$id.':'.$decision, $failure);
+            $this->problem = $this->sayLost($failure, 'the decision may not have arrived', 'Deciding again is safe.', fn () => $this->refresh(), fresh: true);
 
             return;
         }

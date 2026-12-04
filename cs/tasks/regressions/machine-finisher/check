@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
@@ -16,7 +17,9 @@ from native_runtime import stage_native_runtime
 from scratch import scratch_dir
 from receipt_schema import matches_schema
 from cli_execution import reserve
-from _lanes import lane_owner
+from _lanes import LANE_UNAVAILABLE_MAX_AGE_S, lane_owner
+from _node_control import cancel
+from _run_record import terminal
 
 SCHEMA = json.loads((CS / "ops/execution-receipt.schema.json").read_text())
 def executable(path, text):
@@ -31,7 +34,8 @@ def load(path):
 with scratch_dir(prefix="cli-machine-finisher-") as tmp:
     root = Path(tmp).resolve()
     code, state, home, bins = (root / name for name in ("code", "state", "home", "bin"))
-    ops, repo = code / "ops/bin", root / "main"
+    volume = root / "volume"
+    ops, repo = code / "ops/bin", volume / "main"
     for directory in (ops, state, home, bins, repo, code / "grants", code / "config"):
         directory.mkdir(parents=True)
     for path in (CS / "ops/bin").glob("_*.py"):
@@ -89,8 +93,112 @@ sys.exit(_executor.main())
         assert done.returncode == 0, done.stderr
         return done.stdout.strip()
 
+    def execute(order, *, uses_lane):
+        path, child_env = reserve(code, env, order)
+        # Keep execution separate from recovery finishing.
+        lease = lane_owner(repo, "fixture-lane") if uses_lane else nullcontext()
+        with patch.dict(os.environ, env, clear=True), lease as binding:
+            if binding:
+                order = {**order, "_cs_lane_binding": binding}
+            with subprocess.Popen(
+                [sys.executable, str(ops / "launch.py"), "--gateway-owned", "--execution-only"],
+                env=child_env, cwd=code, stdin=subprocess.PIPE, text=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
+            ) as child:
+                child.stdin.write(json.dumps(order) + "\n")
+                child.stdin.flush()
+                assert child.wait(timeout=60) == 0, (order["task"], child.returncode, child.stderr.read())
+        return path, load(path / "execution-receipt.json")
+
+    def prepare_harness(path, receipt):
+        # Tick hands finalize-run an existing harness terminal.
+        harness_run = path.with_name(path.name + "-harness")
+        harness_run.mkdir()
+        shutil.copytree(path / "stimulus", harness_run / "stimulus")
+        row = {**receipt["row"], "verdict": "pass", "stop": "done",
+               "transcript": "ledger/runs/" + harness_run.name}
+        terminal(harness_run, receipt["workspace"], row, harness_run.name, receipt["spec_id"],
+                 receipt["task_ref"], receipt["started"], receipt["finish"]["check_window"])
+        term_path = harness_run / "terminal.json"
+        term_path.write_text(json.dumps({**load(term_path), "adapter": "runner",
+                                         "harness_lane": receipt["finish"]["lane"]}))
+        return harness_run
+
+    def finalize_harness(path, receipt, *, unmount=False):
+        harness_run = prepare_harness(path, receipt)
+        if unmount:
+            assert_pending_on_unmount([str(ops / "finalize-run")], {"run_dir": str(harness_run)}, harness_run)
+        harness = run([str(ops / "finalize-run")], {"run_dir": str(harness_run)})
+        assert harness.returncode == 0, (harness.stdout, harness.stderr)
+        return harness_run, json.loads(harness.stdout)
+
+    def assert_pending_on_unmount(command, request, run_dir):
+        unmounted = volume.rename(root / "unmounted")
+        log = run_dir / "lane-unavailable.log"
+        try:
+            for attempt in range(2):
+                pending = run(command, request)
+                assert pending.returncode == 3, (pending.stdout, pending.stderr)
+                result = json.loads(pending.stdout)
+                assert result["state"] == "pending" and "repository unavailable" in result["reason"], result
+                assert log.read_text().splitlines() == [result["reason"]]
+                if attempt == 0:
+                    log_stat = log.stat()
+                else:
+                    assert log.stat().st_mtime_ns == log_stat.st_mtime_ns
+                assert not any((run_dir / name).exists() for name in ("check.json", "finalized.json", "evidence"))
+                assert not (state / "ledger.jsonl").exists()
+        finally:
+            unmounted.rename(volume)
+
+    def assert_unavailable_exit(case, finish, request, path, receipt):
+        harness_run = prepare_harness(path, receipt)
+        (harness_run / ".dispatch-job").write_text(receipt["job_id"])
+        commands = ((finish, request, path, 1, "finalize"),
+                    ([str(ops / "finalize-run")], {"run_dir": str(harness_run)}, harness_run, 0, "state"))
+        for command, payload, run_dir, _, _ in commands:
+            assert_pending_on_unmount(command, payload, run_dir)
+
+        unmounted = volume.rename(root / "unmounted")
+        repos_file = Path(env["CS_REPOS_FILE"])
+        original = repos_file.read_text()
+        stop, reason = ("workspace", "workspace_missing")
+        try:
+            if case == "repo-removed":
+                repos_file.write_text("{}")
+            elif case == "repo-relocated":
+                repos_file.write_text(json.dumps({"demo": str(root / "new-main")}))
+            elif case == "unavailable-expired":
+                first = time.time() - LANE_UNAVAILABLE_MAX_AGE_S - 1
+                for _, _, run_dir, _, _ in commands:
+                    os.utime(run_dir / "lane-unavailable.log", (first, first))
+            elif case == "unavailable-cancelled":
+                with patch.dict(os.environ, env, clear=True):
+                    assert cancel(state, receipt["job_id"], "fixture-control")[:2] == ("applied", "stopped")
+                stop, reason = ("cancelled", "director_cancel")
+
+            for command, payload, run_dir, expected, status_key in commands:
+                for _ in range(2):
+                    final = run(command, payload)
+                    assert final.returncode == expected, (case, final.stdout, final.stderr)
+                    assert json.loads(final.stdout)[status_key] == "finalized", final.stdout
+                assert load(run_dir / "check.json")["skipped"]
+                if stop == "cancelled":
+                    term = load(run_dir / "terminal.json")
+                    assert (term["terminal_state"], term["cancel_reason"]) == (stop, reason), term
+                assert not (run_dir / "ready_for_inspection").exists()
+                assert (state / "outbox" / (run_dir.name + ".json")).is_file()
+            rows = [json.loads(line) for line in (state / "ledger.jsonl").read_text().splitlines()]
+            assert len(rows) == 2, rows
+            assert all((row["verdict"], row["stop"], row["reason"]) == ("void", stop, reason) for row in rows), rows
+        finally:
+            repos_file.write_text(original)
+            unmounted.rename(volume)
+
     git_run("init", "-q", "-b", "main")
-    git_run("commit", "--allow-empty", "-qm", "base")
+    (repo / ".tracked").write_text("base")
+    git_run("add", ".tracked")
+    git_run("commit", "-qm", "base")
 
     base = git_run("rev-parse", "HEAD")
     cases = (
@@ -99,8 +207,18 @@ sys.exit(_executor.main())
         ("skip", 0, "preflight_skip"), ("lane", 0, "done"), ("grant", 1, "grant_paths"),
         ("hosted", 0, "done"), ("idle", 1, "no_changes"), ("idle-reader", 0, "done"), ("committed", 0, "done"),
     )
-    lane_cases = ("lane", "grant", "idle", "idle-reader", "committed")
-    writers = {"lane": "coder", "idle": "coder", "committed": "coder", "idle-reader": "reviewer",
+    rejected_readers = ("reader-edit", "reader-timeout", "reader-missing", "reader-tampered")
+    cases += tuple((case, 1, stop) for case, stop in zip(
+        rejected_readers, ("check", "check_timeout", "check_error", "publish_evidence")))
+    lost_lanes = {"removed-lane": "workspace_missing", "replaced-lane": "lane_superseded",
+                  "reused-lane": "lane_superseded"}
+    cases = tuple((case, 1, "workspace") for case in lost_lanes) + cases
+    cases += (("unmounted-lane", 0, "done"), ("harness-lane", 0, "done"))
+    unavailable_exits = ("repo-removed", "repo-relocated", "unavailable-expired", "unavailable-cancelled")
+    cases += tuple((case, 1, None) for case in unavailable_exits)
+    lane_cases = (*lost_lanes, "lane", "unmounted-lane", "harness-lane", "grant", "idle", "idle-reader",
+                  "committed", *rejected_readers, *unavailable_exits)
+    writers = {"lane": "coder", "unmounted-lane": "coder", "idle": "coder", "committed": "coder", "idle-reader": "reviewer",
                "read-only": "researcher"}
     if sys.platform == "darwin":
         cases += (("read-only", 0, "done"), ("planning", 0, "done"))
@@ -119,6 +237,8 @@ esac
                     "'Blocked: the repository is read-only.' 'No files changed.'\n"
         if case == "committed":
             agent = cli_script + "git add candidate.txt && git commit -qm agent\n"
+        if case == "reader-edit":
+            agent = "#!/bin/sh\nprintf changed > .tracked\necho fixture reply\n"
         executable(fake, agent + ("exit 7\n" if case == "native" else ""))
         task = code / "tasks" / ("turn" if case == "hosted" else case)
         task.mkdir(parents=True)
@@ -134,8 +254,14 @@ exit %d
         spec = "id: fixture\nmodel: fixture\ntrials: 1\n"
         if case in lane_cases:
             spec += "repo: demo\nlane: fixture-lane\n"
+        if case == "idle-reader":
+            worktree = volume / "fixture-lane"
+            git_run("worktree", "add", "-q", str(worktree), "lane/fixture-lane")
+            (worktree / "pre-existing.txt").write_text("owner's file")
         if case in writers:
             order["agent"] = writers[case]
+        if case in rejected_readers:
+            order["writes"] = False
         if case in ("read-only", "planning"):
             spec += "repo: demo\nrepo_read_only: true\n"
         if case == "planning":
@@ -143,7 +269,7 @@ exit %d
             spec += "planning_lane: planning-fixture\n"
         if case in ("fail", "expired"):
             spec += "check_window: 30\n"
-        if case == "expired":
+        if case in ("expired", "reader-timeout"):
             spec += "budget: {seconds: 60}\n"
         if case == "hosted":
             spec = spec.replace("id: fixture", "id: hosted-lead")
@@ -157,21 +283,10 @@ exit %d
             order["grant"] = "fixture"
         (code / "spec.yaml").write_text(spec)
         order["spec"] = "spec.yaml"
-        cmd = [sys.executable, str(ops / "launch.py")]
-
-        path, child_env = reserve(code, env, order)
-        # This fixture deliberately separates execution from recovery finishing.
-        lease = lane_owner(repo, "fixture-lane") if case in lane_cases else nullcontext()
-        with patch.dict(os.environ, env, clear=True), lease as binding:
-            if binding:
-                order["_cs_lane_binding"] = binding
-            with subprocess.Popen([*cmd, "--gateway-owned", "--execution-only"], env=child_env, cwd=code,
-                                  stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                  text=True, start_new_session=True) as child:
-                child.stdin.write(json.dumps(order) + "\n")
-                child.stdin.flush()
-                assert child.wait(timeout=60) == 0, child.stderr.read()
-        receipt = load(path / "execution-receipt.json")
+        path, receipt = execute(order, uses_lane=case in lane_cases)
+        if case == "reader-edit":
+            with (Path(receipt["workspace"]) / "huge").open("wb") as stream:
+                stream.truncate(1 << 34)
         if case == "read-only":
             assert len(list(path.glob("read-only-*/repo"))) == 1
         if case == "planning":
@@ -179,7 +294,7 @@ exit %d
             assert (snapshot / "candidate.txt").read_text() == "candidate"
         matches_schema(SCHEMA, receipt)
         assert receipt["finish"]["check_window"] == (30 if case in ("fail", "expired") else 600)
-        if case == "expired":
+        if case in ("expired", "reader-timeout"):
             assert receipt["finish"]["deadline"] == receipt["started"] + 60
             # Simulate recovery after the budget expired. Finishing must still publish a row.
             receipt["finish"]["deadline"] = receipt["started"]
@@ -187,6 +302,10 @@ exit %d
         path = state / "runs" / receipt["run_id"]
         assert not any((path / file).exists() for file in ("check.json", "terminal.json", "evidence"))
         assert not (state / "ledger.jsonl").exists()
+        if case == "reader-missing":
+            (path / "read-only-baseline.json").unlink()
+        if case == "reader-tampered":
+            (path / "read-only-baseline.json").write_text("{}")
         request = {"run_dir": str(path), "receipt": receipt}
         finish = [str(ops / "machine-finish")]
         for malformed in (None, {**receipt, "version": 2}):
@@ -211,11 +330,82 @@ exit %d
             assert interrupted.returncode == 3, (interrupted.stdout, interrupted.stderr)
             assert len(list((state / "outbox").glob("*.json"))) == 1
             assert not (path / "finalized.json").exists()
+        if case == "reader-tampered":
+            # Force the initial publish and the finalizer's first retry to fail.
+            publisher = ops / "publish-evidence"
+            original = publisher.read_text()
+            executable(publisher, "#!/bin/sh\nexit 1\n")
+            pending = run(finish, request)
+            assert pending.returncode == 3, (pending.stdout, pending.stderr)
+            assert not (path / "evidence/manifest.json").exists()
+            executable(publisher, original)
+        if case == "harness-lane":
+            harness_run, harness = finalize_harness(path, receipt, unmount=True)
+            assert harness["verdict"] == "pass", harness
+            row = load(state / "ledger.jsonl")
+            assert row["verdict"] == "pass" and row["stop"] == "done", row
+            assert not load(harness_run / "check.json")["skipped"]
+            git_run("worktree", "remove", "--force", receipt["workspace"])
+            git_run("branch", "-f", "lane/fixture-lane", base)
+            shutil.rmtree(state)
+            state.mkdir()
+            continue
+        if case == "reused-lane":
+            _, second = execute(order, uses_lane=True)
+            first_lane, second_lane = receipt["finish"]["lane"], second["finish"]["lane"]
+            assert second["workspace"] == receipt["workspace"]
+            assert second_lane["worktree_identity"] == first_lane["worktree_identity"]
+            assert second_lane["reservation"] != first_lane["reservation"]
+            assert not second_lane["created"]
+        elif case in lost_lanes:
+            git_run("worktree", "remove", "--force", receipt["workspace"])
+            if case == "replaced-lane":
+                from _lanes import ensure_lane, repo_config
+
+                with patch.dict(os.environ, env, clear=True), lane_owner(repo, "fixture-lane"):
+                    replacement = ensure_lane(repo_config("demo"), "fixture-lane")
+                assert replacement["base"] == receipt["finish"]["lane"]["base"]
+                (Path(replacement["path"]) / "replacement.txt").write_text("new reservation")
+        if case == "unmounted-lane":
+            assert_pending_on_unmount(finish, request, path)
+            assert not (path / "terminal.json").exists()
+        if case in unavailable_exits:
+            assert_unavailable_exit(case, finish, request, path, receipt)
+            git_run("worktree", "remove", "--force", receipt["workspace"])
+            shutil.rmtree(state)
+            state.mkdir()
+            continue
         final = run(finish, request)
         assert final.returncode == expected, (case, final.stdout, final.stderr)
         row = load(state / "ledger.jsonl")
         assert load(path / "finalized.json")["verdict"] == row["verdict"]
         assert row["stop"] == expected_stop, (case, row)
+        if case in lost_lanes:
+            assert row["verdict"] == "void" and row["reason"] == lost_lanes[case], row
+            assert load(path / "check.json")["skipped"]
+            assert not (path / "ready_for_inspection").exists()
+            again = run(finish, request)
+            assert again.returncode == expected and again.stdout == final.stdout, again.stdout
+            assert len((state / "ledger.jsonl").read_text().splitlines()) == 1
+            envelope, = (state / "outbox").glob("*.json")
+            assert load(envelope)["run_id"] == path.name
+
+            harness_run, harness = finalize_harness(path, receipt)
+            assert harness["verdict"] == "void", harness
+            assert load(harness_run / "check.json")["skipped"]
+            harness_row = json.loads((state / "ledger.jsonl").read_text().splitlines()[-1])
+            assert harness_row["reason"] == lost_lanes[case] and harness_row["verdict"] == "void", harness_row
+            assert harness_row["stop"] == "workspace", harness_row
+            assert (state / "outbox" / (harness_run.name + ".json")).is_file()
+            assert not (harness_run / "ready_for_inspection").exists()
+            if case == "replaced-lane":
+                assert (Path(replacement["path"]) / "replacement.txt").read_text() == "new reservation"
+                git_run("worktree", "remove", "--force", replacement["path"])
+            if case == "reused-lane":
+                git_run("worktree", "remove", "--force", receipt["workspace"])
+            shutil.rmtree(state)
+            state.mkdir()
+            continue
         if case == "grant":
             assert "candidate.txt" in row["note"], row
         if case == "idle":
@@ -223,18 +413,36 @@ exit %d
             assert row["reason"] == ("agent's last message: looked around / Blocked: the repository is read-only. "
                                      "/ No files changed."), row
             assert load(path / "terminal.json")["verdict"] == "fail"
-        if case in ("idle-reader", "committed"):
+        if case in ("lane", "unmounted-lane", "idle-reader", "committed"):
             assert row["verdict"] == "pass", row
         if case in ("read-only", "planning"):
             assert not list(path.glob("read-only-*"))
             assert "branch" not in row
         check = load(path / "check.json")
+        if case in ("idle-reader", "reader-edit"):
+            assert (Path(receipt["workspace"]) / ".git").is_file()
+        if case == "reader-edit":
+            assert all(name in check["output"] for name in (".tracked", "huge")), check
+            assert "fixture check" not in check["output"], check
+        if case == "idle-reader":
+            assert git_run("rev-parse", "lane/fixture-lane") == base
+            assert (worktree / "pre-existing.txt").read_text() == "owner's file"
         assert check["window"] == receipt["finish"]["check_window"], (case, check)
         assert check["skipped"] == (case == "refused"), (case, check)
         if case == "expired":
             assert check["exit_code"] == -1 and "fixture check" not in check["output"], check
         evidence = load(path / "evidence/manifest.json")
         assert evidence["stimulus_sha"] == receipt["stimulus"]["sha256"], evidence
+        if case in rejected_readers:
+            raw_check = load(path / "execution-check.json")
+            assert raw_check["read_only_failure"] and "fixture check" not in check["output"], raw_check
+            assert evidence["capture_state"] == "incomplete" and evidence["files"] == [], evidence
+            assert evidence["incomplete_reasons"] == [
+                "candidate omitted because the read-only lane comparison did not pass"], evidence
+            assert not evidence["diff"]["available"] and not evidence["candidate_tree"], evidence
+            assert (path / "evidence" / evidence["diff"]["path"]).read_bytes() == b""
+            assert "candidate_archive" not in evidence and not (path / "evidence/candidate.tar.gz").exists()
+            assert not (path / "ready_for_inspection").exists()
         again = run(finish, request)
         assert again.returncode == expected and json.loads(again.stdout) == json.loads(final.stdout), (case, again.stdout, again.stderr)
         assert len((state / "ledger.jsonl").read_text().splitlines()) == 1
@@ -254,7 +462,7 @@ exit %d
         shutil.rmtree(state)
         state.mkdir()
         if case in lane_cases:
-            git_run("worktree", "remove", "--force", str(root / "fixture-lane"))
+            git_run("worktree", "remove", "--force", receipt["workspace"])
             git_run("branch", "-f", "lane/fixture-lane", base)
 
 print("check: CLI receipt schema, execution-only boundary, and idempotent machine finishing")

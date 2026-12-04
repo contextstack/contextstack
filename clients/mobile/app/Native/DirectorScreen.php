@@ -162,6 +162,64 @@ abstract class DirectorScreen extends NativeComponent
         unset($this->actionKeys[$action]);
     }
 
+    /**
+     * A write whose answer was lost, where the action does not name one request: the same press can mean another one
+     * later (archive, unarchive, archive), and a kept key would replay the first. So a 5xx does not keep it.
+     */
+    protected function lost(string $action, DirectorUnavailable $failure): void
+    {
+        if ($failure->status !== null) {
+            $this->answered($action);
+        }
+    }
+
+    /**
+     * What to say of a write whose answer was lost. When nothing came back, the Director could not be reached. When a
+     * 5xx did, its own words show, and what is on screen is read again ($reread): a later press that is another request
+     * ($fresh) is only advised against what was really read.
+     */
+    protected function sayLost(DirectorUnavailable $failure, string $mayNot, string $again = '', ?Closure $reread = null, bool $fresh = false): string
+    {
+        if ($failure->status === null) {
+            return trim('The Director could not be reached, so '.$mayNot.'. '.$again);
+        }
+        $read = $reread !== null && $this->reread($reread);
+        if ($this->signedOut) {
+            return $this->problem;
+        }
+        if ($fresh) {
+            $again = $read
+                ? 'This screen shows what the Director has now: check it before trying again, because someone may have changed it.'
+                : 'What the Director has now could not be read: check it before trying again, because someone may have changed it.';
+        }
+
+        if ($reread !== null && ! $read && ! $fresh) {
+            $again = trim($again.' This screen may be out of date: it could not be read again.');
+        }
+
+        return trim($failure->getMessage().' '.ucfirst(str_replace('may not have', 'may or may not have', $mayNot)).'. '.$again);
+    }
+
+    /** A pairing code whose answer was lost: asking again makes another one. */
+    protected function pairingLost(DirectorUnavailable $failure): string
+    {
+        return ($failure->status === null ? '' : $failure->getMessage().' ').DirectorClient::PairingLost;
+    }
+
+    /** Reads that failed on this screen: each one counts, whatever a later read then makes of `problem`. */
+    protected int $failedReads = 0;
+
+    /**
+     * Whether everything $read read came back.
+     */
+    protected function reread(Closure $read): bool
+    {
+        $before = $this->failedReads;
+        $read();
+
+        return $this->failedReads === $before;
+    }
+
     protected function director(): DirectorClient
     {
         return app(DirectorClient::class);
@@ -354,6 +412,8 @@ abstract class DirectorScreen extends NativeComponent
             Log::warning('The Director could not be reached.', ['error' => $unavailable->getMessage()]);
             $this->problem = 'The Director could not be reached. Check that Tailscale is on, then pull to refresh.';
         }
+
+        $this->failedReads++;
 
         return null;
     }

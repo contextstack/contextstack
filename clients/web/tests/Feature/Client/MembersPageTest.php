@@ -335,3 +335,36 @@ it('sends nothing when a role change asks for a role the member row does not lis
 
     Http::assertNotSent(fn (Request $request) => $request->method() === 'PATCH');
 });
+
+it('sends people to the open invites after a lost answer, instead of inviting again', function (string $how) {
+    meOnDirector(meAs('owner'));
+    advertisedUrlOnDirector('https://director.example.ts.net');
+    $posted = false;
+    Http::fake([
+        director('members') => Http::response(['members' => teamMembers()]),
+        director('invites') => function (Request $request) use (&$posted, $how) {
+            if ($request->method() === 'POST') {
+                $posted = true;
+
+                return $how === 'a 502' ? Http::response('Bad Gateway', 502) : Http::failedConnection()($request);
+            }
+
+            return Http::response(['invites' => $posted ? [['id' => 'inv_new', 'member_id' => 'mem_kim', 'role' => 'viewer', 'status' => 'pending', 'expires_at' => '2026-11-28T10:00:00Z', 'actions' => ['revoke' => true]]] : []]);
+        },
+    ]);
+
+    Livewire::test('pages::client.members')->set('inviteName', 'Pat')->set('inviteRole', 'viewer')->call('invite')
+        ->assertSee('may have been created without reaching you')->assertSeeHtml('data-test="invite-row"');
+})->with(['a 502', 'no answer']);
+
+it('does not say so when the Director refused the invite', function () {
+    meOnDirector(meAs('owner'));
+    advertisedUrlOnDirector('https://director.example.ts.net');
+    Http::fake([
+        director('members') => Http::response(['members' => teamMembers()]),
+        director('invites') => fn (Request $request) => $request->method() === 'POST' ? Http::response(['error' => 'x', 'code' => 'forbidden', 'detail' => 'no'], 403) : Http::response(['invites' => []]),
+    ]);
+
+    Livewire::test('pages::client.members')->set('inviteName', 'Pat')->set('inviteRole', 'viewer')->call('invite')
+        ->assertDontSee('may have been created');
+});

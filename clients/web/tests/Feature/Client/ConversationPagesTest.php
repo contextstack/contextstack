@@ -1,9 +1,12 @@
 <?php
 
+use App\Client\Connection;
+use App\Client\ConnectionStore;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
+use Livewire\Features\SupportTesting\Testable;
 use Livewire\Livewire;
 
 beforeEach(fn () => connectClientWeb());
@@ -867,10 +870,10 @@ it('says so when the message does not reach the new conversation after a model s
         ->set('retryModel.trn_1', 'codex')
         ->call('retryTurnWithModel', 'trn_1')
         ->assertSet('notice', '')
-        ->assertSee('your message did not reach it')
+        ->assertSee('the Director refused your message')
         ->assertSeeHtml('href="'.route('conversations.show', 'con_2').'"');
 
-    expect($page->get('continuedIn')['trn_1']['conversation_id'])->toBe('con_2');
+    expect($page->get('continuedIn')['trn_1'][0]['conversation_id'])->toBe('con_2');
 });
 
 it('shows on the new conversation why its first message did not get through', function () {
@@ -901,7 +904,7 @@ it('carries a refused first message to the new conversation\'s page instead of d
         ->call('submit')
         ->assertRedirect(route('conversations.show', 'con_1'));
 
-    expect(session('conversation-problem'))->toContain('your first message did not reach it');
+    expect(session('conversation-problem'))->toContain('the Director refused your first message');
 });
 
 it('archives with a key: the composer gives way to an Unarchive banner, and unarchiving brings it back', function () {
@@ -1114,4 +1117,271 @@ it('does not poll a conversation with nothing in progress', function () {
     fakeThread(conversationRecord(['turns' => 1]), [turnRecord()]);
 
     Livewire::test('pages::client.conversation', ['conversation' => 'con_1'])->assertDontSeeHtml('wire:poll.10s="refetch"');
+});
+
+function fakeNewConversation(mixed $turns): void
+{
+    Http::fake([
+        director('nodes') => Http::response(['nodes' => [['name' => 'laptop', 'revoked_at' => null]]]),
+        director('models') => Http::response(modelsCatalog()),
+        director('intents*') => Http::response(['intents' => [], 'jobs' => []]),
+        director('projects') => Http::response(['projects' => []]),
+        director('objects/*') => Http::response(['stored' => true]),
+        director('conversations') => Http::response(['conversation' => conversationRecord()], 201),
+        director('conversations/con_1/turns') => $turns,
+    ]);
+    fakeDirectorBackground();
+}
+
+function turnsSentTo(string $id): array
+{
+    return array_values(collect(Http::recorded(fn (Request $request) => $request->url() === director('conversations/'.$id.'/turns') && $request->method() === 'POST'))
+        ->map(fn (array $pair): array => [$pair[0]->body(), $pair[0]->header('Idempotency-Key')])->all());
+}
+
+it('asks before sending a new conversation written under an earlier pairing', function () {
+    fakeNewConversation(Http::sequence()->push('Bad Gateway', 502)->push(['turn' => turnRecord()], 200));
+    $page = Livewire::test('pages::client.conversation-create')->set('kind', 'chat')->set('message', 'mine')->call('submit');
+    $first = turnsSentTo('con_1');
+
+    app(ConnectionStore::class)->saveDevice('http://director.test', 'csd_other', 'cred_other', 'mac', 'inst_fixture');
+    $page->call('submit')->assertSee('paired again')->assertSet('message', 'mine')->assertNoRedirect();
+    expect(turnsSentTo('con_1'))->toBe($first)
+        ->and(Http::recorded(fn (Request $request) => $request->method() === 'POST' && $request->header('Authorization') === ['Bearer csd_other']))->toHaveCount(0);
+
+    $page->call('submit');
+    expect(turnsSentTo('con_1')[1][1])->not->toBe($first[0][1]);
+});
+
+it('asks before sending a message written under an earlier pairing', function () {
+    fakeThread(conversationRecord(), [], [], [director('conversations/con_1/turns') => Http::sequence()->push('Bad Gateway', 502)->push(['turn' => turnRecord()], 200)]);
+    $page = Livewire::test('pages::client.conversation', ['conversation' => 'con_1'])->set('message', 'mine')->call('post');
+    $first = turnsSentTo('con_1');
+
+    app(ConnectionStore::class)->saveDevice('http://director.test', 'csd_other', 'cred_other', 'mac', 'inst_fixture');
+    $page->call('post')->assertSee('paired again')->assertSet('message', 'mine');
+    expect(turnsSentTo('con_1'))->toBe($first);
+
+    $page->call('post')->assertSet('message', '');
+    $sent = turnsSentTo('con_1');
+    expect($sent)->toHaveCount(2)->and($sent[1][1])->not->toBe($sent[0][1]);
+});
+
+function pairsAnewAfter(int $reads, bool $back = false): void
+{
+    $first = app(ConnectionStore::class)->resolve();
+    $second = new Connection($first->url, 'csd_second', Connection::Device, 'cred_second', 'mac', 'inst_fixture');
+    $store = Mockery::mock(app(ConnectionStore::class))->makePartial();
+    $left = $reads;
+    $store->shouldReceive('resolve')->andReturnUsing(function () use (&$left, $first, $second, $back): Connection {
+        $left--;
+
+        // $back: for one reading only, and then as before.
+        return $left >= 0 || ($back && $left < -1) ? $first : $second;
+    });
+    app()->instance(ConnectionStore::class, $store);
+}
+
+function sentAsSecond(): int
+{
+    return count(Http::recorded(fn (Request $request) => $request->method() === 'POST' && $request->header('Authorization') === ['Bearer csd_second']));
+}
+
+it('never sends a message as a pairing made while it was being sent', function (int $reads, bool $back) {
+    fakeThread(conversationRecord(), [], [], [director('conversations/con_1/turns') => Http::response(['turn' => turnRecord()], 200)]);
+    $page = Livewire::test('pages::client.conversation', ['conversation' => 'con_1'])->set('message', 'mine');
+
+    pairsAnewAfter($reads, $back);
+    $page->call('post');
+    expect(sentAsSecond())->toBe(0);
+})->with(range(0, 8))->with(['for good' => [false], 'for a moment' => [true]]);
+
+it('never starts a conversation as a pairing made while it was being started', function (int $reads, bool $back) {
+    fakeNewConversation(Http::sequence()->push('Bad Gateway', 502)->whenEmpty(Http::response(['turn' => turnRecord()], 200)));
+    $page = Livewire::test('pages::client.conversation-create')->set('kind', 'chat')->set('message', 'mine');
+
+    pairsAnewAfter($reads, $back);
+    $page->call('submit');
+    expect(sentAsSecond())->toBe(0);
+})->with(range(0, 8))->with(['for good' => [false], 'for a moment' => [true]]);
+
+it('keeps the page when a first message\'s answer was lost, and sends only that message again, as the same request', function (string $how) {
+    $turns = Http::sequence();
+    $how === 'a 502' ? $turns->push('Bad Gateway', 502) : $turns->pushFailedConnection();
+    fakeNewConversation($turns->push(['turn' => turnRecord()], 200));
+
+    $page = Livewire::test('pages::client.conversation-create')->set('kind', 'chat')->set('message', ' Hello there. ')->call('submit')
+        ->assertNoRedirect()->assertSee('It may have arrived')->assertDontSee('did not reach')->assertDontSee('..')
+        ->assertSet('message', ' Hello there. ')->assertSeeHtml('href="'.route('conversations.show', 'con_1').'"');
+    $page->call('submit')->assertRedirect(route('conversations.show', 'con_1'));
+
+    $sent = turnsSentTo('con_1');
+    expect($sent)->toHaveCount(2)->and($sent[1])->toBe($sent[0])
+        ->and(Http::recorded(fn (Request $request) => $request->url() === director('conversations') && $request->method() === 'POST'))->toHaveCount(1)
+        ->and(json_encode(session()->all()))->not->toContain('Hello there');
+})->with(['a 502', 'no answer']);
+
+it('sends a changed first message as another request', function () {
+    fakeNewConversation(Http::sequence()->push('Bad Gateway', 502)->push(['turn' => turnRecord()], 200));
+
+    Livewire::test('pages::client.conversation-create')->set('kind', 'chat')->set('message', 'one')->call('submit')->set('message', 'two')->call('submit');
+
+    $sent = turnsSentTo('con_1');
+    expect($sent)->toHaveCount(2)->and($sent[1][0])->toBe('{"message":"two"}')->and($sent[1][1])->not->toBe($sent[0][1]);
+});
+
+it('sends a first message A again under its own key after B, and never a third request', function () {
+    fakeNewConversation(Http::sequence()->push('Bad Gateway', 502)->push('Bad Gateway', 502)->push(['turn' => turnRecord()], 200));
+
+    Livewire::test('pages::client.conversation-create')->set('kind', 'chat')->set('message', 'A')->call('submit')
+        ->set('message', 'B')->call('submit')->set('message', 'A')->call('submit');
+
+    $sent = turnsSentTo('con_1');
+    expect(array_column($sent, 0))->toBe(['{"message":"A"}', '{"message":"B"}', '{"message":"A"}'])
+        ->and($sent[2])->toBe($sent[0])->and($sent[1][1])->not->toBe($sent[0][1]);
+});
+
+it('keeps the form whole for both kinds', function (string $kind) {
+    fakeNewConversation(Http::response([]));
+
+    $html = Livewire::test('pages::client.conversation-create')->set('kind', $kind)->html();
+    $form = substr($html, strpos($html, '<form'), strpos($html, '</form>') - strpos($html, '<form'));
+    expect(preg_match_all('/<div\b/', $form))->toBe(substr_count($form, '</div>'))
+        ->and(strpos($form, 'data-test="start-conversation"'))->toBeGreaterThan(strpos($form, 'data-test="setup-advanced"'));
+})->with(['chat', 'lead']);
+
+it('leaves only the message to send once the conversation has started', function () {
+    fakeNewConversation(Http::sequence()->push('Bad Gateway', 502));
+
+    $page = Livewire::test('pages::client.conversation-create')->set('kind', 'chat')->set('message', 'A')->assertDontSeeHtml('inert')->call('submit');
+    expect(substr_count($page->html(), ' inert '))->toBe(2);
+    $page->assertSee('Send the message again');
+});
+
+/** A failed turn, continued on another model in con_2, whose message's answer is lost. */
+function continuedWithLostAnswer(): Testable
+{
+    $failed = turnRecord(['state' => 'error', 'reply' => null, 'message' => 'Switch models for this.',
+        'failure' => ['code' => 'rate_limit', 'message' => 'Rate limited.', 'model_switch_may_help' => true, 'retryable' => true]]);
+    Http::fake([
+        director('models') => Http::response(modelsCatalog()),
+        director('conversations/con_1/thread') => Http::response(['conversation' => conversationRecord(['model' => 'local-coder']), 'turns' => [$failed], 'summaries' => []]),
+        director('objects/*') => Http::response(['stored' => true]),
+        director('conversations') => Http::sequence()->push(['conversation' => conversationRecord(['conversation_id' => 'con_2', 'model' => 'codex'])], 201)
+            ->push(['conversation' => conversationRecord(['conversation_id' => 'con_3', 'model' => 'local-coder'])], 201),
+        director('conversations/con_2/turns') => Http::sequence()->push('Bad Gateway', 502)->push(['turn' => turnRecord()], 200),
+        director('conversations/con_3/turns') => Http::response(['turn' => turnRecord()], 200),
+    ]);
+    fakeDirectorBackground();
+
+    return Livewire::test('pages::client.conversation', ['conversation' => 'con_1'])->set('retryModel.trn_1', 'codex')->call('retryTurnWithModel', 'trn_1')
+        ->assertSee('It may have arrived')->assertDontSee('did not reach it')->assertSeeHtml('data-test="send-unanswered"');
+}
+
+it('sends a lost message to its new conversation again as the same request', function () {
+    continuedWithLostAnswer()->call('sendUnanswered', 'trn_1', 0)->assertSee('Sent to the new conversation')->assertDontSeeHtml('data-test="send-unanswered"')
+        ->call('sendUnanswered', 'trn_1', 0);
+
+    $sent = turnsSentTo('con_2');
+    expect($sent)->toHaveCount(2)->and($sent[1])->toBe($sent[0]);
+});
+
+it('keeps both links, and the first one\'s Send again, when the turn is continued a second time', function () {
+    $page = continuedWithLostAnswer()->set('retryModel.trn_1', 'local-coder')->call('retryTurnWithModel', 'trn_1')
+        ->assertSeeHtml('href="'.route('conversations.show', 'con_2').'"')->assertSeeHtml('href="'.route('conversations.show', 'con_3').'"');
+    expect(substr_count($page->html(), 'data-test="send-unanswered"'))->toBe(1);
+
+    $page->call('sendUnanswered', 'trn_1', 0);
+    $sent = turnsSentTo('con_2');
+    expect($sent)->toHaveCount(2)->and($sent[1])->toBe($sent[0])->and(turnsSentTo('con_3'))->toHaveCount(1)
+        ->and(Http::recorded(fn (Request $request) => $request->url() === director('conversations') && $request->method() === 'POST'))->toHaveCount(2);
+});
+
+it('starts a continuation A again under its own key after B was lost', function () {
+    $failed = turnRecord(['state' => 'error', 'reply' => null, 'message' => 'Switch models for this.',
+        'failure' => ['code' => 'rate_limit', 'message' => 'Rate limited.', 'model_switch_may_help' => true, 'retryable' => true]]);
+    Http::fake([
+        director('models') => Http::response(modelsCatalog()),
+        director('conversations/con_1/thread') => Http::response(['conversation' => conversationRecord(['model' => 'local-coder']), 'turns' => [$failed], 'summaries' => []]),
+        director('conversations') => Http::response('Bad Gateway', 502),
+    ]);
+    fakeDirectorBackground();
+
+    Livewire::test('pages::client.conversation', ['conversation' => 'con_1'])->set('retryModel.trn_1', 'codex')->call('retryTurnWithModel', 'trn_1')
+        ->set('retryModel.trn_1', 'local-coder')->call('retryTurnWithModel', 'trn_1')->set('retryModel.trn_1', 'codex')->call('retryTurnWithModel', 'trn_1');
+    $keys = collect(Http::recorded(fn (Request $request) => $request->url() === director('conversations') && $request->method() === 'POST'))
+        ->map(fn (array $pair): string => $pair[0]->header('Idempotency-Key')[0])->values()->all();
+    expect($keys)->toHaveCount(3)->and($keys[2])->toBe($keys[0])->and($keys[1])->not->toBe($keys[0]);
+});
+
+it('does not send a lost message again under another pairing', function () {
+    $page = continuedWithLostAnswer();
+    app(ConnectionStore::class)->saveDevice('http://director.test', 'csd_other', 'cred_other', 'mac', 'inst_fixture');
+
+    $page->call('sendUnanswered', 'trn_1', 0)->assertSee('paired again')->call('sendUnanswered', 'trn_1', 0);
+    expect(turnsSentTo('con_2'))->toHaveCount(1);
+});
+
+it('starts a new conversation, and sends nothing to the earlier one, after a re-pair', function () {
+    fakeNewConversation(Http::sequence()->push('Bad Gateway', 502)->push(['turn' => turnRecord()], 200));
+    $page = Livewire::test('pages::client.conversation-create')->set('kind', 'chat')->set('message', 'mine')->call('submit')->assertSee('Send the message again');
+
+    app(ConnectionStore::class)->saveDevice('http://director.test', 'csd_other', 'cred_other', 'mac', 'inst_fixture');
+    $page->call('submit')->assertSee('paired again')->assertSee('Start')->assertDontSeeHtml(' inert ');
+    $page->call('submit');
+    expect(Http::recorded(fn (Request $request) => $request->url() === director('conversations') && $request->method() === 'POST'))->toHaveCount(2)
+        ->and(turnsSentTo('con_1'))->toHaveCount(2);
+});
+
+it('sends a first message again under the same key when the page never got the answer to its first try', function () {
+    fakeNewConversation(Http::sequence()->push(['turn' => turnRecord()], 200)->push(['turn' => turnRecord()], 200));
+    $page = Livewire::test('pages::client.conversation-create')->set('kind', 'chat')->set('message', 'mine');
+
+    // The first Start goes through, but its Livewire response is lost: the browser still holds the page as it was.
+    $lost = clone $page;
+    $page->call('submit');
+    $lost->call('submit');
+    $sent = turnsSentTo('con_1');
+    $starts = collect(Http::recorded(fn (Request $request) => $request->url() === director('conversations') && $request->method() === 'POST'))->map(fn (array $pair) => $pair[0]->header('Idempotency-Key')[0])->values()->all();
+    expect($sent)->toHaveCount(2)->and($sent[1])->toBe($sent[0])->and($starts)->toHaveCount(2)->and($starts[1])->toBe($starts[0]);
+});
+
+it('neither shows nor sends a continuation after a re-pair', function () {
+    $page = continuedWithLostAnswer();
+    app(ConnectionStore::class)->saveDevice('http://director.test', 'csd_other', 'cred_other', 'mac', 'inst_fixture');
+
+    $page->call('$refresh')->assertDontSeeHtml('data-test="continued-conversation"')->call('sendUnanswered', 'trn_1', 0)->assertSee('paired again')
+        ->set('retryModel.trn_1', 'local-coder')->call('retryTurnWithModel', 'trn_1')->assertSee('paired again');
+    expect(Http::recorded(fn (Request $request) => $request->method() === 'POST' && $request->header('Authorization') === ['Bearer csd_other']))->toHaveCount(0);
+});
+
+it('keeps a continued turn\'s message once, however often it is continued', function () {
+    $page = continuedWithLostAnswer()->set('retryModel.trn_1', 'local-coder')->call('retryTurnWithModel', 'trn_1');
+
+    expect($page->get('continuedWith'))->toBe(['trn_1' => 'Switch models for this.'])
+        ->and(json_encode($page->get('continuedIn')))->not->toContain('Switch models');
+});
+
+it('keeps two failed turns\' switches to the same model apart, even after an answer was lost', function () {
+    $failed = fn (string $id, int $seq): array => turnRecord(['turn_id' => $id, 'seq' => $seq, 'state' => 'error', 'reply' => null, 'message' => 'Same words.',
+        'failure' => ['code' => 'rate_limit', 'message' => 'Rate limited.', 'model_switch_may_help' => true, 'retryable' => true]]);
+    Http::fake([
+        director('models') => Http::response(modelsCatalog()),
+        director('conversations/con_1/thread') => Http::response(['conversation' => conversationRecord(['model' => 'local-coder']), 'turns' => [$failed('trn_a', 1), $failed('trn_b', 2)], 'summaries' => []]),
+        director('conversations') => Http::sequence()->push('Bad Gateway', 502)->push(['conversation' => conversationRecord(['conversation_id' => 'con_b', 'model' => 'codex'])], 201)
+            ->push(['conversation' => conversationRecord(['conversation_id' => 'con_a', 'model' => 'codex'])], 201),
+        director('conversations/*/turns') => Http::response(['turn' => turnRecord()], 201),
+    ]);
+    fakeDirectorBackground();
+
+    // A's start is lost; B, with the same model and the same words, is its own start; A again replays A's.
+    Livewire::test('pages::client.conversation', ['conversation' => 'con_1'])
+        ->set('retryModel.trn_a', 'codex')->call('retryTurnWithModel', 'trn_a')
+        ->set('retryModel.trn_b', 'codex')->call('retryTurnWithModel', 'trn_b')
+        ->call('retryTurnWithModel', 'trn_a');
+
+    $keys = fn (string $url): array => collect(Http::recorded(fn (Request $request) => $request->url() === $url && $request->method() === 'POST'))->map(fn (array $pair) => $pair[0]->header('Idempotency-Key')[0])->values()->all();
+    $starts = $keys(director('conversations'));
+    expect($starts)->toHaveCount(3)->and($starts[2])->toBe($starts[0])->and($starts[1])->not->toBe($starts[0])
+        ->and($keys(director('conversations/con_b/turns')))->toHaveCount(1)->and($keys(director('conversations/con_a/turns')))->toHaveCount(1);
 });

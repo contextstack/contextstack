@@ -53,7 +53,7 @@ fn conflict() -> Reply {
 const TARGET: &str = "
     SELECT j.node_id,j.run_id FROM (SELECT * FROM conversations WHERE +org_id = :org_id) c
     JOIN (SELECT * FROM intents WHERE +org_id = :org_id) i ON c.node=i.node
-    JOIN (SELECT * FROM jobs WHERE +org_id = :org_id) j ON j.intent_id=i.intent_id
+    JOIN (SELECT rowid,* FROM jobs WHERE +org_id = :org_id) j ON j.intent_id=i.intent_id
     JOIN (SELECT * FROM runs WHERE +org_id = :org_id) r ON r.run_id=j.run_id AND r.node_id=j.node_id
     WHERE c.conversation_id=?1 AND c.lead=1 AND c.archived_at IS NULL
       AND ((c.project_id IS NOT NULL AND c.project_id=i.project_id)
@@ -69,7 +69,7 @@ const TARGET: &str = "
           AND (other.project_id IS NOT i.project_id OR
                (i.project_id IS NULL AND other.lead_conversation_id IS NOT i.lead_conversation_id
                  AND COALESCE(json_extract(other.meta,'$.agent'),'') NOT IN ('gate','reviewer'))))
-    ORDER BY j.created_at DESC,j.job_id DESC LIMIT 1";
+    ORDER BY j.rowid DESC LIMIT 1";
 
 fn target(
     db: &ScopedConnection,
@@ -126,7 +126,7 @@ pub fn request(state: &State, call: &Call, client: &Client, conversation: &str) 
 // Use the job/run association already supported by action approvals. The node is
 // derived from the job for standalone requests.
 const NODE_LANDS: &str = "
-    FROM (SELECT * FROM action_approvals WHERE +org_id = :org_id) a
+    FROM (SELECT rowid,* FROM action_approvals WHERE +org_id = :org_id) a
     JOIN (SELECT approval_id FROM land_requests WHERE +org_id = :org_id) l
       ON l.approval_id=a.id
     LEFT JOIN (SELECT job_id,node_id FROM jobs WHERE +org_id = :org_id) j ON j.job_id=a.job_id
@@ -149,7 +149,7 @@ fn existing_lane_request(
                    OR (json_extract(request,'$.target_run_id')=?4
                        AND json_extract(outcome,'$.status')='succeeded'))))
           AND NOT COALESCE({LAND_TIMED_OUT},0)
-          ORDER BY created_at DESC,id DESC LIMIT 1"
+          ORDER BY a.rowid DESC LIMIT 1"
         ),
         params![node, repo, lane, run, pending_cutoff, decision_cutoff],
         |r| r.get(0),
@@ -172,7 +172,7 @@ const LATE_OUTCOME_WINDOW_SECONDS: i64 = 1_800;
 const LATEST_JOB_REQUEST: &str =
     "SELECT a.id FROM (SELECT rowid,* FROM action_approvals WHERE +org_id = :org_id) a
      JOIN (SELECT approval_id FROM land_requests WHERE +org_id = :org_id) l ON l.approval_id=a.id
-     WHERE a.job_id=?1 ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1";
+     WHERE a.job_id=?1 ORDER BY a.rowid DESC LIMIT 1";
 
 fn create(
     db: &ScopedConnection,
@@ -602,7 +602,7 @@ fn current_job(
     db.prepare(&format!(
         "SELECT 1 FROM (SELECT j.job_id,j.run_id {JOB_LANES} AND j.node_id=?1
           AND json_extract(i.meta,'$.repo')=?2 AND json_extract(i.meta,'$.lane')=?3
-          ORDER BY j.created_at DESC,j.rowid DESC LIMIT 1) WHERE job_id=?4 AND run_id=?5"
+          ORDER BY j.rowid DESC LIMIT 1) WHERE job_id=?4 AND run_id=?5"
     ))?
     .exists(params![node, repo, lane, job, run])
 }
@@ -658,7 +658,7 @@ fn current_send_back(db: &ScopedConnection, row: &Value) -> rusqlite::Result<boo
          WHERE json_extract(i.meta,'$.repo')=?2 AND json_extract(i.meta,'$.lane')=?3
            AND COALESCE(json_extract(i.meta,'$.repo_read_only'),'false')='false'
            AND COALESCE(json_extract(i.meta,'$.agent'),'') NOT IN ('gate','reviewer')
-         ORDER BY j.created_at DESC,j.rowid DESC LIMIT 1) WHERE job_id=?1",
+         ORDER BY j.rowid DESC LIMIT 1) WHERE job_id=?1",
     )?
     .exists(params![job, text(row, "repo"), text(row, "lane")])
 }

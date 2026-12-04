@@ -120,9 +120,9 @@ class Identity
     public function forget(): void
     {
         $this->asked = [];
-        $key = $this->key();
-        if ($key !== null) {
-            Cache::forget($key);
+        $connection = $this->connection();
+        if ($connection !== null) {
+            Cache::forget(self::key($connection));
         }
     }
 
@@ -131,10 +131,13 @@ class Identity
      */
     private function answer(): array
     {
-        $key = $this->key();
-        if ($key === null) {
+        // One reading: the key and the question are the same connection's, so one paired in between cannot have its
+        // answer kept for another.
+        $connection = $this->connection();
+        if ($connection === null) {
             return ['status' => self::Unavailable, 'me' => []];
         }
+        $key = self::key($connection);
 
         if (isset($this->asked[$key])) {
             return $this->asked[$key];
@@ -146,7 +149,7 @@ class Identity
             return $this->asked[$key] = $kept;
         }
 
-        $answer = $this->fetch();
+        $answer = $this->fetch($connection);
         if ($answer['status'] !== self::Unavailable) {
             Cache::put($key, $answer, self::KEEP);
         }
@@ -157,10 +160,10 @@ class Identity
     /**
      * @return array{status: string, me: array<string, mixed>}
      */
-    private function fetch(): array
+    private function fetch(Connection $connection): array
     {
         try {
-            $me = app(DirectorClient::class)->get('me');
+            $me = (new DirectorClient($connection, (int) config('client.timeout')))->get('me');
         } catch (DirectorRefused $refused) {
             return ['status' => $refused->status === 401 ? self::Unauthenticated : self::Unavailable, 'me' => []];
         } catch (DirectorUnavailable|NotConnected) {
@@ -173,17 +176,20 @@ class Identity
         return ['status' => self::Known, 'me' => $me];
     }
 
-    /**
-     * The cache key for the current connection: its URL and a hash of its credential (the token is never stored).
-     */
-    private function key(): ?string
+    private function connection(): ?Connection
     {
         try {
-            $connection = $this->connections->resolve();
+            return $this->connections->resolve();
         } catch (NotConnected) {
             return null;
         }
+    }
 
+    /**
+     * The cache key for a connection: its URL and a hash of its credential (the token is never stored).
+     */
+    private static function key(Connection $connection): string
+    {
         return 'client-identity:'.hash('sha256', $connection->url."\0".$connection->token);
     }
 }

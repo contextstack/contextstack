@@ -81,3 +81,41 @@ with scratch_dir(prefix="tick-grant-") as raw:
         payload = json.loads(launch.call_args.kwargs["input"])
         assert payload.get("grant") == expected, (job, payload, expected)
 print("check: CLI work order preserves only its exact queued job grant")
+
+
+# Carry Director metadata through materialisation and dispatch into tick's executor stdin.
+import hashlib
+from _node_intake import bundle_sha, ensure_queued, materialise
+from _stuck import agent_profile_writes
+
+with scratch_dir(prefix="tick-writes-") as raw:
+    state = Path(raw)
+    tick.Q = state / "dispatch.jsonl"
+    files, objects = [], {}
+    for name, data in (("spec.yaml", b"model: claude-code-sonnet\n"), ("task/goal.md", b"Review.\n")):
+        digest = hashlib.sha256(data).hexdigest()
+        files.append({"path": name, "sha256": digest, "bytes": len(data), "mode": 0o644})
+        objects["objects/" + digest] = data
+    client = SimpleNamespace(call=lambda method, path: objects[path])
+    agent = "director-only-reviewer"
+    assert agent_profile_writes(tick.CODE_ROOT / "agents", agent) is None
+    for index, writes in enumerate(("false", False, True, "true", None)):
+        job_id = str(index)
+        target = state / "jobs" / job_id
+        materialise({"job_id": job_id, "spec": "spec.yaml", "task": "task", "files": files,
+                     "bundle_sha256": bundle_sha(files), "meta": {"agent": agent, "writes": writes}},
+                    client, target)
+        assert ensure_queued(state, target)
+        launch = Mock(return_value=SimpleNamespace(returncode=0))
+        with patch.object(tick, "run_teed", partial(tick.run_teed, run=launch)):
+            assert tick.one_executor_trial(str(target / "spec.yaml"), "model: claude-code-sonnet",
+                                           str(target / "task"), 1, job_id) == 0
+        payload = json.loads(launch.call_args.kwargs["input"])
+        assert payload["agent"] == agent
+        if writes is True:
+            assert payload["writes"] is True, payload
+        elif writes is False or writes == "false":
+            assert payload["writes"] is False, payload
+        else:
+            assert "writes" not in payload, payload
+print("check: tick forwards boolean write authority for a Director-only profile")

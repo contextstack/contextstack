@@ -85,7 +85,7 @@ new #[Layout('layouts::client')] #[Title('Devices')] class extends Component
 
             return;
         } catch (DirectorUnavailable $unavailable) {
-            $this->problem = $unavailable->getMessage();
+            $this->problem = $unavailable->getMessage().' '.__(DirectorClient::PairingLost);
 
             return;
         }

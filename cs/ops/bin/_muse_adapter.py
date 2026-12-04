@@ -290,7 +290,7 @@ def check_command(check, workspace, real_home, protected=(), extra=(), tmp=None,
 
 
 def run(c):
-    started_wall = time.time()
+    started_wall = c.get("baseline_started") or time.time()
     deadline = started_wall + c["timeout"]
     check_budget = c.get("check_budget")
     check_deadline = started_wall + check_budget if type(check_budget) in (int, float) and check_budget > 0 else None
@@ -405,6 +405,7 @@ def run(c):
             c["grant_paths"], c["CODE_ROOT"] / "policy/sandbox.json", sandbox_extra, protected if verdict is None else (),
             None, (c.get("tmpl") or {}).get("env_drop") or [], memory_cap_mb, c["child_env"],
             execution_id=c["execution_id"], deadline=check_deadline,
+            read_only_baseline=c.get("read_only_baseline"),
         )
         c["send_receipt"](receipt)
 

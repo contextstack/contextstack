@@ -1,12 +1,16 @@
 <?php
 
 use App\Client\Bundle;
+use App\Client\ConnectionTag;
 use App\Client\DirectorClient;
 use App\Client\HarnessCatalog;
 use App\Client\ModelCatalog;
+use App\Livewire\KeepsKeys;
 use App\Client\ProviderLimits;
 use App\Client\Exceptions\DirectorRefused;
 use App\Client\Exceptions\DirectorUnavailable;
+use App\Client\Exceptions\PairedAgain;
+use App\Client\Exceptions\TooManyUnanswered;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Livewire\Attributes\Layout;
@@ -26,6 +30,7 @@ use Livewire\WithFileUploads;
  */
 new #[Layout('layouts::client')] #[Title('New conversation')] class extends Component
 {
+    use KeepsKeys;
     use WithFileUploads;
 
     /** `lead` (an agent that can start work: CLIENT-API.md §11.1a) or `chat` (a model that replies). */
@@ -79,8 +84,16 @@ new #[Layout('layouts::client')] #[Title('New conversation')] class extends Comp
     #[Locked]
     public string $submitKey = '';
 
+    /**
+     * The conversation already started here, when the answer to its first message was lost: Start then sends only that
+     * message, as the same request while it is the same message. It lasts while this page does; nothing is stored.
+     */
     #[Locked]
-    public string $postKey = '';
+    public string $startedId = '';
+
+    /** The connection this page was opened with (ConnectionTag). */
+    #[Locked]
+    public string $openedAs = '';
 
     /** @var list<string> */
     #[Locked]
@@ -127,8 +140,8 @@ new #[Layout('layouts::client')] #[Title('New conversation')] class extends Comp
 
     public function mount(DirectorClient $director): void
     {
+        $this->openedAs = ConnectionTag::now();
         $this->submitKey = DirectorClient::newKey();
-        $this->postKey = DirectorClient::newKey();
         try {
             $nodes = $director->get('nodes');
             $this->nodes = array_values(array_map(fn (array $node): string => (string) $node['name'],
@@ -348,6 +361,23 @@ new #[Layout('layouts::client')] #[Title('New conversation')] class extends Comp
 
     public function submit(DirectorClient $director): void
     {
+        // Everything below sends with this client, so the connection checked is the one used.
+        $tag = ConnectionTag::of($director->connection);
+        if ($this->openedAs !== $tag) {
+            // Paired anew since: what was written stays, and nothing is sent as someone else unasked.
+            $this->openedAs = $tag;
+            $this->submitKey = DirectorClient::newKey();
+            $this->startedId = '';
+            $this->keepKeysForNow();
+            $this->problem = __('This device was paired again since you opened this page. Nothing was sent. Check what you wrote, and press Start again to send it with the new pairing.');
+
+            return;
+        }
+        if ($this->startedId !== '') {
+            $this->openWithFirstMessage($director, $this->startedId);
+
+            return;
+        }
         if ($this->kind === 'lead') {
             $this->submitLead($director);
 
@@ -497,12 +527,20 @@ new #[Layout('layouts::client')] #[Title('New conversation')] class extends Comp
 
         if ($firstMessage !== '') {
             try {
-                $director->write('conversations/'.rawurlencode($conversationId).'/turns', ['message' => $firstMessage], $this->postKey);
-            } catch (DirectorUnavailable|DirectorRefused $failed) {
+                $this->writeKept($director, 'conversations/'.rawurlencode($conversationId).'/turns', ['message' => $firstMessage]);
+            } catch (TooManyUnanswered|PairedAgain $notSent) {
+                $this->problem = $notSent->getMessage();
+
+                return;
+            } catch (DirectorUnavailable $lost) {
+                // This page stays: it holds the message's key, so sending it again here is the same request.
+                $this->startedId = $conversationId;
+                $this->problem = __('The conversation started, but the answer to your first message was lost: :why. It may have arrived: open the conversation and look first. Sending it again here never queues it twice; reloading this page loses that.', ['why' => rtrim($lost->getMessage(), '.')]);
+
+                return;
+            } catch (DirectorRefused $refused) {
                 // This page is left behind: the conversation's page shows this (its mount reads the flash).
-                session()->flash('conversation-problem', __('The conversation started, but your first message did not reach it: :why. Send it again below.', [
-                    'why' => $failed instanceof DirectorRefused ? $failed->explain() : $failed->getMessage(),
-                ]));
+                session()->flash('conversation-problem', __('The conversation started, but the Director refused your first message: :why. Send it again below.', ['why' => $refused->explain()]));
                 $this->redirectRoute('conversations.show', ['conversation' => $conversationId], navigate: true);
 
                 return;
@@ -510,7 +548,6 @@ new #[Layout('layouts::client')] #[Title('New conversation')] class extends Comp
         }
 
         $this->submitKey = DirectorClient::newKey();
-        $this->postKey = DirectorClient::newKey();
         $this->redirectRoute('conversations.show', ['conversation' => $conversationId], navigate: true);
     }
 
@@ -548,7 +585,15 @@ new #[Layout('layouts::client')] #[Title('New conversation')] class extends Comp
     @endif
 
     @capable('start_work')
+    @if ($startedId !== '')
+        <p class="text-sm" data-test="started-conversation">
+            <flux:link :href="route('conversations.show', $startedId)" target="_blank">{{ __('Open the conversation that started') }}</flux:link>
+        </p>
+    @endif
+
     <form wire:submit="submit" class="space-y-6">
+        {{-- Once the conversation has started, only its first message is left to send. --}}
+        <div @class(['space-y-6', 'opacity-50' => $startedId !== '']) @if ($startedId !== '') inert @endif data-test="setup-fields">
         <flux:radio.group wire:model.live="kind" variant="segmented" data-test="kind">
             <flux:radio value="lead" :label="__('Runs tasks')" />
             <flux:radio value="chat" :label="__('Chat only')" />
@@ -624,6 +669,8 @@ new #[Layout('layouts::client')] #[Title('New conversation')] class extends Comp
         <flux:input wire:model="title" :label="__('Title')" :placeholder="__('optional')" />
 
         {{-- The same Markdown editor as a conversation's message box: Enter starts, Shift+Enter is a new line. --}}
+        </div>
+
         <flux:field>
             <flux:label>{{ __('First message') }}</flux:label>
             <div data-test="first-message" data-cs-composer x-data="composer({ form: true })" x-on:click="focusBox($event)"
@@ -638,6 +685,7 @@ new #[Layout('layouts::client')] #[Title('New conversation')] class extends Comp
             <flux:error name="message" />
         </flux:field>
 
+        <div @class(['space-y-6', 'opacity-50' => $startedId !== '']) @if ($startedId !== '') inert @endif data-test="setup-advanced">
         @if ($kind === 'chat')
         <div>
             <flux:button type="button" variant="ghost" wire:click="$toggle('showAdvanced')" data-test="advanced-toggle">
@@ -673,7 +721,9 @@ new #[Layout('layouts::client')] #[Title('New conversation')] class extends Comp
         @endif
         @endif
 
-        <flux:button type="submit" variant="primary" :disabled="! $canStart" data-test="start-conversation">{{ __('Start') }}</flux:button>
+        </div>
+
+        <flux:button type="submit" variant="primary" :disabled="! $canStart" data-test="start-conversation">{{ $startedId !== '' ? __('Send the message again') : __('Start') }}</flux:button>
     </form>
     @else
         <flux:callout icon="information-circle" data-test="cannot-start">

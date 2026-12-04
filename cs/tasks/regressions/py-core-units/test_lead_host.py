@@ -128,6 +128,295 @@ class HostTests(unittest.TestCase):
             coordinator._known_state['job-1'] = 'done'
             self.assertEqual(self.exit_reason(), 'idle timeout')
 
+    def test_missing_watched_job_allows_host_to_idle_out(self):
+        coordinator = wake.WakeCoordinator(self.host, director_url='http://director.invalid',
+                                           credential_file=self.cred)
+        self.host._wake = coordinator
+        with patch.object(m.time, 'monotonic', return_value=100), \
+             patch.object(m, '_idle_exit_seconds', return_value=1), \
+             patch.object(coordinator._client, 'get_job', return_value=(200, {'state': 'running'}, 'installation-a')) as read:
+            coordinator.watch_job('job-1', lane='lane')
+            coordinator.watch_job('job-2')
+            self.assertIsNone(self.exit_reason())
+            read.side_effect = [(404, {'code': 'not_found'}, 'installation-a'), (200, {'state': 'done', 'job_id': 'job-2'}, 'installation-a')]
+            coordinator._resync_after_hello()
+            self.assertEqual(self.exit_reason(), 'idle timeout')
+        self.assertEqual(json.loads(coordinator._watches_path().read_text()), {'job-2': None})
+        self.assertEqual(coordinator._refetches, {})
+        log = self.sf.parent / 'conversation-serve.log'
+        self.assertIn('WAKE-WATCH-DROPPED: job job-1 returned 404 not_found', log.read_text())
+        notice = 'Job job-1 is no longer visible to this conversation. Stopped watching it.'
+        with patch.object(self.host, 'deliver_nudge', return_value=True) as deliver, \
+             patch.object(wake, 'format_other_lanes_line', return_value=None):
+            coordinator.force_flush()
+        deliver.assert_called_once()
+        self.assertIn(notice, deliver.call_args.args[0].splitlines())
+        self.assertIn('job job-2 ended:', deliver.call_args.args[0])
+        with patch.object(coordinator._client, 'get_job', return_value=(404, {'code': 'not_found'}, 'installation-a')):
+            coordinator.watch_job('job-1')
+        self.assertEqual(coordinator._pending, [])
+
+    def test_resync_losing_every_watch_warns_once_and_persists_removals(self):
+        coordinator = wake.WakeCoordinator(self.host, director_url='http://director.invalid',
+                                           credential_file=self.cred)
+        with patch.object(coordinator._client, 'get_job', return_value=(200, {'state': 'running'}, 'installation-a')) as read:
+            coordinator.watch_job('job-1')
+            coordinator.watch_job('job-2')
+            read.return_value = (404, {'code': 'not_found'}, 'installation-a')
+            with patch.object(self.host, '_wake_log') as log:
+                coordinator._resync_after_hello()
+                coordinator._resync_after_hello()
+        log.assert_called_once()
+        self.assertIn('WARNING: resync returned 404 not_found for all 2 watched jobs', log.call_args.args[0])
+        self.assertEqual(coordinator._pending, [
+            'Jobs job-1, job-2 are no longer visible to this conversation. Stopped watching them.',
+        ])
+        self.assertEqual(json.loads(coordinator._watches_path().read_text()), {})
+        self.assertFalse(coordinator.blocks_idle_exit())
+
+        restarted = wake.WakeCoordinator(self.host, director_url='http://director.invalid',
+                                         credential_file=self.cred)
+        restarted._load_persisted_watches()
+        with patch.object(restarted._client, 'get_job') as read:
+            restarted._resync_after_hello()
+        read.assert_not_called()
+        self.assertEqual(restarted._pending, [])
+
+    def test_wake_uses_conversation_installation_or_same_url_node_receiver(self):
+        url = 'http://director.invalid'
+        self.write('policy/spool.json', {'receiver': {
+            'kind': 'director', 'url': url + '/', 'node': 'fixture-node',
+            'token_env': 'FIXTURE_TOKEN', 'installation': 'node-installation',
+        }}, self.config)
+        cases = [
+            ({'director': url, 'installation': 'conversation-installation'}, 'conversation-installation'),
+            ({'director': url}, 'node-installation'),
+            ({'director': 'http://other.invalid'}, None),
+        ]
+        for meta, expected in cases:
+            with self.subTest(meta=meta), patch.object(self.host, 'conversation_meta', return_value=meta), \
+                 patch.object(wake, 'wake_enabled', return_value=True), \
+                 patch.object(wake.WakeCoordinator, 'start'):
+                coordinator = wake.start_wake(self.host, self.config)
+                self.assertEqual(coordinator._installation, expected)
+
+    def test_mismatched_hello_closes_stream_and_backs_off_without_processing_watches(self):
+        coordinator = wake.WakeCoordinator(self.host, director_url='https://director.invalid',
+                                           credential_file=self.cred, installation='installation-a')
+        coordinator._watch['job-1'] = 'lane'
+        stream = io.BytesIO(
+            b'event: hello\n\nevent: change\n'
+            b'data: {"kind":"job","id":"job-1","record":{"state":"done"}}\n\n'
+        )
+        with patch.object(coordinator._client, 'request', return_value=(200, stream, 'installation-b')), \
+             patch.object(coordinator._client, 'get_job') as read, \
+             patch.object(coordinator._stop, 'wait', side_effect=lambda _: coordinator._stop.set()) as wait, \
+             patch.object(self.host, '_wake_log') as log:
+            coordinator._run()
+        self.assertTrue(stream.closed)
+        wait.assert_called_once_with(wake.STREAM_RETRY_S)
+        read.assert_not_called()
+        self.assertEqual(coordinator._watch, {'job-1': 'lane'})
+        self.assertEqual(coordinator._known_state, {})
+        self.assertEqual(coordinator._notified, set())
+        self.assertEqual(coordinator._pending, ['The Director is a different installation. Existing watches are retained.'])
+        log.assert_called_once()
+
+    def test_matching_hello_rearms_installation_notice(self):
+        coordinator = wake.WakeCoordinator(self.host, director_url='https://director.invalid',
+                                           credential_file=self.cred, installation='installation-a')
+        with patch.object(coordinator._client, 'request') as request, patch.object(self.host, '_wake_log') as log:
+            for installation, notices in [('installation-b', 1), ('installation-b', 1),
+                                          ('installation-a', 1), ('installation-b', 2)]:
+                with self.subTest(installation=installation, notices=notices), io.BytesIO(b'event: hello\n') as hello:
+                    request.return_value = (200, hello, installation)
+                    if installation == 'installation-a':
+                        self.assertIs(coordinator._open_stream(), hello)
+                        self.assertFalse(coordinator._installation_notified)
+                    else:
+                        self.assertIsNone(coordinator._open_stream())
+                        self.assertTrue(hello.closed)
+                    self.assertEqual(len(coordinator._pending), notices)
+                    self.assertEqual(log.call_count, notices)
+
+    def test_mismatched_successful_job_reads_cannot_wake(self):
+        coordinator = wake.WakeCoordinator(self.host, director_url='https://director.invalid',
+                                           credential_file=self.cred, installation='installation-a')
+        job_id = 'job-1'
+        coordinator._watch[job_id] = 'lane'
+        coordinator._known_state[job_id] = 'running'
+        job = {'job_id': job_id, 'state': 'done'}
+        change = json.dumps({'kind': 'job', 'id': job_id, 'record': job})
+        with patch.object(coordinator._client, 'get_job', return_value=(200, job, 'installation-b')) as read:
+            self.assertFalse(coordinator._try_refetch_job(job_id, threading.Event()))
+            # A rejected terminal job read also ends the current stream.
+            with io.BytesIO(f'event: change\ndata: {change}\n\nevent: reset\n'.encode()) as stream, \
+                 patch.object(coordinator, '_resync_after_hello') as resync:
+                coordinator._follow(stream)
+            resync.assert_not_called()
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(coordinator._watch, {job_id: 'lane'})
+        self.assertEqual(coordinator._known_state, {job_id: 'running'})
+        self.assertEqual(coordinator._notified, set())
+        self.assertEqual(len(coordinator._pending), 1)
+
+    def test_untrusted_404s_keep_persisted_watches_until_right_director_returns(self):
+        url = 'http://director.invalid'
+        notice = 'The Director is a different installation. Existing watches are retained.'
+        jobs = {'job-1': 'lane', 'job-2': None}
+        for installation in ('installation-b', None):
+            with self.subTest(installation=installation):
+                first = wake.WakeCoordinator(self.host, director_url=url, credential_file=self.cred)
+                with patch.object(first._client, 'get_job', return_value=(200, {'state': 'running'}, 'installation-a')):
+                    for job_id, lane in jobs.items():
+                        first.watch_job(job_id, lane=lane)
+
+                coordinator = wake.WakeCoordinator(self.host, director_url=url, credential_file=self.cred)
+                coordinator._load_persisted_watches()
+
+                def missing(req, **_kwargs):
+                    headers = {wake.INSTALLATION_HEADER: installation} if installation else {}
+                    raise urllib.error.HTTPError(
+                        req.full_url, 404, 'missing', headers, io.BytesIO(b'{"code":"not_found"}'),
+                    )
+
+                with patch.object(wake.urllib.request, 'urlopen', side_effect=missing), \
+                     patch.object(wake.threading, 'Thread') as thread, \
+                     patch.object(self.host, '_wake_log') as log:
+                    coordinator._resync_after_hello()
+                    log.assert_called_once_with(f'WAKE-WRONG-INSTALLATION: WARNING: {notice}')
+                self.assertEqual(coordinator._pending, [notice])
+                self.assertEqual(json.loads(coordinator._watches_path().read_text()), jobs)
+                self.assertEqual(thread.call_count, len(jobs))
+                self.assertTrue(coordinator.blocks_idle_exit())
+
+                with patch.object(coordinator._client, 'get_job', return_value=(404, {'code': 'not_found'}, 'installation-a')):
+                    for call in thread.call_args_list:
+                        job_id, owner = call.kwargs['args']
+                        with patch.object(owner.cancel, 'wait', return_value=False) as wait:
+                            coordinator._retry_refetch_job(job_id, owner)
+                        wait.assert_called_once_with(1)
+                self.assertEqual(json.loads(coordinator._watches_path().read_text()), {})
+                self.assertFalse(coordinator.blocks_idle_exit())
+                self.assertEqual(coordinator._pending.count(notice), 1)
+
+    def test_resync_losing_one_watch_names_the_job(self):
+        coordinator = wake.WakeCoordinator(self.host, director_url='http://director.invalid',
+                                           credential_file=self.cred)
+        with patch.object(coordinator._client, 'get_job', side_effect=[
+            (200, {'state': 'running'}, 'installation-a'), (404, {'code': 'not_found'}, 'installation-a'),
+        ]):
+            coordinator.watch_job('job-1')
+            coordinator._resync_after_hello()
+        self.assertEqual(coordinator._pending, [
+            'Job job-1 is no longer visible to this conversation. Stopped watching it.',
+        ])
+
+    def test_resync_partial_batch_names_only_dropped_jobs_and_redacts_ids(self):
+        coordinator = wake.WakeCoordinator(self.host, director_url='http://director.invalid',
+                                           credential_file=self.cred)
+        running = (200, {'state': 'running'}, 'installation-a')
+        missing = (404, {'code': 'not_found', 'message': 'ignored response detail'}, 'installation-a')
+        with patch.object(coordinator._client, 'get_job', side_effect=[
+            running, running, running, missing, running, missing,
+        ]):
+            coordinator.watch_job('job-1')
+            coordinator.watch_job('job-2')
+            coordinator.watch_job('cslead_fixture_job')
+            coordinator._resync_after_hello()
+        self.assertEqual(coordinator._pending, [
+            'Jobs job-1, <redacted> are no longer visible to this conversation. Stopped watching them.',
+        ])
+        self.assertEqual(json.loads(coordinator._watches_path().read_text()), {'job-2': None})
+
+    def test_resync_caps_unavailable_notice_and_deduplicates_omitted_jobs(self):
+        coordinator = wake.WakeCoordinator(self.host, director_url='http://director.invalid',
+                                           credential_file=self.cred)
+        job_ids = [f'job-{i:02d}' for i in range(12)]
+        with patch.object(coordinator._client, 'get_job', return_value=(200, {'state': 'running'}, 'installation-a')) as read:
+            for job_id in job_ids:
+                coordinator.watch_job(job_id)
+            read.return_value = (404, {'code': 'not_found'}, 'installation-a')
+            coordinator._resync_after_hello()
+            coordinator.watch_job('job-11')
+        displayed = ', '.join(job_ids[:10])
+        self.assertEqual(coordinator._pending, [
+            f'Jobs {displayed} and 2 more are no longer visible to this conversation. Stopped watching them.',
+        ])
+        self.assertEqual(json.loads(coordinator._watches_path().read_text()), {})
+
+    def test_refetch_errors_release_ownership_for_the_next_request(self):
+        ended = (200, {'job_id': 'job-1', 'state': 'done'}, 'installation-a')
+        for failure in ('inline notify', 'retry notify', 'thread start'):
+            with self.subTest(failure=failure):
+                coordinator = wake.WakeCoordinator(self.host, director_url='http://director.invalid',
+                                                   credential_file=self.cred)
+                worker = Mock()
+                start_error = RuntimeError(failure) if failure == 'thread start' else None
+                worker.start.side_effect = start_error
+                initial = ended if failure == 'inline notify' else (503, None, None)
+                with patch.object(coordinator._client, 'get_job', side_effect=[initial, ended, ended]) as read, \
+                     patch.object(wake.threading, 'Thread', return_value=worker) as thread, \
+                     patch.object(self.host, '_wake_log') as log:
+                    with patch.object(wake, 'format_nudge', side_effect=RuntimeError(failure)):
+                        coordinator.watch_job('job-1')
+                        if failure == 'retry notify':
+                            job_id, owner = thread.call_args.kwargs['args']
+                            with patch.object(owner.cancel, 'wait', return_value=False):
+                                coordinator._retry_refetch_job(job_id, owner)
+                    self.assertEqual(coordinator._refetches, {})
+                    log.assert_called_once_with('WAKE-REFETCH-ERROR: job job-1: RuntimeError: ' + failure)
+                    coordinator._resync_after_hello()
+                    self.assertEqual(read.call_count, 3 if failure == 'retry notify' else 2)
+                    self.assertEqual(len(coordinator._pending), 1)
+                    self.assertEqual(coordinator._refetches, {})
+
+    def test_dirty_refetch_starts_fresh_owner_after_error(self):
+        job_id = 'job-1'
+        ended = {'job_id': job_id, 'state': 'done'}
+        for failure in ('inline', 'retry'):
+            with self.subTest(failure=failure):
+                coordinator = wake.WakeCoordinator(self.host, director_url='http://director.invalid',
+                                                   credential_file=self.cred)
+                owners = []
+                waits = []
+                format_nudge = wake.format_nudge
+
+                def wait_for_retry(cancel, delay):
+                    waits.append((cancel, delay))
+                    return False
+
+                reads = [(200, ended, 'installation-a'), (200, ended, 'installation-a')]
+                if failure == 'retry':
+                    reads.insert(0, (503, None, None))
+                replies = iter(reads)
+
+                def get_job(_job_id):
+                    status, job, installation = next(replies)
+                    if status == 200:
+                        owners.append(coordinator._refetches[job_id])
+                        if len(owners) == 1:
+                            coordinator._resync_after_hello()
+                    return status, job, installation
+
+                with patch.object(coordinator._client, 'get_job', side_effect=get_job) as read, \
+                     patch.object(wake.threading, 'Thread') as thread, \
+                     patch.object(threading.Event, 'wait', wait_for_retry), \
+                     patch.object(wake, 'format_nudge',
+                                  side_effect=[RuntimeError('notification failed'), format_nudge(ended)]):
+                    coordinator.watch_job(job_id)
+                    work = thread.call_args.kwargs
+                    work['target'](*work['args'])
+                self.assertEqual(read.call_count, len(reads))
+                self.assertEqual(len(owners), 2)
+                self.assertIsNot(owners[0], owners[1])
+                expected_waits = [(owners[1].cancel, 1)] if failure == 'inline' else [
+                    (owners[0].cancel, 1), (owners[1].cancel, 2),
+                ]
+                self.assertEqual(waits, expected_waits)
+                self.assertEqual(coordinator._pending, [format_nudge(ended)])
+                self.assertEqual(coordinator._refetches, {})
+
     def test_workspace_refuses_outside_nested_symlink_and_unresolved_paths(self):
         link = self.state / 'jobs/link'
         link.symlink_to(self.ws, target_is_directory=True)

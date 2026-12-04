@@ -322,6 +322,10 @@ new #[Layout('layouts::client')] #[Title('Members')] class extends DirectorPage
 
         $answer = $this->attempt(fn () => $director->issuePairing(['name' => $this->recoveryName, 'member_id' => $this->recoveryMember], DirectorClient::newKey(), $this->origin()));
         if ($answer === null) {
+            if ($this->refusedStatus === null) {
+                $this->problem .= ' '.__(DirectorClient::PairingLost);
+            }
+
             return;
         }
 
@@ -386,6 +390,13 @@ new #[Layout('layouts::client')] #[Title('Members')] class extends DirectorPage
 
         $answer = $this->attempt(fn () => $director->issueInvite($body, $this->origin()));
         if ($answer === null) {
+            if ($this->refusedStatus === null) {
+                // An invite has no replay: asking again would make a second pending member or a second code.
+                $why = $this->problem;
+                $this->refetch();
+                $this->problem = __(':why The invite may have been created without reaching you. Check Open invites and the members below first, and use New invite code there instead of inviting again.', ['why' => $why]);
+            }
+
             return false;
         }
 

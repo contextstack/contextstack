@@ -61,14 +61,14 @@ def parse_budget_stuck(budget):
 
 
 def resolve_stuck_writes(*, writes=None, agent_writes=None, has_grant=True, agent_named=False,
-                         repo_read_only=False, read_only_check=False):
+                         repo_read_only=False):
     """Whether idle_turns applies: writing jobs only.
 
     Read-only when the agent profile has writes: false, the work order carries writes: false,
-    the spec is a read-only repo view, the task check wraps a read-only agent, or a named agent
-    job has no write grant. Grantless experiment work orders (no agent) keep idle_turns.
+    the spec is a read-only repo view, or a named agent job has no write grant and no
+    explicit writing setting. Grantless experiment work orders (no agent) keep idle_turns.
     """
-    if writes is False or agent_writes is False or repo_read_only or read_only_check:
+    if writes is False or agent_writes is False or repo_read_only:
         return False
     if writes is True or agent_writes is True:
         return True

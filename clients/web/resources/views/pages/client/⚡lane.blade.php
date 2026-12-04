@@ -273,7 +273,7 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
         $this->validate(['cancelReason' => ['nullable', 'string', 'max:2000']]);
 
         try {
-            $answer = $this->director()->write('jobs/'.rawurlencode($this->jobId).'/cancel', array_filter(['reason' => $this->cancelReason]), $this->cancelKey);
+            $answer = $this->director()->write('jobs/'.rawurlencode($this->jobId).'/cancel', array_filter(['reason' => $this->cancelReason], fn (string $value): bool => $value !== ''), $this->cancelKey);
         } catch (DirectorUnavailable $unavailable) {
             $this->problem = __('The answer was lost: :why. Asking again is safe.', ['why' => $unavailable->getMessage()]);
 
@@ -308,7 +308,15 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
         try {
             $answer = $this->director()->write('jobs/'.rawurlencode($this->jobId).'/land', [], DirectorClient::newKey());
         } catch (DirectorUnavailable|NotConnected $failure) {
-            $this->problem = __('The answer was lost: :why. Asking again is safe.', ['why' => $failure->getMessage()]);
+            // This route takes no key: what there is now is the answer, so it is read, and never asked again for them.
+            $read = $this->readLandAgain();
+            if ($this->signedOut) {
+                return;
+            }
+            $why = ['why' => rtrim($failure->getMessage(), '.')];
+            $this->problem = $read
+                ? __('The answer was lost: :why. The land may or may not have been asked for. This page shows what the Director has now; ask again only if no new land request shows.', $why)
+                : __('The answer was lost: :why. The land may or may not have been asked for, and what the Director has now could not be read. Reload this page before asking again.', $why);
 
             return;
         } catch (DirectorRefused $refused) {
@@ -325,6 +333,30 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
             $this->approvals[$answer->body['id']] = [...$answer->body, 'kind' => 'land', 'job_id' => $this->jobId];
             $this->loadApproval($answer->body['id']);
         }
+    }
+
+    /**
+     * The job, and the land request it names, read now. False when either could not be read: what is on the page may
+     * then be from before.
+     */
+    private function readLandAgain(): bool
+    {
+        $job = $this->attempt(fn () => $this->director()->get('jobs/'.rawurlencode($this->jobId)));
+        if (! is_array($job)) {
+            return false;
+        }
+        $this->hold('job', $this->jobId, (array) ($job['job'] ?? $job));
+        $id = $this->job()['land_request']['id'] ?? null;
+        if (is_string($id)) {
+            $request = $this->attempt(fn () => $this->director()->get('land-requests/'.rawurlencode($id)));
+            if (! is_array($request)) {
+                return false;
+            }
+            $this->approvals[$id] = [...$request, 'id' => $id, 'kind' => 'land', 'job_id' => $this->jobId];
+        }
+        $this->afterChanges();
+
+        return true;
     }
 
     /**
@@ -610,7 +642,7 @@ new #[Layout('layouts::client')] #[Title('Task lane')] class extends ApprovalsPa
 
         try {
             $answer = $this->director()->write('runs/'.rawurlencode($runId).'/decision',
-                array_filter(['decision' => $decision, 'note' => $this->decisionNote]), $this->decisionKey);
+                array_filter(['decision' => $decision, 'note' => $this->decisionNote], fn (string $value): bool => $value !== ''), $this->decisionKey);
         } catch (DirectorUnavailable $unavailable) {
             $this->problem = __('The answer was lost: :why. Deciding again is safe.', ['why' => $unavailable->getMessage()]);
 

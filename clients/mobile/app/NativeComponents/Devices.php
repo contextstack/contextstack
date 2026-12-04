@@ -56,12 +56,14 @@ class Devices extends DirectorScreen
 
                 return;
             }
+            $this->failedReads++;
             $this->allowed = ! $refused->is('owner_only') && ! $refused->is('forbidden');
             $this->problem = $this->allowed ? $refused->explain() : '';
             $this->loaded = true;
 
             return;
         } catch (DirectorUnavailable) {
+            $this->failedReads++;
             $this->problem = 'The Director could not be reached. Check that Tailscale is on, then try again.';
 
             return;
@@ -141,8 +143,8 @@ class Devices extends DirectorScreen
             $this->problem = $refused->is('owner_only') ? 'The Director does not let this credential pair devices.' : $refused->explain();
 
             return;
-        } catch (DirectorUnavailable) {
-            $this->problem = 'The Director could not be reached, so the code may have been issued without reaching you. Asking again is safe: it shows the same code.';
+        } catch (DirectorUnavailable $failure) {
+            $this->problem = $this->pairingLost($failure);
 
             return;
         }
@@ -168,8 +170,8 @@ class Devices extends DirectorScreen
             $this->problem = $refused->is('owner_only') ? 'The Director does not let this credential revoke devices.' : $refused->explain();
 
             return;
-        } catch (DirectorUnavailable) {
-            $this->problem = 'The Director could not be reached, so the revoke may not have arrived. Revoking again is safe.';
+        } catch (DirectorUnavailable $failure) {
+            $this->problem = $this->sayLost($failure, 'the revoke may not have arrived', 'Revoking again is safe.', fn () => $this->refresh());
 
             return;
         }

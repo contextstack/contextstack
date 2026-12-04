@@ -6,14 +6,18 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 
+from _locked_staging import locked_staging, sweep_staging
+
 ROOT = Path(__file__).resolve().parent.parent.parent
 RETAINED_DIRS = ("stimulus", "evidence")
+ROWS_STAGING = ".evidence-rows-"
 # the post-1b run record (terminal.json, messages.jsonl, cli-events.jsonl, trace.jsonl, check.json, finalized.json) is evidence too.
 
 
@@ -37,6 +41,10 @@ RETAINED_FILES = ("transcript.md", "transcript.jsonl", "check.out", "check.outpu
 def fail(message):
     print(json.dumps({"ok": False, "error": message}), file=sys.stderr)
     return 1
+
+
+def terminate(signum, _frame):
+    sys.exit(128 + signum)
 
 
 def _rsync_version_compat(candidate):
@@ -92,6 +100,32 @@ def filter_args():
     for name in RETAINED_FILES:
         args += ["--include", name]
     return args + ["--include", "*/", "--exclude", "*"]
+
+
+def transfer_rows(rsync, remote_shell, source, rows):
+    parent = source.parent
+    jsonl = sorted(p for p in parent.glob("*.jsonl") if p.is_file())
+    if not jsonl:
+        return
+    # Keep the inventory independent of the staging directory so a vanished
+    # file is an rsync error, even if it disappears before the sender scans.
+    inventory = b"".join(os.fsencode(path.name) + b"\0" for path in jsonl)
+    # Copies that preserve old access times must not stage in $TMPDIR.
+    with locked_staging(parent, ROWS_STAGING) as (staged, lock_fd):
+        for path in jsonl:
+            # Rows can still be appended on the node. Verify the private copy.
+            shutil.copy2(path, staged / path.name)
+        args = ["-e", remote_shell, "--from0", "--files-from=-", str(staged) + "/", rows]
+        # Rsync writes each updated row beside its destination and renames it
+        # into place. Omit --partial so an interrupted transfer drops its temp file.
+        transfer = subprocess.run([rsync, "-ac", *args], input=inventory,
+                                  capture_output=True, pass_fds=(lock_fd,))
+        if transfer.returncode:
+            raise ValueError("DGX rows rsync failed: " + os.fsdecode(transfer.stderr or transfer.stdout).strip())
+        verify = subprocess.run([rsync, "-rcni", *args], input=inventory,
+                                capture_output=True, pass_fds=(lock_fd,))
+        if verify.returncode or verify.stdout:
+            raise ValueError("DGX rows verification failed: " + os.fsdecode(verify.stderr or verify.stdout).strip())
 
 
 def main():
@@ -150,6 +184,8 @@ def main():
 
     started = time.monotonic()
     try:
+        if source.name == "runs":
+            sweep_staging(source.parent, ROWS_STAGING)
         remote_shell = "%s -S %s -o BatchMode=yes" % (
             shlex.quote(ssh), shlex.quote(str(socket)))
         for path in (remote, rows_remote):
@@ -169,24 +205,11 @@ def main():
         if transfer.returncode != 0:
             return fail("DGX rsync failed: " + (transfer.stderr or transfer.stdout).strip())
 
-        jsonl = sorted(p for p in source.parent.glob("*.jsonl") if p.is_file()) if source.name == "runs" else []
-        if jsonl:
-            staged = Path(tempfile.mkdtemp(prefix="evidence-rows-"))
+        if source.name == "runs":
             try:
-                for path in jsonl:
-                    try:
-                        os.link(path, staged / path.name)
-                    except OSError:
-                        shutil.copy2(path, staged / path.name)
-                rows_xfer = subprocess.run(
-                    [rsync, "-a", "--partial", "-e", remote_shell,
-                     str(staged) + "/", rows],
-                    capture_output=True, text=True,
-                )
-                if rows_xfer.returncode != 0:
-                    return fail("DGX rows rsync failed: " + (rows_xfer.stderr or rows_xfer.stdout).strip())
-            finally:
-                shutil.rmtree(staged, ignore_errors=True)
+                transfer_rows(rsync, remote_shell, source, rows)
+            except (OSError, ValueError) as error:
+                return fail(str(error))
 
         prune = subprocess.run(
             [ssh, "-S", str(socket), "-o", "BatchMode=yes", host,
@@ -212,4 +235,5 @@ def main():
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
     sys.exit(main())

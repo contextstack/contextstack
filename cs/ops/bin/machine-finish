@@ -10,30 +10,43 @@ from _roots import runs_dir
 
 CODE_ROOT = Path(__file__).resolve().parents[2]
 
-try:
-    request = json.load(sys.stdin)
-    receipt = request["receipt"]
-    run_dir = Path(request["run_dir"])
-    harness = receipt["adapter"] == "harness"
-    lane = receipt["row"].get("harness_lane") if harness else receipt["finish"].get("lane")
-    lease = nullcontext()
-    if lane and not lane.get("read_only"):
+
+def finish_lane_receipt(run_dir, receipt, lane, binding, finish_receipt):
+    from _lanes import LaneUnavailable, lane_execution, lane_finish_exit, lane_owner
+
+    try:
         # Only a machine-owned receipt may name a repository to lock.
         run_dir = run_dir.resolve()
         if (run_dir.parent != runs_dir(CODE_ROOT).resolve()
                 or receipt != json.loads((run_dir / RECEIPT).read_text())):
             raise ValueError("receipt differs from the machine's execution record")
-        from _lanes import lane_execution, lane_owner
-        binding = request.get("lane_binding")
-        lease = (lane_execution(lane["main"], lane["lane"], binding) if binding
-                 else lane_owner(lane["main"], lane["lane"]))
-    with lease:
-        if harness:
-            output = finish_harness(CODE_ROOT, run_dir, receipt, foreground=request.get("foreground", False))
-            print(json.dumps(output), flush=True)
-            sys.exit(3 if output["state"] != "finalized" else int(output["verdict"] != "pass"))
-        from _machine_finish import finish_receipt, print_result
+        lane_exit = lane_finish_exit(run_dir, lane, receipt.get("job_id"))
+        lease = nullcontext()
+        if lane_exit is None and not lane.get("read_only"):
+            lease = (lane_execution(lane["main"], lane["lane"], binding) if binding
+                     else lane_owner(lane["main"], lane["lane"]))
+        with lease:
+            return finish_receipt(CODE_ROOT, run_dir, receipt, lane_exit=lane_exit)
+    except LaneUnavailable as error:
+        error.record_once(run_dir)
+        print(json.dumps({"ok": False, "state": "pending", "reason": str(error)}), flush=True)
+        sys.exit(3)
 
+
+try:
+    request = json.load(sys.stdin)
+    receipt = request["receipt"]
+    run_dir = Path(request["run_dir"])
+    if receipt["adapter"] == "harness":
+        output = finish_harness(CODE_ROOT, run_dir, receipt, foreground=request.get("foreground", False),
+                                lane_binding=request.get("lane_binding"))
+        print(json.dumps(output), flush=True)
+        sys.exit(3 if output["state"] != "finalized" else int(output["verdict"] != "pass"))
+    from _machine_finish import finish_receipt, print_result
+
+    if lane := receipt["finish"].get("lane"):
+        output = finish_lane_receipt(run_dir, receipt, lane, request.get("lane_binding"), finish_receipt)
+    else:
         output = finish_receipt(CODE_ROOT, run_dir, receipt)
 except (KeyError, TypeError, ValueError, OSError) as error:
     print(json.dumps({"ok": False, "error": str(error)}), flush=True)

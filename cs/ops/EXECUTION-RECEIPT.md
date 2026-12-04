@@ -43,6 +43,28 @@ resumes from the durable check and publication records.
   (`writes: true`): the end of its final reply. A lane job carrying it that
   finishes natively with no new commit and nothing to commit fails with stop
   `no_changes`, and the row's `reason` quotes the reply's last lines.
+- For a read-only CLI lane, the executor keeps the baseline in host memory
+  during execution, then writes `read-only-baseline.json` and binds its digest
+  in `finish.read_only_baseline_sha256`. The finisher verifies the digest and
+  compares the real lane within the check window and job deadline, before
+  creating the frozen check overlay. A mismatch reports a bounded list of
+  paths and omits candidate evidence. It compares HEAD, the lane branch,
+  staged entries and their flags, tracked contents, and non-ignored untracked
+  files, including files present before execution.
+  Changes to skip-worktree or assume-unchanged fail the comparison. Ignore
+  rules, including the owner's global excludes, are frozen at baseline.
+  Leftover Git operation state and locks fail the comparison. Bisect state
+  must match the baseline. A detached HEAD fails, including during an active
+  bisect. A finished bisect can pass with an empty `refs/bisect` directory
+  once HEAD and the other compared state are restored. A fully undone commit
+  passes if the other compared state also matches. A passing read-only run skips harvest. An older
+  node runs a new Director's frozen check without the comparison. Upgrade the Director and
+  nodes together. Crash recovery may attribute another job's edits to the
+  reviewer if the lane was reused before finishing. Removing the worktree
+  leaves the run pending. Both are existing recovery limits.
+- Read-only harness lanes rely on the Director's tool list, which grants
+  `fs_read` alone or with `request_action`. They get no baseline comparison,
+  and an unchanged lane still ends with `no_changes`.
 - For the harness, `finish.mode` is `harness`, `sandbox` is null, and `row`
   carries the terminal metadata. The existing finalizer supplies the verdict
   and ledger row from that metadata and the frozen check. A void execution

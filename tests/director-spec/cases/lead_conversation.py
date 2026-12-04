@@ -555,6 +555,9 @@ def _(ctx):
 @case("director", "job-land", "paired-request-pin-and-outcome", impls=("rust",))
 @case(C, "job-land", "paired-request-pin-and-outcome")
 def _(ctx):
+    from contextlib import closing
+    import sqlite3
+
     from cases.client import accept, finish, lead, refused, submitted
     from cases.policy import device
 
@@ -736,6 +739,10 @@ def _(ctx):
             refused(ctx, actor.call("POST", path + "/" + op, body={}, key=new_key()),
                     404, "not_found", "foreign red action is hidden")
     red_path, retry_key = path, new_key()
+    # Give the settled request a later timestamp than the retry without aging the retry out.
+    with closing(sqlite3.connect(ctx.target.data / "director.sqlite")) as db, db:
+        db.execute("UPDATE action_approvals SET created_at = '2099-01-01T00:00:00Z' WHERE id = ?",
+                   (original["id"],))
     retry = bound.call("POST", red_path + "/retry", body={}, key=retry_key)
     ctx.expect(retry.status == 200 and retry.json["id"] != original["id"]
                and retry.json["stage"] == "pinning", "retry creates a pinning request", retry)
@@ -820,6 +827,10 @@ def _(ctx):
     replay = bound.call("POST", red_path + "/send-back", body={"note": note}, key=send_key)
     ctx.expect(replay.status == 200 and replay.json.get("job_id") == sent.json["job_id"],
                "the same key replays the already-created job", replay)
+    job = sent.json["job_id"]
+    # Simulate the clock moving backwards at insertion without changing the row order.
+    with closing(sqlite3.connect(ctx.target.data / "director.sqlite")) as db, db:
+        db.execute("UPDATE jobs SET created_at = '2000-01-01T00:00:00Z' WHERE job_id = ?", (job,))
     ctx.expect(member.call("GET", red_path).json["actions"]["send_back"] is False,
                "a queued send-back job disables the previous request's action")
     refused(ctx, bound.call("POST", red_path + "/send-back", body={}, key=new_key()),
@@ -834,13 +845,14 @@ def _(ctx):
                "the forwarded tail is bounded and preserves UTF-8")
     ctx.expect(b"\n`````text\n" in goal.body and (note + "\n`````\n").encode() in goal.body,
                "the note and tail stay inside the longer data fence", goal)
-    job = sent.json["job_id"]
     run = "ui-send-back-next-run"
     accept(ctx, node, job)
     finish(ctx, node, job, run_id=run, row_fields={"verdict": "pass", "lane": {
         "repo": "fixture", "lane": lane, "path": lane, "branch": "lane/" + lane,
         "base": "main", "dirty_at_start": False,
     }})
+    refused(ctx, bound.call("POST", red_path + "/send-back", body={}, key=new_key()),
+            409, "conflict", "a finished replacement with an earlier timestamp supersedes the red request")
     next_red = fail_land("jobs/" + job + "/land", run, dict(fixture, output_tail="new diagnostics"))
     again = bound.call("POST", next_red + "/send-back", body={"note": "latest caller note"}, key=new_key())
     ctx.expect(again.status == 201, "the current red request can send back again", again)

@@ -97,8 +97,8 @@ trait ActsOnReleases
             }
 
             return;
-        } catch (DirectorUnavailable) {
-            $this->problem = 'The Director could not be reached, so the clear may not have arrived. Clearing again is safe.';
+        } catch (DirectorUnavailable $failure) {
+            $this->problem = $this->sayLost($failure, 'the clear may not have arrived', 'Clearing again is safe.', fn () => $this->refresh());
 
             return;
         }

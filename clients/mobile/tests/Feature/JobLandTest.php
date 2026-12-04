@@ -743,3 +743,61 @@ it('shows the Director\'s reason when a retry or send-back is refused with 409',
     'retry' => ['Retry the land', 'retry'],
     'send back' => ['Send back', 'send-back'],
 ]);
+
+it('reads the job\'s land request after a lost land answer, and asks for none again', function () {
+    pairJobLandAs();
+    $job = landableJob();
+    $state = ['job' => $job];
+    Http::fake([
+        DirectorUrl.'/api/v1/client/jobs/job_code/land' => Http::response('Bad Gateway', 502),
+        DirectorUrl.'/api/v1/client/land-requests/aa_land' => Http::response(jobLandRequest('pinning')),
+        DirectorUrl.'/api/v1/client/jobs/job_code' => function () use (&$state) {
+            return Http::response($state['job']);
+        },
+    ]);
+    fakeLandLane($job);
+    $screen = Native::visit('/lanes/job_code');
+    $state['job'] = [...$job, 'land_request' => ['id' => 'aa_land', 'stage' => 'pinning', 'revision' => 41], 'actions' => ['land' => false]];
+
+    $screen->tap('Land')->assertSee('ask again only if no new land request shows')->assertSee('The node is pinning the commit to land.')->assertDontSee('Land again');
+    expect(landPosts())->toHaveCount(1);
+});
+
+it('retries a red land under one key after a 5xx', function () {
+    pairJobLandAs();
+    Http::fake([DirectorUrl.'/api/v1/client/land-requests/aa_land/retry' => Http::sequence()->push('Bad Gateway', 502)->push('Bad Gateway', 502)]);
+    fakeRedLand(['retry' => true, 'send_back' => false]);
+
+    Native::visit('/lanes/job_code')->call('retryLand')->call('retryLand');
+    $posts = landPosts();
+    expect($posts)->toHaveCount(2)->and($posts[1])->toBe($posts[0]);
+});
+
+it('does not say to ask for a land again when the job could not be read after a lost answer', function () {
+    pairJobLandAs();
+    $written = false;
+    Http::fake(function (Request $request) use (&$written) {
+        $written = $written || str_ends_with($request->url(), '/jobs/job_code/land');
+
+        return $written ? Http::response('Bad Gateway', 502) : null;
+    });
+    fakeLandLane(landableJob());
+
+    Native::visit('/lanes/job_code')->tap('Land')->assertSee('could not be read: pull to refresh before asking again')
+        ->assertDontSee('ask again only if')->assertDontSee('could not be reached');
+    expect(landPosts())->toHaveCount(1);
+});
+
+it('keeps an action\'s key, shows the Director\'s words and reads the lane again after a 5xx', function () {
+    pairJobLandAs();
+    $job = [...landableJob(), 'state' => 'running', 'actions' => ['land' => false, 'cancel' => true]];
+    Http::fake([DirectorUrl.'/api/v1/client/jobs/job_code/cancel' => Http::response(['error' => 'x', 'code' => 'internal', 'detail' => 'the disk is full'], 500)]);
+    fakeLandLane($job);
+
+    $screen = Native::visit('/lanes/job_code');
+    $reads = fn (): int => collect(Http::recorded())->filter(fn (array $pair): bool => $pair[0]->method() === 'GET' && str_ends_with($pair[0]->url(), '/jobs/job_code'))->count();
+    $before = $reads();
+    $screen->call('cancelJob')->assertSee('the disk is full')->assertSee('The cancel may or may not have arrived. Asking again is safe.')->assertDontSee('could not be reached')->call('cancelJob');
+    $keys = collect(Http::recorded())->filter(fn (array $pair): bool => str_ends_with($pair[0]->url(), '/cancel'))->map(fn (array $pair): string => $pair[0]->header('Idempotency-Key')[0])->unique();
+    expect($reads())->toBe($before + 2)->and($keys)->toHaveCount(1);
+});

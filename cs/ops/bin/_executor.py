@@ -369,19 +369,16 @@ def main(argv=None) -> int:
     except ValueError as error:
         fail(str(error))
     agent_name = str(a.get("agent") or "").strip()
-    order_writes = a.get("writes") if isinstance(a.get("writes"), bool) else None
-    check_text = ""
-    try:
-        check_text = (task / "check").read_text(encoding="utf-8")
-    except OSError:
-        pass
+    writes_value = a.get("writes")
+    order_writes = (writes_value if isinstance(writes_value, bool)
+                    else {"true": True, "false": False}.get(str(writes_value)))
+    profile_writes = agent_profile_writes(CODE_ROOT / "agents", agent_name) if agent_name else None
     stuck_config["writes"] = resolve_stuck_writes(
         writes=order_writes,
-        agent_writes=agent_profile_writes(CODE_ROOT / "agents", agent_name) if agent_name else None,
+        agent_writes=profile_writes,
         has_grant=bool(gid),
         agent_named=bool(agent_name),
         repo_read_only=isinstance(spec, dict) and spec.get("repo_read_only") is True,
-        read_only_check="is read-only (writes: false)" in check_text,
     )
     trial = int(a["trial"]) if a.get("trial") not in (None, "") else 1
     if trial_limit is not None and trial > trial_limit:
@@ -586,6 +583,18 @@ def main(argv=None) -> int:
         receipt_channel.close()
         raise SystemExit(0)
 
+    read_only_baseline = None
+    baseline_started = None
+    if lane and not local_gate and (profile_writes is False or order_writes is False):
+        from _read_only_lane import comparison_timeout, snapshot
+
+        baseline_started = time.time()
+        try:
+            with comparison_timeout(timeout):
+                read_only_baseline = snapshot(ws, lane)
+        except (OSError, ValueError, subprocess.SubprocessError, _lanes.LaneError):
+            fail("cannot capture read-only lane baseline")
+
     if name == "muse-code" or tmpl.get("profile") == "cli-profiles.json":
         from _muse_adapter import run
         run({**globals(), **locals()})
@@ -710,7 +719,7 @@ def main(argv=None) -> int:
     import _machine_finish as finish
 
     spec_id = str(spec.get("id") or "") or spec_rel
-    started = time.time()
+    started = baseline_started or time.time()
     deadline = started + timeout
     check_deadline = started + check_budget if type(check_budget) in (int, float) and check_budget > 0 else None
     if limits is not None:
@@ -754,7 +763,7 @@ def main(argv=None) -> int:
             check_window, mode, stop, verdict, extra, trace, lane, bool(repo_view), grant_paths,
             sandbox_policy, sandbox_caller, sandbox_read_roots, protected, tmpl.get("env_drop") or [],
             memory_cap_mb, child_env, execution_id=execution_id, deadline=check_deadline, writes=writes,
-            writer_reply=writer_reply,
+            writer_reply=writer_reply, read_only_baseline=read_only_baseline,
         )
         send_receipt(receipt)
 
@@ -1164,7 +1173,7 @@ def main(argv=None) -> int:
         reply = final_reply.rstrip().splitlines()
         if reply and reply[-1].strip().casefold() in ("approve", "changes needed"):
             row["review_verdict"] = reply[-1].strip().casefold()
-    writes = order_writes is not False and agent_profile_writes(CODE_ROOT / "agents", agent_name) is True
+    writes = order_writes is not False and profile_writes is True
     # A writing agent's closing words travel with the receipt: they say why, should it have changed nothing.
     complete("task", native_stop, writes=writes, writer_reply=redact(final_reply)[-2000:] if writes else None)
 

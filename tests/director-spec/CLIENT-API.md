@@ -797,6 +797,12 @@ creating a project.
      lead's scope, the answer is 403 `owner_only` with no `record` field.
    - "Content" means the operation, its target (the run or the job) and the body after normalising: defaults are
      filled in, and unknown fields are ignored. So `trials` left out and `trials: 1` are the same request.
+     Conversation create compares the recognised fields as submitted before resolving the model, bundle or
+     default node. Omission and null are equivalent for `node`, `title`, `intent_id` and `project_id`.
+     An explicit node changes the content even if it was the default at creation time. Keys recorded with the
+     earlier resolved-body fingerprint return 409 `idempotency_conflict` on retry after upgrading.
+     For conversation create, an invalid body with a reused key returns 409 `idempotency_conflict`
+     rather than 422.
    - Keys are shared across the whole installation, so a key used by one device and then by another names the
      same write.
    - A refused write records nothing and does not use up its key.
@@ -1202,8 +1208,9 @@ summary, however long the conversation. What compaction changes is only what a t
 
 ### 11.6 Writes
 
-Every conversation write carries an `Idempotency-Key` and follows §7. Content is: for create, the normalised
-body; for a turn, the conversation and the message; for stop, resume and redo, the operation and its target. So the
+Every conversation write carries an `Idempotency-Key` and follows §7. For create, content is the recognised
+fields as submitted, as described in §7. For a turn, content is the conversation and the message. For stop,
+resume and redo, content is the operation and its target. So the
 same key used to stop and then to resume is 409 `idempotency_conflict`. An unknown conversation is 404; an empty
 message, or one over 200,000 bytes, is 422. A hosted lead may `POST conversations/{id}/wake-turns` with
 `{nudge, reply, jobs?}`; every `jobs[]` id must be a job the lead may see, or the answer is 422 `invalid_request`
@@ -1611,10 +1618,20 @@ for `usd` and nonnegative integers for `turns`, `tool_calls`, `seconds`; seconds
 cannot exceed 3600. Optional `check_window` must be an integer from 1 to 3600.
 It is copied to the spec and defaults to 600 seconds at execution. The final
 check also respects the time remaining in the job's seconds budget.
-Profile workspace requirements are enforced; a read-only
-profile's lane check also guards against worktree changes. The profile's SHA-256
-is recorded as `meta.agent_sha256`, with `agent`, `model`, `task_type`, `repo`,
-`lane` and `branch` where applicable.
+Profile workspace requirements are enforced. The profile's SHA-256 is
+recorded as `meta.agent_sha256`, with `agent`, `model`, `task_type`, `repo`,
+`lane` and `branch` where applicable. `meta.writes` carries the profile's
+`"true"` or `"false"` setting. The Director freezes the selected check as a
+standalone script. For CLI lanes with `writes: false` in the profile or job
+metadata, the machine finisher compares the real worktree to its pre-execution
+baseline before running the frozen check. A node too old to perform this
+comparison will run the check without it. Upgrade the Director and nodes together.
+Index flag changes fail the comparison, and a fully undone commit passes if the
+rest of the compared state matches. Crash recovery can attribute later edits
+to the reviewer if the lane was reused. A removed worktree leaves the run pending.
+Read-only harness lanes get no comparison and rely on the Director's tool list
+(`fs_read` alone or with `request_action`). An unchanged harness lane still ends
+with `no_changes`.
 
 The code root defaults to the executable's grandparent (the installed release,
 as with hosted-lead bundles); `CS_CODE_ROOT` explicitly selects another code root.

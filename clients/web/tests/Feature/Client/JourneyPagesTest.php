@@ -1,9 +1,13 @@
 <?php
 
 use App\Client\Bundle;
+use App\Client\ConnectionStore;
 use App\Client\DirectorClient;
+use App\Client\Exceptions\PairedAgain;
+use App\Livewire\KeepsKeys;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request;
+use Illuminate\Http\Client\ResponseSequence;
 use Illuminate\Support\Facades\Http;
 use Livewire\Livewire;
 
@@ -213,12 +217,11 @@ it('requests cancel with a key and shows it as stopping until the node reports a
     fakeDirectorBackground();
 
     $page = Livewire::test('pages::client.intent', ['intent' => 'int_1']);
-    $key = $page->get('cancelKey');
 
     $page->set('cancelReasons.job_1', 'wrong task')->call('requestCancel', 'job_1')
         ->assertSee('stopping')->assertSee('waiting for the node to pick it up');
     Http::assertSent(fn (Request $request) => $request->url() === director('jobs/job_1/cancel')
-        && $request->hasHeader('Idempotency-Key', $key) && $request['reason'] === 'wrong task');
+        && $request->hasHeader('Idempotency-Key') && $request['reason'] === 'wrong task');
 
     $page->call('applyStream', [['kind' => 'cancel', 'id' => 'can_1', 'revision' => 25, 'record' => ['cancel_id' => 'can_1', 'job_id' => 'job_1',
         'state' => 'applied', 'outcome' => 'stopped', 'detail' => 'stopped by the runner', 'revision' => 25]]])
@@ -384,3 +387,267 @@ it('offers Request cancel on a running job only when its actions.cancel says so'
     'cancel false' => [['cancel' => false], false],
     'no actions' => [null, false],
 ]);
+
+it('keeps a literal 0 as a reason', function () {
+    fakeIntent([jobRecord()], [], [director('jobs/job_1/cancel') => Http::response('Bad Gateway', 502)]);
+
+    Livewire::test('pages::client.intent', ['intent' => 'int_1'])->set('cancelReasons.job_1', '0')->call('requestCancel', 'job_1');
+    Http::assertSent(fn (Request $request) => str_ends_with($request->url(), '/cancel') && $request->body() === '{"reason":"0"}');
+});
+
+/**
+ * Cancel job_1 once for each reason, in order: the Director answers with $answers, in order. Returns each request's
+ * reason and key.
+ *
+ * @param  list<string>  $reasons
+ * @return list<array{string, string}>
+ */
+function cancelsWith(array $reasons, ResponseSequence $answers): array
+{
+    fakeIntent([jobRecord(['state' => 'running'])], [], [director('jobs/job_1/cancel') => $answers]);
+    $page = Livewire::test('pages::client.intent', ['intent' => 'int_1']);
+    foreach ($reasons as $reason) {
+        $page->set('cancelReasons.job_1', $reason)->call('requestCancel', 'job_1');
+    }
+    $GLOBALS['cs_test_page'] = $page;
+
+    return array_values(collect(Http::recorded(fn (Request $request) => str_ends_with($request->url(), '/job_1/cancel')))
+        ->map(fn (array $pair): array => [(string) json_decode($pair[0]->body(), true)['reason'], $pair[0]->header('Idempotency-Key')[0]])->all());
+}
+
+function refusal(): array
+{
+    return [['error' => 'x', 'code' => 'forbidden', 'detail' => 'no'], 403];
+}
+
+it('replays A after A was lost and eight other requests were refused', function () {
+    $answers = Http::sequence()->push('Bad Gateway', 502);
+    foreach (range(1, 8) as $n) {
+        $answers->push(...refusal());
+    }
+    $sent = cancelsWith(['a', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'a'], $answers->push(['cancel_id' => 'can_1', 'revision' => 1], 200));
+
+    expect($sent)->toHaveCount(10)->and($sent[9])->toBe($sent[0])->and(array_unique(array_column($sent, 1)))->toHaveCount(9);
+});
+
+it('sends no new request while eight answers are lost, still replays them, and makes room once one is answered', function (string $answer) {
+    $answers = Http::sequence();
+    foreach (range(1, 8) as $n) {
+        $answers->push('Bad Gateway', 502);
+    }
+    $answer === 'refused' ? $answers->push(...refusal()) : $answers->push(['cancel_id' => 'can_1', 'revision' => 1], 200);
+    $sent = cancelsWith(['r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'new', 'r3', 'new'], $answers->whenEmpty(Http::response(['cancel_id' => 'can_2', 'revision' => 2], 200)));
+
+    // The first "new" is not sent; r3 replays; then "new" goes out under a key of its own.
+    expect(array_column($sent, 0))->toBe(['r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r3', 'new'])
+        ->and($sent[8])->toBe($sent[2])->and(array_unique(array_column($sent, 1)))->toHaveCount(9);
+})->with(['answered', 'refused']);
+
+it('says what to do when it sends nothing because eight answers are lost', function () {
+    $answers = Http::sequence();
+    foreach (range(1, 8) as $n) {
+        $answers->push('Bad Gateway', 502);
+    }
+    cancelsWith(['r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'new'], $answers);
+
+    $GLOBALS['cs_test_page']->assertSee('Nothing was sent. 8 earlier requests here are still unanswered')->assertSee('Sending one of them again is always safe');
+});
+
+it('runs A again under its own key after B was lost', function () {
+    fakeIntent([jobRecord(), jobRecord(['job_id' => 'job_2'])], [], [director('intents') => Http::response('Bad Gateway', 502)]);
+
+    Livewire::test('pages::client.intent', ['intent' => 'int_1'])->call('runAgain', 'job_1')->call('runAgain', 'job_2')->call('runAgain', 'job_1');
+
+    $keys = collect(Http::recorded(fn (Request $request) => $request->url() === director('intents') && $request->method() === 'POST'))->map(fn (array $pair) => $pair[0]->header('Idempotency-Key')[0])->values()->all();
+    expect($keys)->toHaveCount(3)->and($keys[2])->toBe($keys[0])->and($keys[1])->not->toBe($keys[0]);
+});
+
+it('sends nothing held under another pairing, replay or not', function () {
+    fakeIntent([jobRecord(['state' => 'running'])], [], [director('jobs/job_1/cancel') => Http::response('Bad Gateway', 502)]);
+    $page = Livewire::test('pages::client.intent', ['intent' => 'int_1'])->call('requestCancel', 'job_1');
+    app(ConnectionStore::class)->saveDevice('http://director.test', 'csd_other', 'cred_other', 'mac', 'inst_fixture');
+    $page->call('requestCancel', 'job_1')->assertSee('paired again')->call('runAgain', 'job_1')->assertSee('paired again');
+
+    expect(Http::recorded(fn (Request $request) => $request->method() === 'POST'))->toHaveCount(1);
+});
+
+it('runs again under the same key when the page never got the answer to its first try', function () {
+    fakeIntent([jobRecord()], [], [director('intents') => Http::response(['intent' => intentRecord(['intent_id' => 'int_2']), 'jobs' => []], 201)]);
+    $page = Livewire::test('pages::client.intent', ['intent' => 'int_1']);
+
+    // The Director records it, but the Livewire response is lost: the browser still holds the page as it was.
+    $lost = clone $page;
+    $page->call('runAgain', 'job_1');
+    $lost->call('runAgain', 'job_1');
+
+    $keys = collect(Http::recorded(fn (Request $request) => $request->url() === director('intents') && $request->method() === 'POST'))->map(fn (array $pair) => $pair[0]->header('Idempotency-Key')[0])->values()->all();
+    expect($keys)->toHaveCount(2)->and($keys[1])->toBe($keys[0]);
+});
+
+it('keeps A\'s key for A when B goes out from a page whose answer to A never arrived', function () {
+    fakeIntent([jobRecord(), jobRecord(['job_id' => 'job_2'])], [], [director('intents') => Http::response(['intent' => intentRecord(['intent_id' => 'int_2']), 'jobs' => []], 201)]);
+    $page = Livewire::test('pages::client.intent', ['intent' => 'int_1']);
+
+    // A goes through, but its Livewire response is lost; the page the browser holds then sends B, and then A again.
+    $browser = clone $page;
+    $page->call('runAgain', 'job_1');
+    $browser->call('runAgain', 'job_2')->call('runAgain', 'job_1');
+
+    $sent = collect(Http::recorded(fn (Request $request) => $request->url() === director('intents') && $request->method() === 'POST'))->map(fn (array $pair) => $pair[0]->header('Idempotency-Key')[0])->values()->all();
+    expect($sent)->toHaveCount(3)->and($sent[2])->toBe($sent[0])->and($sent[1])->not->toBe($sent[0]);
+});
+
+it('replays a lost request after the Director moved to another address', function () {
+    fakeIntent([jobRecord(['state' => 'running'])], [], [director('jobs/job_1/cancel') => Http::response('Bad Gateway', 502), 'http://moved.example.ts.net/api/v1/client/jobs/job_1/cancel' => Http::response(['cancel_id' => 'can_1', 'revision' => 1], 202),
+        'http://moved.example.ts.net/api/v1/client/intents/int_1' => Http::response(['intent' => intentRecord(), 'jobs' => [jobRecord(['state' => 'running'])], 'runs' => []]),
+        'http://moved.example.ts.net/*' => Http::response([])]);
+    app(ConnectionStore::class)->saveDevice('http://director.test', 'csd_mac', 'cred_mac', 'mac', 'inst_fixture');
+    $page = Livewire::test('pages::client.intent', ['intent' => 'int_1'])->call('requestCancel', 'job_1');
+    app(ConnectionStore::class)->saveDevice('http://moved.example.ts.net', 'csd_mac', 'cred_mac', 'mac', 'inst_fixture');
+    $page->call('requestCancel', 'job_1')->assertDontSee('paired again');
+
+    $keys = collect(Http::recorded(fn (Request $request) => str_ends_with($request->url(), '/job_1/cancel')))->map(fn (array $pair) => $pair[0]->header('Idempotency-Key')[0])->values()->all();
+    expect($keys)->toHaveCount(2)->and($keys[1])->toBe($keys[0]);
+});
+
+it('sends a continuation\'s message under the same key when the page never got the answer to its switch', function () {
+    $failed = turnRecord(['state' => 'error', 'reply' => null, 'message' => 'Switch models for this.',
+        'failure' => ['code' => 'rate_limit', 'message' => 'Rate limited.', 'model_switch_may_help' => true, 'retryable' => true]]);
+    Http::fake([
+        director('models') => Http::response(modelsCatalog()),
+        director('conversations/con_1/thread') => Http::response(['conversation' => conversationRecord(['model' => 'local-coder']), 'turns' => [$failed], 'summaries' => []]),
+        director('conversations') => Http::response(['conversation' => conversationRecord(['conversation_id' => 'con_2', 'model' => 'codex'])], 201),
+        director('conversations/con_2/turns') => Http::response(['turn' => turnRecord()], 201),
+    ]);
+    fakeDirectorBackground();
+    $page = Livewire::test('pages::client.conversation', ['conversation' => 'con_1'])->set('retryModel.trn_1', 'codex');
+
+    $browser = clone $page;
+    $page->call('retryTurnWithModel', 'trn_1');
+    $browser->call('retryTurnWithModel', 'trn_1');
+
+    $keys = fn (string $url): array => collect(Http::recorded(fn (Request $request) => $request->url() === $url && $request->method() === 'POST'))->map(fn (array $pair) => $pair[0]->header('Idempotency-Key')[0])->values()->all();
+    expect($keys(director('conversations')))->toHaveCount(2)->and(array_unique($keys(director('conversations'))))->toHaveCount(1)
+        ->and($keys(director('conversations/con_2/turns')))->toHaveCount(2)->and(array_unique($keys(director('conversations/con_2/turns'))))->toHaveCount(1);
+});
+
+/** A page that sends through KeepsKeys, to try what lets a key go. */
+function keepingPage(): object
+{
+    $page = new class
+    {
+        use KeepsKeys;
+
+        /** @param  array<string, mixed>  $body */
+        public function send(array $body, string $for = ''): void
+        {
+            $this->writeKept(app(DirectorClient::class), 'some/write', $body, $for);
+        }
+
+        /** @param  array<string, mixed>  $body */
+        public static function of(array $body): string
+        {
+            return self::fingerprint('some/write', $body);
+        }
+    };
+    $page->mountKeepsKeys();
+
+    return $page;
+}
+
+/** @return list<string> the key of each write sent */
+function keysSent(): array
+{
+    return array_values(collect(Http::recorded(fn (Request $request) => str_ends_with($request->url(), '/some/write')))->map(fn (array $pair) => $pair[0]->header('Idempotency-Key')[0])->all());
+}
+
+it('keeps a lost request\'s key through answers that say nothing of the earlier try', function (Closure $answer) {
+    $answers = Http::sequence()->push('Bad Gateway', 502);
+    Http::fake([director('some/write') => $answer($answers)->push(['ok' => true], 201)]);
+    $page = keepingPage();
+    foreach ([1, 2] as $try) {
+        try {
+            $page->send(['a' => 1]);
+        } catch (Throwable) {
+        }
+    }
+    // Still not known: it counts against the limit, and is still offered again.
+    expect($page->keptKeys)->toHaveCount(1);
+    $page->send(['a' => 1]);
+
+    $keys = keysSent();
+    expect($keys)->toHaveCount(3)->and(array_unique($keys))->toHaveCount(1)->and($page->keptKeys)->toBe([]);
+})->with([
+    'a 401' => [fn ($answers) => $answers->push(['error' => 'x', 'code' => 'unauthorized', 'detail' => 'x'], 401)],
+    'an idempotency_conflict' => [fn ($answers) => $answers->push(['error' => 'x', 'code' => 'idempotency_conflict', 'detail' => 'x'], 409)],
+    'an answer that is no answer' => [fn ($answers) => $answers->push('<html>Moved</html>', 302)],
+    'another lost answer' => [fn ($answers) => $answers->push('', 504)],
+]);
+
+it('keeps the key when sending throws something it does not know', function () {
+    Http::fake([director('some/write') => fn () => throw new RuntimeException('reading the answer failed')]);
+    $page = keepingPage();
+
+    expect(fn () => $page->send(['a' => 1]))->toThrow(RuntimeException::class)->and($page->keptKeys)->toHaveCount(1);
+});
+
+it('lets a key go on a refusal of the write itself, and on an answer', function (array $answer) {
+    Http::fake([director('some/write') => Http::sequence()->push('Bad Gateway', 502)->push(...$answer)]);
+    $page = keepingPage();
+    foreach ([1, 2] as $try) {
+        try {
+            $page->send(['a' => 1]);
+        } catch (Throwable) {
+        }
+    }
+
+    expect($page->keptKeys)->toBe([]);
+})->with([
+    'answered' => [[['ok' => true], 201]],
+    'replayed' => [[['ok' => true], 200]],
+    'refused' => [[['error' => 'x', 'code' => 'forbidden', 'detail' => 'x'], 403]],
+    'invalid' => [[['error' => 'x', 'code' => 'invalid_request', 'detail' => 'x'], 422]],
+]);
+
+it('gives a request the same key until it is answered, another request another, and the same one pressed after its answer a new one', function () {
+    Http::fake([director('some/write') => Http::sequence()->push('Bad Gateway', 502)->push(['ok' => true], 201)->push(['ok' => true], 201)->push(['ok' => true], 201)]);
+    $page = keepingPage();
+    foreach ([['a' => 1], ['a' => 1], ['b' => 1], ['a' => 1]] as $body) {
+        try {
+            $page->send($body);
+        } catch (Throwable) {
+        }
+    }
+
+    [$lost, $answered, $other, $again] = keysSent();
+    expect($answered)->toBe($lost)->and($other)->not->toBe($lost)->and($again)->not->toBe($lost)->and($again)->not->toBe($other);
+});
+
+it('takes the same content in another order for the same request, and keeps maps apart from lists', function () {
+    $page = keepingPage();
+    expect($page::of(['meta' => ['a' => '1', 'b' => ['x' => 1, 'y' => 2]], 'list' => [1, 2]]))->toBe($page::of(['list' => [1, 2], 'meta' => ['b' => ['y' => 2, 'x' => 1], 'a' => '1']]))
+        ->and($page::of(['list' => [2, 1]]))->not->toBe($page::of(['list' => [1, 2]]))
+        ->and($page::of(['m' => [1 => 'b', 0 => 'a']]))->not->toBe($page::of(['m' => ['a', 'b']]));
+});
+
+it('gives the same request made for two purposes two keys', function () {
+    Http::fake([director('some/write') => Http::response('Bad Gateway', 502)]);
+    $page = keepingPage();
+    // Neither is answered, so only what each is for tells them apart.
+    foreach (['for one', 'for another'] as $for) {
+        try {
+            $page->send(['a' => 1], $for);
+        } catch (Throwable) {
+        }
+    }
+
+    expect(array_unique(keysSent()))->toHaveCount(2);
+});
+
+it('takes a Director with no installation to prove it for another one at another address', function () {
+    app(ConnectionStore::class)->saveDevice('http://director.test', 'csd_mac', 'cred_mac', 'mac', '');
+    $page = keepingPage();
+    app(ConnectionStore::class)->saveDevice('http://moved.example.ts.net', 'csd_mac', 'cred_mac', 'mac', '');
+
+    expect(fn () => $page->send(['a' => 1]))->toThrow(PairedAgain::class);
+});

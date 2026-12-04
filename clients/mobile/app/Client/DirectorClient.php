@@ -18,6 +18,11 @@ class DirectorClient
 {
     public const string Prefix = '/api/v1/client/';
 
+    /**
+     * A lost answer to POST pairings: that route takes no Idempotency-Key, so asking again is a new code, not a replay.
+     */
+    public const string PairingLost = 'The code may have been made without reaching you. Asking again makes another one; a code nobody uses stops working within 10 minutes.';
+
     public function __construct(public readonly Connection $connection, private readonly int $timeout = 15) {}
 
     /**
@@ -171,13 +176,13 @@ class DirectorClient
      */
     public function write(string $path, array $body, string $key): WriteAnswer
     {
-        $response = $this->send(fn (PendingRequest $request) => $request->withHeaders(['Idempotency-Key' => $key])
+        $response = $this->sendKeyed(fn (PendingRequest $request) => $request->withHeaders(['Idempotency-Key' => $key])
             ->withBody(json_encode((object) $body, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR), 'application/json')
-            ->post($this->url($path)));
+            ->post($this->url($path)), $key);
         $decoded = self::decode($response);
 
         if (! in_array($response->status(), [200, 201, 202], true)) {
-            throw self::refusal($response, $decoded);
+            throw $this->unanswered($response, $decoded, $key);
         }
 
         return new WriteAnswer($response->status(), $decoded, $response->header('Idempotent-Replayed') === 'true');
@@ -192,13 +197,13 @@ class DirectorClient
      */
     public function put(string $path, array $body, string $key, string $method = 'PUT'): array
     {
-        $response = $this->send(fn (PendingRequest $request) => $request->withHeaders(['Idempotency-Key' => $key])
+        $response = $this->sendKeyed(fn (PendingRequest $request) => $request->withHeaders(['Idempotency-Key' => $key])
             ->withBody(json_encode((object) $body, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR), 'application/json')
-            ->send($method, $this->url($path)));
+            ->send($method, $this->url($path)), $key);
         $decoded = self::decode($response);
 
         if ($response->status() !== 200) {
-            throw self::refusal($response, $decoded);
+            throw $this->unanswered($response, $decoded, $key);
         }
 
         return $decoded;
@@ -212,11 +217,11 @@ class DirectorClient
      */
     public function remove(string $path, string $key): array
     {
-        $response = $this->send(fn (PendingRequest $request) => $request->withHeaders(['Idempotency-Key' => $key])->delete($this->url($path)));
+        $response = $this->sendKeyed(fn (PendingRequest $request) => $request->withHeaders(['Idempotency-Key' => $key])->delete($this->url($path)), $key);
         $decoded = self::decode($response);
 
         if ($response->status() !== 200) {
-            throw self::refusal($response, $decoded);
+            throw $this->unanswered($response, $decoded, $key);
         }
 
         return $decoded;
@@ -268,6 +273,64 @@ class DirectorClient
         $decoded = json_decode($response->body(), true);
 
         return Json::record($decoded);
+    }
+
+    /**
+     * A write that was not accepted. An answer below 500 is the Director's refusal: nothing was recorded. So is a
+     * gateway_* one, which comes before anything is written, unless an earlier try under this key went unanswered: it
+     * comes before the key is looked up too, so it says nothing about that try. Any other 5xx may come after the write
+     * was recorded (a proxy's 502, a failure while answering). A lost answer keeps its key, and asking again replays
+     * (§7.1).
+     *
+     * @param  array<string, mixed>  $body
+     */
+    private function unanswered(Response $response, array $body, string $key): DirectorRefused|DirectorUnavailable
+    {
+        $refusal = self::refusal($response, $body);
+        if ($response->status() < 500 || (str_starts_with($refusal->errorCode, 'gateway_') && ! $this->unsure($key))) {
+            return $refusal;
+        }
+        $this->markUnsure($key);
+
+        // Its own words only when it had some: a proxy's 502 has none.
+        $why = in_array($refusal->errorCode, ['director_error', 'unexpected_answer'], true) ? '' : ' '.$refusal->explain();
+
+        return DirectorUnavailable::answeredWith($response->status(), 'The Director\'s answer was lost ('.$response->status().').'.$why);
+    }
+
+    /**
+     * Send a write under its key, noting a try that got no answer at all.
+     *
+     * @param  callable(PendingRequest): Response  $call
+     */
+    private function sendKeyed(callable $call, string $key): Response
+    {
+        try {
+            return $this->send($call);
+        } catch (DirectorUnavailable $unavailable) {
+            $this->markUnsure($key);
+
+            throw $unavailable;
+        }
+    }
+
+    /**
+     * Keys a try under which went unanswered, for the launch: the keys themselves last no longer.
+     *
+     * @var array<string, true>
+     */
+    private static array $unanswered = [];
+
+    private function unsure(string $key): bool
+    {
+        return isset(self::$unanswered[$key]);
+    }
+
+    private function markUnsure(string $key): void
+    {
+        if ($key !== '') {
+            self::$unanswered[$key] = true;
+        }
     }
 
     /**

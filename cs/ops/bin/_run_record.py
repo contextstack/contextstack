@@ -91,7 +91,8 @@ def terminal(run_dir, ws, row, run_id, spec_id, task, started, check_window, tra
         "output_tokens": row.get("output_tokens"),
         **({"peak_rss_bytes": row["peak_rss_bytes"]} if row.get("peak_rss_bytes") is not None else {}),
         "terminal_state": state,
-        "cancel_reason": "SIGTERM" if state == "cancelled" else None,  # the gateway's cancel is a TERM
+        "cancel_reason": ("director_cancel" if row.get("reason") == "director_cancel" else "SIGTERM")
+        if state == "cancelled" else None,
         "started": stamp(started), "ended": stamp(ended), "seconds": round(ended - started, 6),
         "check_window": check_window,
     }

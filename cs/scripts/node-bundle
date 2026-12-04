@@ -5,7 +5,7 @@ Plan.CS.v2.1 section 7 "Packaging the rest", "Runtime inventory": an offline ima
 a release of the persistent ~/.contextstack layout (scripts/node-install). Stdlib only.
 
   node-bundle build [--target linux-aarch64|linux-x86_64|macos-aarch64|macos-x86_64] [--director-rs] [--client-web [--composer-auth FILE]] OUT_DIR
-      On a connected machine. Assembles in a system temp directory and moves the finished tree onto OUT_DIR
+      On a connected machine. Assembles in a temporary directory beside OUT_DIR and moves the finished tree onto OUT_DIR
       (must not exist) only at the end, so a failed build leaves nothing there:
         uv/uv            the uv binary for the target (GitHub release tarball, its .sha256 checked)
         python/<tag>/<archive>.tar.gz
@@ -53,7 +53,6 @@ a release of the persistent ~/.contextstack layout (scripts/node-install). Stdli
 """
 import argparse
 import ast
-import errno
 import hashlib
 import io
 import json
@@ -61,19 +60,22 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
-import tempfile
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
 CODE_ROOT = Path(__file__).resolve().parents[1]
+STAGING_PREFIX = ".node-bundle-"
 TRIPLE = {"linux-aarch64": "aarch64-unknown-linux-gnu", "linux-x86_64": "x86_64-unknown-linux-gnu",
           "macos-aarch64": "aarch64-apple-darwin", "macos-x86_64": "x86_64-apple-darwin"}
 UV_RELEASES = "https://github.com/astral-sh/uv/releases/download"
-EXCLUDE = ("ledger/", "specs/", "tasks/")  # the estate's records: a node carries none (phase 6, ADR 0009)
+EXCLUDE = ("ledger/", "specs/", "tasks/",
+           "tools/bin/browser_session.fixtures/",  # fake brokers used by tests
+           "tools/defuddle/node_modules/.bin/")  # extract.mjs imports defuddle/node directly
 EXCLUDE_FILES = ("ESTATE",)  # an install names itself in config/ESTATE; the checkout's "dev" never ships
 REQUIRES_TREES = ("tools/defuddle/node_modules",)  # built by requires_trees() (npm ci); gitignored but bundled on purpose
 # bin/<name>: (build argv, cwd relative to the repo, built file relative to the repo)
@@ -191,11 +193,12 @@ def release_files():
                              capture_output=True, check=True).stdout
         found = out.decode("utf-8").split("\0")
     else:
-        found = [str(p.relative_to(CODE_ROOT)) for p in CODE_ROOT.rglob("*") if p.is_file()]
-    rels = {r for r in found if r and r not in EXCLUDE_FILES and not r.startswith(EXCLUDE) and not r.startswith(REQUIRES_TREES)}
+        found = [str(p.relative_to(CODE_ROOT)) for p in CODE_ROOT.rglob("*") if p.is_symlink() or p.is_file()]
+    rels = {r for r in found if r and r not in EXCLUDE_FILES and not r.startswith(REQUIRES_TREES)}
     for tree in REQUIRES_TREES:
-        rels.update(str(p.relative_to(CODE_ROOT)) for p in (CODE_ROOT / tree).rglob("*") if p.is_file())
-    return sorted(r for r in rels if "__pycache__" not in r and (CODE_ROOT / r).is_file())
+        rels.update(str(p.relative_to(CODE_ROOT)) for p in (CODE_ROOT / tree).rglob("*"))
+    return sorted(r for r in rels if not r.startswith(EXCLUDE) and "__pycache__" not in r
+                  and ((CODE_ROOT / r).is_symlink() or (CODE_ROOT / r).is_file()))
 
 
 def bundle_tree_porcelain(extra_paths=()):
@@ -240,7 +243,8 @@ def build_client_web(dest, composer_auth=None):
     """dest/ = client-web ready to serve: committed files, vendor (no dev), built assets, package manifests.
     Returns bundle.json's "client_web" entry."""
     src = CODE_ROOT.parent / CLIENT_WEB_SRC
-    for rel in client_web_files(src):
+    source_files = client_web_files(src)
+    for rel in source_files:
         (dest / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src / rel, dest / rel, follow_symlinks=False)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "DIRECTOR_", "DB_", "APP_", "LARAVEL_"))}
@@ -256,6 +260,8 @@ def build_client_web(dest, composer_auth=None):
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
         shutil.rmtree(dest / "node_modules", ignore_errors=True)
+    for rel in source_files:
+        require_staged_file(dest / rel)
     missing = [n for n in CLIENT_WEB_NEEDS if not (dest / n).is_file()]
     if missing:
         sys.exit("node-bundle: the client-web build has no %s" % ", ".join(missing))
@@ -290,29 +296,82 @@ def build_binaries(target, dest, optional=()):
     return built
 
 
+def require_staged_file(path):
+    if not (path.is_symlink() or path.is_file()):
+        sys.exit("node-bundle: staged file missing or unusable: %s" % path)
+
+
+def staged_hash(path):
+    require_staged_file(path)
+    try:
+        if path.is_symlink():
+            return hashlib.sha256(("symlink:" + os.readlink(path)).encode()).hexdigest()
+        return sha256(path)
+    except OSError as error:
+        sys.exit("node-bundle: cannot hash staged file %s: %s" % (path, error))
+
+
+def copy_parent_link(relative, root):
+    path = root / relative
+    if not path.is_symlink() or ".." not in Path(os.readlink(path)).parts:
+        return
+    error = f"node-bundle: staged link must resolve to a file inside the bundle: {path}"
+    # Resolve one component at a time so even intermediate links stay in staging.
+    target, pending = root, list(relative.parts)
+    links = 0
+    while pending:
+        part, *pending = pending
+        if part == "..":
+            if target == root:
+                sys.exit(error)
+            target = target.parent
+            continue
+        child = target / part
+        if child.is_symlink():
+            link = Path(os.readlink(child))
+            links += 1
+            if link.is_absolute() or links > 40:
+                sys.exit(error)
+            pending = list(link.parts) + pending
+        else:
+            if pending and not child.is_dir():
+                sys.exit(error)
+            target = child
+    if not target.is_file():
+        sys.exit(error)
+    path.unlink()
+    shutil.copy2(target, path)
+
+
 def stage(out, target, bins):
     """Write OUT/release/ (cs/, bin/, gateway/models.json, tracing/) from this checkout and `bins` {name: file}.
     Returns (files {"release/<rel>": sha256}, binaries [{name, path, bundled, reason?}])."""
-    rel_root, files = out / "release", {}
+    rel_root = out / "release"
+    # Include the already built payload (such as client-web's vendor and assets).
+    staged = {p for p in rel_root.rglob("*") if p.is_symlink() or p.is_file()}
     for rel in release_files():
         dst = rel_root / KIT / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(CODE_ROOT / rel, dst, follow_symlinks=False)
+        staged.add(dst)
     extension = CODE_ROOT.parent / "clients/chrome-extension"
     extension_dst = rel_root / "chrome-extension"
     extension_dst.mkdir(parents=True, exist_ok=True)
     for name in ("manifest.json", "worker.js", "browser.mjs", "form-action.mjs",
                  "permissions.html", "permissions.js"):
         shutil.copy2(extension / name, extension_dst / name)
+        staged.add(extension_dst / name)
     models = CODE_ROOT.parent / "gateway/models.json"
     (rel_root / "gateway").mkdir(parents=True, exist_ok=True)
     shutil.copy2(models, rel_root / "gateway/models.json")
+    staged.add(rel_root / "gateway/models.json")
     (rel_root / "tracing").mkdir(parents=True, exist_ok=True)
     for rel in TRACE_FILES:
         src = CODE_ROOT.parent / rel
         if not src.is_file() or (rel == TRACE_CHECKER and not os.access(src, os.X_OK)):
             sys.exit("node-bundle: required release file missing or unusable: %s" % src)
         shutil.copy2(src, rel_root / rel)
+        staged.add(rel_root / rel)
     binaries = []
     ship = list(BINARIES)
     for flag, spec in OPTIONAL_BINARIES.items():
@@ -335,28 +394,26 @@ def stage(out, target, bins):
         dst.parent.mkdir(parents=True, exist_ok=True)
         if Path(src).resolve() != dst.resolve():
             shutil.copy2(src, dst)
+        staged.add(dst)
         binaries.append({"name": name, "path": "bin/" + name, "bundled": True})
-    bin_dir = rel_root / "bin"
-    if any(b["name"] in TARGET_LINKS and b["bundled"] for b in binaries):
-        tr = rel_root / "target" / "release"
-        tr.mkdir(parents=True, exist_ok=True)
-        for name in ("cs-tools", "cs-sandbox"):
-            src = bin_dir / name
-            if not src.is_file():
-                continue
-            dst = rel_root / TARGET_LINKS[name]
-            if dst.exists() or dst.is_symlink():
-                dst.unlink()
-            try:
-                os.link(src, dst)
-            except OSError:
-                shutil.copy2(src, dst)
-    for p in sorted(rel_root.rglob("*")):
-        rel = p.relative_to(rel_root)
-        if p.is_symlink():
-            files["release/" + str(rel)] = hashlib.sha256(("symlink:" + os.readlink(p)).encode()).hexdigest()
-        elif p.is_file():
-            files["release/" + str(rel)] = sha256(p)
+    for binary in binaries:
+        link = TARGET_LINKS.get(binary["name"])
+        if not (link and binary["bundled"]):
+            continue
+        src, dst = rel_root / binary["path"], rel_root / link
+        require_staged_file(src)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+        staged.add(dst)
+    root = out.resolve()
+    for path in sorted(staged):
+        copy_parent_link(path.relative_to(out), root)
+    files = {p.relative_to(out).as_posix(): staged_hash(p) for p in sorted(staged)}
     return files, binaries
 
 
@@ -403,45 +460,27 @@ def python_download(uv, version, target):
     sys.exit("node-bundle: uv %s has no download named %s (uv python list --all-platforms --all-versions)" % (uv, key))
 
 
-def incoming_path(dest):
-    """A same-filesystem sibling of dest, used only when the temp dir is on another volume."""
-    dest = Path(dest)
-    return dest.with_name(".%s.incoming.%d" % (dest.name, os.getpid()))
-
-
-def discard_partial(staging, dest):
-    """Remove a failed build's temp dir and any half-copied sibling. Never removes a finished dest."""
-    staging, dest = Path(staging), Path(dest)
-    if staging.exists() and not (dest.exists() and os.path.samefile(staging, dest)):
-        shutil.rmtree(staging, ignore_errors=True)
-    inc = incoming_path(dest)
-    if inc.exists() and not inc.is_symlink() and not (dest.exists() and os.path.samefile(inc, dest)):
-        shutil.rmtree(inc, ignore_errors=True)
-
-
 def place_bundle(staging, dest):
-    """Move a finished bundle onto dest. The name appears only once the tree is complete."""
-    staging, dest = Path(staging), Path(dest)
+    """Rename a verified bundle into place on the same filesystem."""
     if dest.exists():
         sys.exit("node-bundle: %s exists; choose a new directory" % dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.rename(staging, dest)
-        return
-    except OSError as error:
-        if error.errno != errno.EXDEV:
-            raise
-    inc = incoming_path(dest)
-    try:
-        if inc.exists():
-            shutil.rmtree(inc)
-        shutil.copytree(staging, inc, symlinks=True)
-        os.rename(inc, dest)
-    except BaseException:
-        if inc.exists() and not inc.is_symlink():
-            shutil.rmtree(inc, ignore_errors=True)
-        raise
-    shutil.rmtree(staging, ignore_errors=True)
+    os.rename(staging, dest)
+
+
+def reject_unrecorded_files(staging, recorded):
+    def walk_error(error):
+        raise error
+
+    for root, dirs, files in os.walk(staging / "release", onerror=walk_error):
+        directory = Path(root)
+        for name in files + [name for name in dirs if (directory / name).is_symlink()]:
+            rel = (directory / name).relative_to(staging).as_posix()
+            if rel not in recorded:
+                sys.exit("node-bundle: unrecorded staged file: %s" % rel)
+
+
+def terminate(signum, _frame):
+    sys.exit(128 + signum)
 
 
 def _assemble(a, out, target, uv, uvver, version):
@@ -520,19 +559,30 @@ def build(a):
         sys.exit("node-bundle: --director-rs is built only for this host's target (%s), not %s" % (host_target(), target))
     extra = ([OPTIONAL_BINARIES["director-rs"][0]] if a.director_rs else []) + ([CLIENT_WEB_SRC] if a.client_web else [])
     refuse_dirty_tree(getattr(a, "allow_dirty", False), extra)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    sys.path.insert(0, str(CODE_ROOT / "ops/bin"))
+    from _locked_staging import locked_staging, sweep_staging
+
+    sweep_staging(out.parent, STAGING_PREFIX, owner="node-bundle")
     version = (CODE_ROOT / ".python-version").read_text(encoding="utf-8").strip()
     tools = manifest_tools()
     _, external = python_closure(tools)
     if external:
         sys.exit("node-bundle: non-stdlib imports, cannot bundle without dependencies: %s" % json.dumps(external))
     uv, uvver = uv_version()
-    staging = Path(tempfile.mkdtemp(prefix="node-bundle-"))
-    try:
+    with locked_staging(out.parent, STAGING_PREFIX, owner="node-bundle") as (scratch, _):
+        # The pruner scans direct children for bundle.json.
+        staging = scratch / "bundle"
+        staging.mkdir(mode=0o700)
         rid, tag, files, binaries = _assemble(a, staging, target, uv, uvver, version)
+        recorded = json.loads((staging / "bundle.json").read_text(encoding="utf-8"))["files"]
+        if recorded != files:
+            sys.exit("node-bundle: bundle.json does not match the staged file list and hashes")
+        for rel, want in recorded.items():
+            if staged_hash(staging / rel) != want:
+                sys.exit("node-bundle: staged file sha256 differs: %s" % rel)
+        reject_unrecorded_files(staging, recorded)
         place_bundle(staging, out)
-    except BaseException:
-        discard_partial(staging, out)
-        raise
     if a.publish_dir:
         from node_publish import publish
         publish(out, a.publish_dir, a.channel)
@@ -670,6 +720,8 @@ def main():
     v.add_argument("bundle")
     v.add_argument("prefix", metavar="release")
     a = ap.parse_args()
+    if a.cmd == "build":
+        signal.signal(signal.SIGTERM, terminate)
     return {"build": build, "deps": deps, "verify": verify}[a.cmd](a)
 
 

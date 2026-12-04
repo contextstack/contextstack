@@ -6,11 +6,13 @@ When target/release/cs-tools is already built, the same file must also match `ya
 publish() records one platform; merge() is what the final CI job runs. Scratch dirs are tempfile.
 """
 import importlib.util
+from importlib.machinery import SourceFileLoader
 import json
 import os
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 sys.path.insert(0, str(next(p / "tasks/regressions/_lib" for p in Path(__file__).resolve().parents if (p / "tasks/regressions/_lib").is_dir())))  # frozen copies too
@@ -247,6 +249,68 @@ def bundle(root, target, version, commit, marker):
         'target': target, 'release': version, 'code_commit': commit}))
     (path / 'marker').write_text(marker)
     return path
+
+
+def archive_contract(publisher):
+    loader = SourceFileLoader('node_bundle', str(SCRIPTS / 'node-bundle'))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    builder = importlib.util.module_from_spec(spec)
+    loader.exec_module(builder)
+    with scratch_dir(prefix='release-links-') as tmp:
+        root = Path(tmp)
+        target = 'macos-aarch64'
+        staged = bundle(root, target, 'v0.4.0-rc.3', 'abc123', 'links')
+        payload = staged / 'release/client-web/vendor'
+        (payload / 'bin').mkdir(parents=True)
+        executable = payload / 'script'
+        executable.write_text('fixture executable')
+        executable.chmod(0o755)
+        shim = payload / 'bin/script'
+        shim.symlink_to('../script')
+        direct = payload / 'direct'
+        direct.symlink_to('script')
+        files, _ = builder.stage(staged, target, {'cs-tools': executable})
+        check(not shim.is_symlink() and shim.read_bytes() == executable.read_bytes()
+              and shim.stat().st_mode == executable.stat().st_mode, 'parent link was not copied')
+        check(files[shim.relative_to(staged).as_posix()] == builder.sha256(executable), 'copied file hash')
+        check(not (staged / 'release/cs/tools/bin/browser_session.fixtures').exists(), 'browser test fixtures shipped')
+        check(not (staged / 'release/cs/tools/defuddle/node_modules/.bin').exists(), 'npm shims shipped')
+        public = root / 'public'
+        index = publisher.publish(staged, public, 'latest')
+        archive = public / index['platforms'][target]['tarball']
+        with tarfile.open(archive, 'r:gz') as tar:
+            members = tar.getmembers()
+            check(tar.getmember('release/client-web/vendor/direct').issym(), 'plain relative symlink lost')
+            check(tar.getmember('release/target/release/cs-tools').islnk(), 'binary hard link lost')
+            for member in members:
+                # The v0.3.0 updater's original archive check.
+                path = Path(member.name)
+                if path.is_absolute() or ".." in path.parts or not (member.isfile() or member.isdir() or member.issym() or member.islnk()):
+                    raise ValueError("unsafe bundle archive member")
+                if member.issym() or member.islnk():
+                    link = Path(member.linkname)
+                    if link.is_absolute() or ".." in link.parts:
+                        raise ValueError("unsafe bundle archive link")
+
+        bad = payload / 'bin/outside'
+        bad.symlink_to('../../../../../outside')
+        try:
+            builder.copy_parent_link(bad.relative_to(staged), staged.resolve())
+        except SystemExit as error:
+            check('inside the bundle' in str(error), str(error))
+        else:
+            fail('staging copied an escaping link')
+        for link in ('../script', str(executable)):
+            bad.unlink()
+            bad.symlink_to(link)
+            refused = root / 'refused'
+            try:
+                publisher.publish(staged, refused, 'latest')
+            except ValueError as error:
+                check('unsafe bundle archive link' in str(error), str(error))
+            else:
+                fail('published a bundle incompatible with v0.3.0')
+            check(not list(refused.iterdir()), 'failed publish left release artifacts')
 
 
 def workflow_contract():
@@ -512,7 +576,9 @@ def main():
           ', '.join(integrity_assertions(load_workflow(WORKFLOW))))
     workflow_contract()
     gate_contract()
-    merge_contract(load_publisher())
+    publisher = load_publisher()
+    archive_contract(publisher)
+    merge_contract(publisher)
     print('PASS: three-target matrix, publish-dir build, merged channel manifests')
 
 

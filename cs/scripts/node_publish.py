@@ -5,6 +5,7 @@ import re
 import sys
 from pathlib import Path
 import tarfile
+from tempfile import TemporaryDirectory
 
 
 PLATFORMS = ('linux-aarch64', 'linux-x86_64', 'macos-aarch64')
@@ -34,9 +35,19 @@ def publish(bundle, destination, channel):
     if (index.get('version'), index.get('commit')) != (version, commit):
         index = {'version': version, 'commit': commit, 'platforms': {}}
     name = f'contextstack-{target}.tar.gz'
-    with tarfile.open(destination / name, 'w:gz') as tar:
-        for child in sorted(bundle.iterdir()):
-            tar.add(child, arcname=child.name)
+    with TemporaryDirectory(prefix='.node-publish-', dir=destination) as scratch:
+        archive = Path(scratch) / name
+        with tarfile.open(archive, 'w:gz') as tar:
+            for child in sorted(bundle.iterdir()):
+                tar.add(child, arcname=child.name)
+        # v0.3.0 rejects these linknames before extraction.
+        with tarfile.open(archive, 'r:gz') as tar:
+            for member in tar:
+                if member.issym() or member.islnk():
+                    link = Path(member.linkname)
+                    if link.is_absolute() or '..' in link.parts:
+                        raise ValueError(f'unsafe bundle archive link: {member.name} -> {member.linkname}')
+        archive.replace(destination / name)
     checksum = _sha256(destination / name)
     (destination / (name + '.sha256')).write_text(f'{checksum}  {name}\n')
     index['platforms'][target] = {'tarball': name, 'sha256': checksum}

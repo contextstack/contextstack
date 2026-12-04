@@ -208,8 +208,8 @@ class NewLane extends DirectorScreen
 
         try {
             $answer = $this->director()->write('intents', ['node' => $this->node, 'lane' => $lane, 'meta' => ['source' => 'client-mobile-lane']], $this->submitKey);
-        } catch (DirectorUnavailable) {
-            $this->problem = 'The Director could not be reached, so the lane may not have started. Starting again is safe.';
+        } catch (DirectorUnavailable $failure) {
+            $this->problem = $this->sayLost($failure, 'the lane may not have started', 'Starting again is safe.');
 
             return;
         } catch (DirectorRefused $refused) {

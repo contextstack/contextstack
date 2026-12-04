@@ -380,6 +380,27 @@ def _(ctx):
         stamped_bundle(ctx, n, again, a.json["intent"]["intent_id"], n.job(first["job_id"])["files"])
 
 
+@case(C, "work", "retry-writes")
+def _(ctx):
+    """Run Again and additional jobs retain read-only metadata."""
+    n, c = ctx.node(), owner(ctx)
+    files = c.upload_bundle()
+    body = {"node": n.name, "spec": "spec.yaml", "task": "tasks/t"}
+    for original, requested in (("false", None), ("false", "true"), ("true", "false")):
+        first = c.submit(n.name, files=files, meta={"writes": original}).json
+        source = {"from_job": first["jobs"][0]["job_id"]}
+        route = "intents/%s/jobs" % first["intent"]["intent_id"]
+        meta = {} if requested is None else {"writes": requested}
+        for path, bundle in (("intents", source), (route, source), (route, {"files": files})):
+            a = c.call("POST", path, body={**body, **bundle, "meta": meta}, key=new_key())
+            ctx.expect(a.status == 201, "retry accepted", a)
+            if a.status == 201:
+                job = a.json["jobs"][0] if path == "intents" else a.json
+                seen = c.call("GET", "jobs/" + job["job_id"]).json
+                ctx.expect(seen["meta"].get("writes") == "false",
+                           f"retry stays read-only with original={original}, requested={requested}", seen)
+
+
 @case(C, "work", "uploaded-missing-check")
 def _(ctx):
     """Uploads default a missing check only when the spec names the task; existing checks stay exact."""
@@ -1704,6 +1725,8 @@ def builtin_lane(ctx):
         form = {"title": "Hello WORLD!", "goal": "Make it work.\n", "repo": "project", "lane": "hello-world"}
         if agent:
             form["agent"] = agent
+        if agent == "reviewer":
+            form["check"] = "#!/bin/sh\necho reviewer-check\nexit 0\n"
         key = new_key()
         body = {"node": n.name, "lane": form}
         a = c.call("POST", "intents", body=body, key=key)
@@ -1712,8 +1735,10 @@ def builtin_lane(ctx):
             continue
         intent, job = a.json["intent"], a.json["jobs"][0]
         prefix = "jobs/%s/files/" % job["job_id"]
-        ctx.expect(intent["meta"]["writes"] == ("false" if agent == "reviewer" else "true"),
+        writes = "false" if agent == "reviewer" else "true"
+        ctx.expect(intent["meta"]["writes"] == writes,
                    "built-in intent records whether its agent writes", intent)
+        ctx.expect(job["meta"]["writes"] == writes, "job carries the agent writes setting", job)
         get = lambda path: c.call("GET", prefix + path).body.decode()
         spec = get("spec.yaml")
         model, turns, seconds = ("cursor-codex", 150, 1800) if agent == "reviewer" else ("cursor-sol", 300, 3600)
@@ -1728,7 +1753,7 @@ def builtin_lane(ctx):
         expected_prompt = {None: "worker on one lane", "coder": "coding worker", "reviewer": "code reviewer"}[agent]
         ctx.expect(expected_prompt in prompt, "profile or default prompt", prompt)
         if agent == "reviewer":
-            ctx.expect("read-only" in get("tasks/hello-world/check"), "read-only guard")
+            ctx.expect(get("tasks/hello-world/check") == form["check"], "reviewer check preserved verbatim")
         if agent:
             ctx.expect(intent["meta"].get("agent") == agent and len(intent["meta"].get("agent_sha256", "")) == 64,
                        "profile identity and digest", intent)

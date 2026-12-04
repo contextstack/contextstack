@@ -522,8 +522,11 @@ def one_executor_trial(rel, spec_text, task, n, job_id="", external_effects=None
     for key in ("conversation_id", "turn_id", "agent"):
         if order.get(key):
             payload[key] = order[key]
-    if isinstance(order.get("writes"), bool):
-        payload["writes"] = order["writes"]
+    writes = order.get("writes")
+    if isinstance(writes, bool):
+        payload["writes"] = writes
+    elif writes == "false":
+        payload["writes"] = False
     if order.get("grant"):
         payload["grant"] = order["grant"]
     env = child_env(job_id, external_effects)

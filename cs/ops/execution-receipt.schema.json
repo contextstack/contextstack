@@ -346,6 +346,10 @@
           "deadline": {
             "type": "number"
           },
+          "read_only_baseline_sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
           "writer_reply": {
             "type": "string"
           },

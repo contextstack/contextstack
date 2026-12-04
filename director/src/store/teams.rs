@@ -141,11 +141,7 @@ fn attribute_work(db: &Connection, table: &str, scope: &OrgScope) -> Result<()> 
         .and_then(|(_, rest)| rest.strip_suffix(')'))
         .ok_or_else(|| invalid("unexpected v10 work table definition"))?;
     let indexes = table_indexes(db, table)?;
-    let columns: String = db.query_row(
-        "SELECT group_concat(printf('\"%w\"', name) ORDER BY cid) FROM pragma_table_info(?1)",
-        [table],
-        |row| row.get(0),
-    )?;
+    let columns = table_columns(db, table)?;
     db.execute_batch(&format!(
         "CREATE TABLE migration_v11 (responsible_member_id TEXT, {body},
             FOREIGN KEY (org_id,responsible_member_id) REFERENCES members(org_id,id))"
@@ -307,16 +303,19 @@ fn rebuild(
     db.execute_batch(&format!(
         "CREATE TABLE migration_v10 ({columns}{body}{constraints})"
     ))?;
-    let insert = if access {
-        format!(
-            "INSERT INTO migration_v10 SELECT ?1, ?2, old.* FROM {table} old ORDER BY old.rowid"
-        )
-    } else if table == "nodes" {
-        format!(
-            "INSERT INTO migration_v10 SELECT ?1, NULL, old.* FROM {table} old ORDER BY old.rowid"
-        )
-    } else {
-        format!("INSERT INTO migration_v10 SELECT ?1, old.* FROM {table} old ORDER BY old.rowid")
+    let old_columns = table_columns(db, table)?;
+    let insert = match table {
+        // These tables copy rowid through their INTEGER PRIMARY KEY column.
+        "nodes" => format!("INSERT INTO migration_v10 SELECT ?1, NULL, old.* FROM {table} old"),
+        "changes" => format!("INSERT INTO migration_v10 SELECT ?1, old.* FROM {table} old"),
+        _ if access => format!(
+            "INSERT INTO migration_v10 (rowid,org_id,member_id,{old_columns})
+             SELECT old.rowid, ?1, ?2, old.* FROM {table} old"
+        ),
+        _ => format!(
+            "INSERT INTO migration_v10 (rowid,org_id,{old_columns})
+             SELECT old.rowid, ?1, old.* FROM {table} old"
+        ),
     };
     db.execute(&insert, rusqlite::params_from_iter(bindings))?;
     let copied: i64 = db.query_row("SELECT count(*) FROM migration_v10", [], |r| r.get(0))?;
@@ -332,6 +331,14 @@ fn rebuild(
         db.execute_batch(&index)?;
     }
     Ok(())
+}
+
+fn table_columns(db: &Connection, table: &str) -> Result<String> {
+    db.query_row(
+        "SELECT group_concat(printf('\"%w\"', name) ORDER BY cid) FROM pragma_table_info(?1)",
+        [table],
+        |row| row.get(0),
+    )
 }
 
 fn table_indexes(db: &Connection, table: &str) -> Result<Vec<String>> {

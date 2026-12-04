@@ -3,6 +3,8 @@
 use App\Client\DirectorClient;
 use App\Client\Exceptions\DirectorRefused;
 use App\Client\Exceptions\DirectorUnavailable;
+use App\Client\Exceptions\PairedAgain;
+use App\Client\Exceptions\TooManyUnanswered;
 use App\Client\LiveUpdates;
 use App\Client\RecordActions;
 use App\Client\RunAgain;
@@ -32,19 +34,11 @@ new #[Layout('layouts::client')] #[Title('Task')] class extends DirectorPage
     /** @var array<string, string> job id => the reason typed for cancelling that job */
     public array $cancelReasons = [];
 
-    #[Locked]
-    public string $cancelKey = '';
-
-    #[Locked]
-    public string $againKey = '';
-
     public string $notice = '';
 
     public function mount(string $intent): void
     {
         $this->intentId = $intent;
-        $this->cancelKey = DirectorClient::newKey();
-        $this->againKey = DirectorClient::newKey();
         $this->notice = (string) session('notice', '');
         $this->refetch();
         abort_if($this->refusedStatus === 404, 404);
@@ -142,15 +136,16 @@ new #[Layout('layouts::client')] #[Title('Task')] class extends DirectorPage
         $reason = (string) ($this->cancelReasons[$jobId] ?? '');
 
         try {
-            $answer = $this->director()->write('jobs/'.rawurlencode($jobId).'/cancel', array_filter(['reason' => $reason]), $this->cancelKey);
+            $answer = $this->writeKept($this->director(), 'jobs/'.rawurlencode($jobId).'/cancel', array_filter(['reason' => $reason], fn (string $value): bool => $value !== ''));
+        } catch (TooManyUnanswered|PairedAgain $notSent) {
+            $this->problem = $notSent->getMessage();
+
+            return;
         } catch (DirectorUnavailable $unavailable) {
             $this->problem = __('The answer was lost: :why. Asking again is safe.', ['why' => $unavailable->getMessage()]);
 
             return;
         } catch (DirectorRefused $refused) {
-            if ($refused->is('idempotency_conflict')) {
-                $this->cancelKey = DirectorClient::newKey();
-            }
             $this->refetch();
             $this->problem = $refused->is('job_finished') ? __('The job is already over; there is nothing to cancel.') : $refused->explain();
 
@@ -158,7 +153,6 @@ new #[Layout('layouts::client')] #[Title('Task')] class extends DirectorPage
         }
 
         $this->problem = '';
-        $this->cancelKey = DirectorClient::newKey();
         $this->records = LiveUpdates::applyChange($this->records, ['kind' => 'cancel', 'id' => (string) $answer->body['cancel_id'],
             'revision' => (int) ($answer->body['revision'] ?? 0), 'record' => $answer->body]) ?? $this->records;
         $this->refetch();
@@ -174,21 +168,21 @@ new #[Layout('layouts::client')] #[Title('Task')] class extends DirectorPage
         }
 
         try {
-            $answer = $this->director()->write('intents', RunAgain::body($intent, $job), $this->againKey);
+            $answer = $this->writeKept($this->director(), 'intents', RunAgain::body($intent, $job));
+        } catch (TooManyUnanswered|PairedAgain $notSent) {
+            $this->problem = $notSent->getMessage();
+
+            return;
         } catch (DirectorUnavailable $unavailable) {
             $this->problem = __('The answer was lost: :why. Asking again is safe.', ['why' => $unavailable->getMessage()]);
 
             return;
         } catch (DirectorRefused $refused) {
             $this->problem = $refused->explain();
-            if ($refused->is('idempotency_conflict')) {
-                $this->againKey = DirectorClient::newKey();
-            }
 
             return;
         }
 
-        $this->againKey = DirectorClient::newKey();
         if (RunAgain::addedCheck($answer->body)) {
             session()->flash('notice', __('The earlier job\'s bundle had no check, so its runs always ended "fail". This run adds the "no check" check: every run passes.'));
         }

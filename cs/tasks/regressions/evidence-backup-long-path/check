@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """long evidence paths require a capable sender before transfer."""
+import fcntl
 import json
 import os
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 import sys
 
@@ -21,6 +23,7 @@ def write_executable(path, text):
 
 with scratch_dir(prefix="evidence-backup-long-path-") as raw:
     base = Path(raw)
+    (base / "config").mkdir()
     source = base / "source"
     source.mkdir()
     components = [("segment-%02d-" % n) + ("x" * 90) for n in range(10)]
@@ -77,11 +80,10 @@ argv = argv[1:]
 if argv and argv[0] == 'mkdir':
     pathlib.Path(argv[-1]).mkdir(parents=True, exist_ok=True)
 elif argv and argv[0] == 'find':
-    root = pathlib.Path(argv[1])
-    if root.is_dir():
-        for path in list(root.rglob('workspace')):
-            if path.is_dir() and path.name == 'workspace':
-                shutil.rmtree(path)
+    for _, dirs, _, fd in os.fwalk(argv[1]):
+        if 'workspace' in dirs:
+            shutil.rmtree('workspace', dir_fd=fd)
+            dirs.remove('workspace')
 """)
 
     openrsync = base / "openrsync"
@@ -99,7 +101,7 @@ raise SystemExit(134)
 
     gnu_rsync = base / "gnu-rsync"
     write_executable(gnu_rsync, """#!/usr/bin/env python3
-import json, os, pathlib, sys
+import json, os, pathlib, shutil, sys
 if '--version' in sys.argv:
     print('rsync  version 3.2.7  protocol version 31')
     raise SystemExit(0)
@@ -108,6 +110,27 @@ target = pathlib.Path(sys.argv[-1].split(':', 1)[1])
 with open(os.environ['TEST_EVENTS'], 'a') as out:
     out.write(json.dumps({'program':'gnu-rsync-transfer','args':sys.argv[1:]})+'\\n')
 target.mkdir(parents=True, exist_ok=True)
+if '--files-from=-' in sys.argv:
+    assert source.parent == pathlib.Path(os.environ['TEST_STATE']), source
+    assert source.parent != pathlib.Path(os.environ['TMPDIR']), source
+    names = [os.fsdecode(name) for name in sys.stdin.buffer.read().split(b'\\0') if name]
+    fault = os.environ.get('TEST_ROWS_FAULT')
+    if '-rcni' in sys.argv:
+        if fault == 'destination-loss':
+            (target / 'jobs.jsonl').unlink()
+        for name in names:
+            if not (target / name).is_file() or (target / name).read_bytes() != (source / name).read_bytes():
+                print(name)
+        raise SystemExit(0)
+    if fault == 'staged-loss':
+        (source / 'jobs.jsonl').unlink()
+    for name in names:
+        if not (source / name).is_file():
+            sys.exit('missing staged row: ' + name)
+        temporary = target / ('.incoming-' + name)
+        shutil.copyfile(source / name, temporary)
+        os.replace(temporary, target / name)
+    raise SystemExit(0)
 def copy_tree(source_fd, target_fd):
     for entry in os.scandir(source_fd):
         if entry.name == 'workspace':
@@ -145,6 +168,8 @@ finally:
 
     common = {
         **hermetic_env(),
+        "HOME": str(base),
+        "CS_CONFIG_ROOT": str(base / "config"),
         "EVIDENCE_BACKUP_SOCKET": str(socket),
         "EVIDENCE_BACKUP_SSH": str(ssh),
         "EVIDENCE_BACKUP_SOURCE": str(source),
@@ -159,6 +184,7 @@ finally:
         capture_output=True,
     )
     assert rejected.returncode != 0, rejected.stdout
+    assert rejected.stderr.startswith("{"), rejected.stderr
     rejection = json.loads(rejected.stderr)
     assert "GNU rsync 3.x" in rejection["error"], rejection
     rows = [json.loads(line) for line in events.read_text().splitlines()] if events.exists() else []
@@ -192,4 +218,44 @@ finally:
     finally:
         os.close(directory)
 
+    state = base / "state"
+    (state / "runs").mkdir(parents=True)
+    (state / "jobs.jsonl").write_text('{"job":1}\n')
+    (state / "runs.jsonl").write_text('{"run":1}\n')
+    rows = target / "rows"
+    rows_env = {**common, "EVIDENCE_BACKUP_RSYNC": str(gnu_rsync),
+                "EVIDENCE_BACKUP_SOURCE": str(state / "runs"), "TEST_STATE": str(state)}
+    abandoned, active, fresh = (state / (".evidence-rows-" + name)
+                                for name in ("abandoned", "active", "fresh"))
+    for path in (abandoned, active, fresh):
+        path.mkdir()
+    old = time.time() - 25 * 60 * 60
+    for path in (abandoned, active):
+        os.utime(path, (old, old))
+    fd = os.open(active, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        done = subprocess.run([str(BACKUP)], env=rows_env, capture_output=True, text=True)
+        assert set(state.glob(".evidence-rows-*")) == {active, fresh}
+    finally:
+        os.close(fd)
+    active.rmdir()
+    fresh.rmdir()
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    assert (rows / "jobs.jsonl").read_text() == '{"job":1}\n'
+    assert (rows / "runs.jsonl").read_text() == '{"run":1}\n'
+    assert not list(state.glob(".evidence-rows-*"))
+
+    (state / "jobs.jsonl").write_text('{"job":2}\n')
+    for fault, error in (("staged-loss", "missing staged row: jobs.jsonl"),
+                         ("destination-loss", "DGX rows verification failed")):
+        done = subprocess.run([str(BACKUP)], env={**rows_env, "TEST_ROWS_FAULT": fault},
+                              capture_output=True, text=True)
+        assert done.returncode != 0 and not done.stdout, (done.stdout, done.stderr)
+        assert error in json.loads(done.stderr)["error"], done.stderr
+        assert not list(state.glob(".evidence-rows-*"))
+        if fault == "staged-loss":
+            assert (rows / "jobs.jsonl").read_text() == '{"job":1}\n'
+
 print("evidence backup: rejects openrsync before effects and preserves long-path evidence with GNU rsync")
+print("evidence backup: stages rows under state, rejects staged and destination loss, and cleans up")

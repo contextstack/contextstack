@@ -247,25 +247,6 @@ fn budget(profile: &Value, harness_coder: bool, given: Option<&Value>) -> Result
     Ok(budget)
 }
 
-fn lane_check(check: Option<&str>, agent: Option<&str>, read_only: bool) -> String {
-    let mut check = if read_only && check.is_none_or(|s| s.trim().is_empty()) {
-        "#!/bin/sh\nexit 0\n".into()
-    } else {
-        script(check.unwrap_or(""))
-    };
-    if read_only {
-        let agent = agent.unwrap_or_default();
-        let mut sentinel = "CS_AGENT_INNER_CHECK".to_string();
-        while check.contains(&sentinel) {
-            sentinel.push('_');
-        }
-        check = format!(
-            "#!/bin/sh\n# agent {agent} is read-only (writes: false): the lane worktree must be unchanged\nif git rev-parse --is-inside-work-tree >/dev/null 2>&1 && [ -n \"$(git status --porcelain)\" ]; then\n  echo \"read-only agent {agent} changed the worktree:\"; git status --porcelain | head -20; exit 1\nfi\ninner=$(mktemp)\ncat > \"$inner\" <<'{sentinel}'\n{check}\n{sentinel}\nchmod +x \"$inner\"\n\"$inner\"\nstatus=$?\nrm -f \"$inner\"\nexit $status\n"
-        );
-    }
-    check
-}
-
 type BuiltBundle = (Map<String, Value>, Vec<(String, String, u32)>);
 
 pub(crate) fn unknown_template(model: &str) -> No {
@@ -367,11 +348,7 @@ pub fn build(input: &Value, code: &std::path::Path) -> Result<BuiltBundle, No> {
         agent == Some("coder") && model.starts_with("harness:"),
         m.get("budget"),
     )?;
-    let check = lane_check(
-        get("check")?.or(profile["check"].as_str()),
-        agent,
-        lane.is_some() && read_only,
-    );
+    let check = script(get("check")?.or(profile["check"].as_str()).unwrap_or(""));
     if let Some(system) = get("system")?.filter(|s| !s.is_empty()) {
         prompt = system.into();
     }
@@ -737,7 +714,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_defaults_overrides_and_guard() -> Result<(), String> {
+    fn profile_defaults_overrides_and_read_only_metadata() -> Result<(), String> {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let agents = dir.path().join("cs/agents");
         std::fs::create_dir_all(&agents).map_err(|e| e.to_string())?;
@@ -757,8 +734,8 @@ mod tests {
         assert_eq!(spec["budget"]["seconds"], 900);
         assert_eq!(spec["model"], "codex");
         assert_eq!(files[1].1, "INSPECTOR PROMPT\n");
-        assert!(files[3].1.contains("read-only"));
-        assert!(files[3].1.contains("test -f done.txt"));
+        assert_eq!(files[3].1, "#!/bin/sh\ntest -f done.txt\n");
+        assert_eq!(fields["meta"]["writes"], "false");
         assert_eq!(
             fields["meta"]["agent_sha256"],
             util::sha256_hex(data.as_bytes())

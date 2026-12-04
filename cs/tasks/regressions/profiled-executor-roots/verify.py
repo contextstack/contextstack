@@ -445,6 +445,20 @@ assert Path('answer.txt').read_text() == 'done\n'
     out = json.loads(r.stdout.splitlines()[-1])
     assert r.returncode != 0 and out['stop'] == 'check', (out, r.stderr)
     assert git(lane, 'rev-parse', 'HEAD') == head and 'commit' not in out['lane'], out
+    (lane / 'go.txt').write_text('pre-existing owner edit\n')
+    (task / 'check').write_text('#!/bin/sh\necho profile check ran\n')
+    r = subprocess.run(cli_command(sys.executable, ops / '_executor.py'), cwd=code_root, env=env, text=True,
+                       capture_output=True, timeout=60, input=json.dumps({
+                           'executor': 'opencode-go', 'task': str(task), 'spec': 'specs/lane.yaml',
+                           'writes': False, 'exp': 'FIXTURE-READ-ONLY', 'timeout_s': 15}))
+    out = json.loads(r.stdout.splitlines()[-1])
+    assert r.returncode == 1 and out['stop'] == 'check', (out, r.stderr)
+    run = state / 'runs' / out['run_id']
+    receipt = json.loads((run / 'execution-receipt.json').read_text())
+    assert receipt['finish']['mode'] == 'profiled' and receipt['finish']['read_only_baseline_sha256'], receipt
+    check = json.loads((run / 'check.json').read_text())
+    assert '"go.txt"' in check['output'] and 'profile check ran' not in check['output'], check
+    assert git(lane, 'rev-parse', 'HEAD') == head and 'commit' not in out['lane'], out
     # Profiled templates enforce memory_cap_mb on run_process.
     binary.write_text('#!' + sys.executable + '\nimport sys,time\nif "--version" in sys.argv:print("fixture");sys.exit()\nbuf=bytearray(16*1024*1024)\ntime.sleep(6)\n')
     (config / 'cli-pins.json').unlink(missing_ok=True)

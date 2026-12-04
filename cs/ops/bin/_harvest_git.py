@@ -34,7 +34,7 @@ def git(workspace, *args):
 
 
 def host_git(workspace, *args, git_dir=None, env=None, ident=(), index=None,
-             attributes=None, timeout=None, stdout=subprocess.PIPE):
+             attributes=None, timeout=None, stdout=subprocess.PIPE, pass_fds=()):
     """Run host Git with executable drivers disabled and only explicit Git overrides."""
     ws = Path(workspace).resolve()
     host_env = environment(env)
@@ -60,7 +60,7 @@ def host_git(workspace, *args, git_dir=None, env=None, ident=(), index=None,
     if args[0] == "diff":
         args = ("diff", "--no-textconv", "--no-ext-diff", *args[1:])
     return subprocess.run([*cmd, *ident, *args],
-                          stdout=stdout, **options)
+                          stdout=stdout, pass_fds=pass_fds, **options)
 
 
 def initialize(workspace, setup=None, commit=None):

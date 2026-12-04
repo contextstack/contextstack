@@ -1,5 +1,6 @@
 <?php
 
+use App\Client\Connection;
 use App\Client\ConnectionStore;
 use App\Client\Identity;
 use App\Client\InviteLink;
@@ -219,4 +220,25 @@ it('asks an unreachable Director who this device is once per request, however ma
     $this->get(route('intents.index'))->assertOk();
 
     expect(Http::recorded(fn (Request $request) => str_ends_with($request->url(), '/me')))->toHaveCount(1);
+});
+
+it('asks who it is with the connection it keeps the answer for, when another pairs in between', function () {
+    connectClientWeb();
+    $a = new Connection('http://a.test', 'csd_a', Connection::Device, 'cred_a', 'a', 'inst_a');
+    $b = new Connection('http://b.test', 'csd_b', Connection::Device, 'cred_b', 'b', 'inst_b');
+    // The device pairs with B right after the first reading.
+    $store = Mockery::mock(ConnectionStore::class);
+    $store->shouldReceive('resolve')->andReturn($a, $b);
+    app()->instance(ConnectionStore::class, $store);
+    meAt('http://a.test/api/v1/client/me', fn () => Http::response([...meAs('viewer'), 'credential_id' => 'cred_a']));
+    meAt('http://b.test/api/v1/client/me', fn () => Http::response([...meAs('owner'), 'credential_id' => 'cred_b']));
+
+    expect((new Identity($store))->me()['credential_id'])->toBe('cred_a');
+
+    // What was kept for A is A's; B is asked for itself.
+    $onlyA = Mockery::mock(ConnectionStore::class);
+    $onlyA->shouldReceive('resolve')->andReturn($a);
+    expect((new Identity($onlyA))->me()['credential_id'])->toBe('cred_a')
+        ->and((new Identity($store))->me()['credential_id'])->toBe('cred_b');
+    Http::assertNotSent(fn (Request $request) => str_starts_with($request->url(), 'http://a.test') && $request->header('Authorization') !== ['Bearer csd_a']);
 });

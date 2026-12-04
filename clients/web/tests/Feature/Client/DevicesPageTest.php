@@ -148,3 +148,11 @@ it('offers Revoke only for a credential whose actions.revoke is true, and sends 
     'false' => [['actions' => ['revoke' => false]], false],
     'true, someone else\'s device' => [['member_id' => 'mem_sam', 'actions' => ['revoke' => true]], true],
 ]);
+
+it('says a lost pairing code cannot be shown again', function () {
+    connectClientWeb();
+    Http::fake([director('pairings') => Http::response('Bad Gateway', 502), director('credentials') => Http::response(['credentials' => [], 'pairings' => []])]);
+    fakeDirectorBackground();
+
+    Livewire::test('pages::client.devices')->set('name', 'ipad')->call('pair')->assertSee('Asking again makes another one');
+});

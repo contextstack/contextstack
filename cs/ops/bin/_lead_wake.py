@@ -18,14 +18,18 @@ import uuid
 import json
 import os
 import re
+import socket
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from _director_client import INSTALLATION, INSTALLATION_HEADER
+from _estate_io import write_atomic
 from _job_reason import redact
 from _lead_socket import report_lead_watch
 
@@ -35,11 +39,44 @@ OTHER_LANES_DISPLAY_CAP = 20
 DEFAULT_STALL_S = 180.0
 DEFAULT_BATCH_S = 0.2
 DEFAULT_WAKE_REPLY_S = 600.0
+STREAM_POLL_S = 1.0
+STREAM_DEAD_S = 45.0
+STREAM_RETRY_S = 0.5
+STREAM_RETRY_MAX_S = 4.0
 WATCHES_FILE = "watched-jobs.json"
+INSTALLATION_FILE = "wake-installation"
+UNAVAILABLE_NOTICE_CAP = 10
 WAKE_SPOOL_DIR = "wake-reply-spool"
 WAKE_SPOOL_MAX_AGE_S = 24 * 3600.0
 WAKE_SPOOL_BACKOFF_S = 1.0
 WAKE_SPOOL_BACKOFF_MAX_S = 60.0
+
+
+class _WakeStreamSocket:
+    """Poll below the socket file so idle reads preserve HTTP and SSE framing."""
+
+    def __init__(self, sock, tick: Callable[[], None]):
+        self._sock = sock
+        self._tick = tick
+        self._last_bytes = time.monotonic()
+        sock.settimeout(STREAM_POLL_S)
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+    def recv_into(self, buffer):
+        while True:
+            self._tick()
+            try:
+                count = self._sock.recv_into(buffer)
+            except socket.timeout:
+                # SocketIO permanently marks itself timed out if this escapes.
+                if time.monotonic() - self._last_bytes >= STREAM_DEAD_S:
+                    raise
+                continue
+            if count:
+                self._last_bytes = time.monotonic()
+            return count
 
 
 def resolve_director_url(meta: dict | None) -> str | None:
@@ -171,14 +208,16 @@ class DirectorClient:
 
 
     def _once_more_on_unauthorized(self, attempt):
-        status, body = attempt()
-        if status == 401 and self._refetch is not None and self._refetch():
+        result = attempt()
+        if result[0] == 401 and self._refetch is not None and self._refetch():
             return attempt()
-        return status, body
+        return result
+
     def token(self) -> str:
         return self.credential_file.read_text(encoding="utf-8").strip()
 
-    def request(self, method: str, path: str, *, stream: bool = False, timeout: float = 30):
+    def request(self, method: str, path: str, *, stream: bool = False, timeout: float = 30,
+                include_installation: bool = False):
         def attempt():
             headers = {}
             if stream:
@@ -193,25 +232,29 @@ class DirectorClient:
                     body = json.loads(text)
                 except ValueError:
                     body = {"error": text[:300]}
-                return e.code, body
+                return e.code, body, (e.headers or {}).get(INSTALLATION_HEADER)
             except OSError as e:
                 raise RuntimeError("Director unreachable: %s" % e) from e
+            installation = answer.headers.get(INSTALLATION_HEADER)
             if stream:
-                return answer.status, answer
+                return answer.status, answer, installation
             with answer:
                 raw = answer.read()
             if "json" not in (answer.headers.get("Content-Type") or ""):
-                return answer.status, raw
-            return answer.status, json.loads(raw or b"{}")
-        if stream:
-            return attempt()
-        return self._once_more_on_unauthorized(attempt)
+                return answer.status, raw, installation
+            return answer.status, json.loads(raw or b"{}"), installation
+        result = attempt() if stream else self._once_more_on_unauthorized(attempt)
+        return result if include_installation else result[:2]
 
-    def get_job(self, job_id: str) -> dict | None:
-        status, body = self.request("GET", "jobs/%s" % urllib.parse.quote(str(job_id), safe=""), timeout=15)
-        if status != 200 or not isinstance(body, dict):
-            return None
-        return body.get("job") if isinstance(body.get("job"), dict) else body
+    def get_job(self, job_id: str) -> tuple[int, dict | None, str | None]:
+        status, body, installation = self.request(
+            "GET", "jobs/%s" % urllib.parse.quote(str(job_id), safe=""), timeout=15, include_installation=True,
+        )
+        if not isinstance(body, dict):
+            return status, None, installation
+        if status == 200 and isinstance(body.get("job"), dict):
+            body = body["job"]
+        return status, body, installation
 
     def post_json(
         self,
@@ -270,6 +313,18 @@ def parse_sse_lines(raw: bytes) -> tuple[str | None, str | None]:
     return None, None
 
 
+@dataclass
+class _JobRefetch:
+    cancel: threading.Event = field(default_factory=threading.Event)
+    dirty: bool = False
+
+
+@dataclass
+class _Resync:
+    dropped: list[str] = field(default_factory=list)
+    wrong_installation: bool = False
+
+
 class WakeCoordinator:
     """Background events loop + nudge batching for one conversation host."""
 
@@ -279,17 +334,23 @@ class WakeCoordinator:
         *,
         director_url: str,
         credential_file: Path,
+        installation: str | None = None,
         stall_s: float | None = None,
         batch_s: float | None = None,
         client_factory: Callable[[str, Path], DirectorClient] | None = None,
     ):
         self._host = host
+        self._director_url = director_url
+        self._installation = installation or self._load_installation()
+        self._installation_notified = False
         self._client = (client_factory or DirectorClient)(director_url, credential_file)
         self._stall_s = stall_s if stall_s is not None else _stall_seconds()
         self._batch_s = batch_s if batch_s is not None else _batch_seconds()
         self._watch: dict[str, str | None] = {}
+        self._refetches: dict[str, _JobRefetch] = {}
         self._known_state: dict[str, str] = {}
         self._notified: set[str] = set()
+        self._unavailable_notified: set[str] = set()
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -306,6 +367,37 @@ class WakeCoordinator:
 
         return sessions_root(self._host.state) / self._host.conversation_id
 
+    def _load_installation(self) -> str | None:
+        try:
+            value = (self._session_dir() / INSTALLATION_FILE).read_text(encoding="utf-8").strip()
+        except (OSError, ValueError):
+            return None
+        return value if INSTALLATION.fullmatch(value) else None
+
+    def _matches_installation(
+        self, installation: str | None, resync: _Resync | None = None, *, learn: bool = False,
+    ) -> bool:
+        with self._lock:
+            if learn and self._installation is None:
+                if installation and INSTALLATION.fullmatch(installation):
+                    write_atomic(self._session_dir() / INSTALLATION_FILE, installation + "\n", mode=0o600)
+                    self._installation = installation
+                return True
+            if installation and installation == self._installation:
+                self._installation_notified = False
+                return True
+            message = "The Director is a different installation. Existing watches are retained."
+            should_log = not self._installation_notified
+            if resync is not None:
+                should_log = not resync.wrong_installation
+                resync.wrong_installation = True
+            if not self._installation_notified:
+                self._queue_nudge(message)
+                self._installation_notified = True
+        if should_log:
+            self._host._wake_log(f"WAKE-WRONG-INSTALLATION: WARNING: {message}")
+        return False
+
     def _spool_dir(self) -> Path:
         return self._session_dir() / WAKE_SPOOL_DIR
 
@@ -317,8 +409,8 @@ class WakeCoordinator:
         return self._session_dir() / WATCHES_FILE
 
     def _persist_watches(self) -> None:
-        with self._lock:
-            data = {jid: lane for jid, lane in self._watch.items()}
+        # Callers hold _lock so an older snapshot cannot overwrite a newer one.
+        data = self._watch
         path = self._watches_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name("%s.tmp-%s" % (path.name, uuid.uuid4().hex))
@@ -354,11 +446,7 @@ class WakeCoordinator:
 
     def start(self) -> None:
         self._load_persisted_watches()
-        for job_id in list(self._watch):
-            try:
-                self._refetch_job(job_id, persist=False)
-            except Exception:
-                pass
+        self._resync_after_hello()
         self._retry_spool(force=True)
         if not (self._flusher and self._flusher.is_alive()):
             self._flusher = threading.Thread(target=self._run_flusher, name="lead-wake-flusher", daemon=True)
@@ -369,7 +457,11 @@ class WakeCoordinator:
         self._thread.start()
 
     def stop(self) -> None:
-        self._stop.set()
+        with self._lock:
+            self._stop.set()
+            for refetch in self._refetches.values():
+                refetch.cancel.set()
+            self._refetches.clear()
         self._flush_wake.set()
 
     def watch_job(self, job_id: str, *, lane: str | None = None) -> None:
@@ -378,11 +470,8 @@ class WakeCoordinator:
             return
         with self._lock:
             self._watch[job_id] = lane
-        self._persist_watches()
-        try:
-            self._refetch_job(job_id, persist=False)
-        except Exception:
-            pass
+            self._persist_watches()
+        self._refetch_job(job_id)
 
     def drop_watches_for_nudge(self, nudge: str) -> None:
         changed = False
@@ -390,14 +479,12 @@ class WakeCoordinator:
             for job_id in nudge_jobs(nudge):
                 if job_id in self._watch:
                     self._watch.pop(job_id, None)
+                    refetch = self._refetches.pop(job_id, None)
+                    if refetch is not None:
+                        refetch.cancel.set()
                     changed = True
-        if changed:
-            self._persist_watches()
-
-    def queue_nudge(self, text: str) -> None:
-        with self._lock:
-            self._pending.append(text)
-            self._batch_deadline = time.monotonic() + self._batch_s
+            if changed:
+                self._persist_watches()
 
     def post_wake_reply(self, conversation_id: str, nudge: str, reply: str) -> bool:
         jobs = nudge_jobs(nudge)
@@ -461,22 +548,24 @@ class WakeCoordinator:
             self._spool_backoff = min(WAKE_SPOOL_BACKOFF_MAX_S, max(WAKE_SPOOL_BACKOFF_S, self._spool_backoff * 2))
 
     def _run(self) -> None:
+        delay = STREAM_RETRY_S
         while not self._stop.is_set():
+            started = time.monotonic()
             try:
                 stream = self._open_stream()
-                if stream is None:
-                    time.sleep(0.5)
-                    continue
-                try:
-                    self._resync_after_hello()
-                    self._follow(stream)
-                finally:
+                if stream is not None:
+                    started = time.monotonic()
                     try:
+                        self._resync_after_hello()
+                        self._follow(stream)
+                    finally:
                         stream.close()
-                    except OSError:
-                        pass
             except Exception:
-                time.sleep(1.0)
+                pass
+            if time.monotonic() - started >= STREAM_DEAD_S:
+                delay = STREAM_RETRY_S
+            self._stop.wait(delay)
+            delay = min(delay * 2, STREAM_RETRY_MAX_S)
 
     def _run_flusher(self) -> None:
         next_spool_at = 0.0
@@ -493,7 +582,9 @@ class WakeCoordinator:
 
     def _open_stream(self):
         try:
-            status, stream = self._client.request("GET", "events", stream=True, timeout=20)
+            status, stream, installation = self._client.request(
+                "GET", "events", stream=True, timeout=20, include_installation=True,
+            )
         except Exception:
             return None
         if status != 200:
@@ -506,6 +597,9 @@ class WakeCoordinator:
                     return None
                 event, _ = parse_sse_lines(raw)
                 if event == "hello" or raw.startswith(b"event: hello") or raw.startswith(b"event:hello"):
+                    if not self._matches_installation(installation, learn=True):
+                        stream.close()
+                        return None
                     return stream
         except OSError:
             try:
@@ -517,49 +611,202 @@ class WakeCoordinator:
     def _resync_after_hello(self) -> None:
         with self._lock:
             ids = list(self._watch)
+        # Collect drops observed in this pass into one notice.
+        # Reads deferred to an existing owner or to backoff report individually.
+        resync = _Resync()
         for job_id in ids:
-            self._refetch_job(job_id, persist=False)
+            self._refetch_job(job_id, resync=resync)
+        if resync.dropped:
+            self._notify_unavailable(resync.dropped, all_watches=len(resync.dropped) == len(ids))
 
-    def _refetch_job(self, job_id: str, *, persist: bool = True) -> None:
-        job = self._client.get_job(job_id)
-        if not job:
-            return
+    def _refetch_job(
+        self, job_id: str, *, resync: _Resync | None = None, backoff: bool = False,
+    ) -> None:
+        with self._lock:
+            if self._stop.is_set() or job_id not in self._watch:
+                return
+            refetch = self._refetches.get(job_id)
+            if refetch is not None:
+                refetch.dirty = True
+                return
+            refetch = self._refetches[job_id] = _JobRefetch()
+        while refetch is not None:
+            try:
+                needs_retry = backoff or not self._drain_refetch(job_id, refetch, resync=resync)
+                if needs_retry and not refetch.cancel.is_set():
+                    threading.Thread(
+                        target=self._retry_refetch_job, args=(job_id, refetch),
+                        name="lead-wake-refetch", daemon=True,
+                    ).start()
+                return
+            except Exception as exc:
+                self._log_refetch_error(job_id, exc)
+                refetch = self._replace_failed_refetch(job_id, refetch)
+                backoff = True
+
+    def _replace_failed_refetch(self, job_id: str, refetch: _JobRefetch) -> _JobRefetch | None:
+        with self._lock:
+            if self._refetches.get(job_id) is not refetch:
+                return None
+            if refetch.dirty:
+                replacement = self._refetches[job_id] = _JobRefetch()
+                return replacement
+            del self._refetches[job_id]
+            return None
+
+    def _log_refetch_error(self, job_id: str, exc: Exception) -> None:
+        self._host._wake_log(redact("WAKE-REFETCH-ERROR: job %s: %s: %s" % (
+            job_id, type(exc).__name__, exc,
+        )))
+
+    def _drain_refetch(
+        self, job_id: str, refetch: _JobRefetch, *, resync: _Resync | None = None,
+    ) -> bool:
+        """Read through pending requests. Return False when retry backoff is needed."""
+        while True:
+            with self._lock:
+                if refetch.cancel.is_set():
+                    return True
+                refetch.dirty = False
+            success = self._try_refetch_job(job_id, refetch.cancel, resync=resync)
+            with self._lock:
+                if refetch.cancel.is_set():
+                    return True
+                # Check for requests and release ownership under the same lock.
+                if refetch.dirty:
+                    continue
+                if success:
+                    del self._refetches[job_id]
+                return success
+
+    def _retry_refetch_job(self, job_id: str, refetch: _JobRefetch) -> None:
+        delay = 1
+        while refetch is not None:
+            try:
+                if refetch.cancel.wait(delay):
+                    return
+                if self._drain_refetch(job_id, refetch):
+                    return
+            except Exception as exc:
+                self._log_refetch_error(job_id, exc)
+                refetch = self._replace_failed_refetch(job_id, refetch)
+            delay = min(delay * 2, 15)
+
+    def _drop_unavailable_watch(
+        self, job_id: str, cancel: threading.Event | None = None, *, dropped: list[str] | None = None,
+    ) -> None:
+        with self._lock:
+            if job_id not in self._watch or (cancel is not None and cancel.is_set()):
+                return
+            # CLIENT-API §9 calls this a "missing or hidden record". Either way,
+            # this conversation's lead no longer has a job it can observe.
+            lane = self._watch.pop(job_id)
+            try:
+                self._persist_watches()
+            except Exception:
+                self._watch[job_id] = lane
+                raise
+            self._known_state.pop(job_id, None)
+            refetch = self._refetches.pop(job_id, None)
+            if refetch is not None:
+                refetch.cancel.set()
+        if dropped is None:
+            self._notify_unavailable([job_id])
+        else:
+            dropped.append(job_id)
+
+    def _notify_unavailable(self, job_ids: list[str], *, all_watches: bool = False) -> None:
+        with self._lock:
+            new_ids = [job_id for job_id in job_ids if job_id not in self._unavailable_notified]
+            self._unavailable_notified.update(new_ids)
+            if len(new_ids) == 1:
+                job_id = redact(new_ids[0])
+                self._queue_nudge(
+                    f"Job {job_id} is no longer visible to this conversation. Stopped watching it."
+                )
+            elif new_ids:
+                ids = ", ".join(redact(job_id) for job_id in new_ids[:UNAVAILABLE_NOTICE_CAP])
+                remaining = len(new_ids) - UNAVAILABLE_NOTICE_CAP
+                if remaining > 0:
+                    ids += f" and {remaining} more"
+                self._queue_nudge(
+                    f"Jobs {ids} are no longer visible to this conversation. Stopped watching them."
+                )
+        if all_watches:
+            self._host._wake_log(
+                f"WAKE-WATCH-DROPPED: WARNING: resync returned 404 not_found for all "
+                f"{len(job_ids)} watched jobs. Stopped watching all jobs."
+            )
+        else:
+            for job_id in job_ids:
+                self._host._wake_log(redact(f"WAKE-WATCH-DROPPED: job {job_id} returned 404 not_found"))
+
+    def _try_refetch_job(
+        self, job_id: str, cancel: threading.Event, *, resync: _Resync | None = None,
+    ) -> bool:
+        if cancel.is_set():
+            return True
+        try:
+            status, job, installation = self._client.get_job(job_id)
+        except Exception:
+            return False
+        if cancel.is_set():
+            return True
+        if status == 404 and not self._matches_installation(installation, resync):
+            return False
+        if status == 404 and job and job.get("code") == "not_found":
+            self._drop_unavailable_watch(job_id, cancel, dropped=resync.dropped if resync else None)
+            return True
+        if status != 200:
+            return False
+        if not self._matches_installation(installation, resync, learn=True) or not job:
+            return False
         state = str(job.get("state") or "")
         with self._lock:
-            lane = self._watch.get(job_id)
+            if cancel.is_set():
+                return True
+            lane = self._watch[job_id]
             self._known_state[job_id] = state
-        if persist:
-            self._persist_watches()
         if state in ENDED:
-            self._maybe_notify(job_id, job, lane=lane)
+            self._maybe_notify(job_id, job, lane=lane, cancel=cancel)
+        return True
 
     def _follow(self, stream) -> None:
         event: str | None = None
         next_stall = time.monotonic() + self._stall_s if self._stall_s > 0 else None
-        sock = getattr(getattr(stream, "fp", None), "raw", None)
-        sock_obj = getattr(sock, "_sock", sock)
-        while not self._stop.is_set():
+
+        def tick():
+            nonlocal next_stall
+            if self._stop.is_set():
+                raise OSError("wake stopped")
             if next_stall is not None and time.monotonic() >= next_stall:
                 self._stall_refetch()
                 next_stall = time.monotonic() + self._stall_s
-            if sock_obj is not None:
-                try:
-                    sock_obj.settimeout(1.0)
-                except OSError:
-                    pass
+
+        raw_socket = getattr(getattr(stream, "fp", None), "raw", None)
+        if raw_socket is not None:
+            # Keep the HTTPResponse reader and any bytes it buffered during hello.
+            raw_socket._sock = _WakeStreamSocket(raw_socket._sock, tick)
+        while not self._stop.is_set():
             try:
+                tick()
                 raw = stream.readline()
-            except (OSError, TimeoutError):
+            except OSError:
                 return
             if not raw:
                 return
-            if raw.startswith(b":") or raw.strip() == b"":
+            if raw.strip() == b"":
+                event = None
+                continue
+            if raw.startswith((b":", b"id:")):
                 continue
             ev, data = parse_sse_lines(raw)
             if ev is not None:
                 event = ev
                 if event in ("revoked", "resync"):
                     return
+                if event == "reset":
+                    self._resync_after_hello()
                 continue
             if data is None:
                 continue
@@ -578,12 +825,25 @@ class WakeCoordinator:
                     lane = self._watch[job_id]
                 record = payload.get("record") if isinstance(payload.get("record"), dict) else {}
                 state = str(record.get("state") or "")
-                with self._lock:
-                    self._known_state[job_id] = state
                 if state not in ENDED:
+                    with self._lock:
+                        if job_id in self._watch:
+                            self._known_state[job_id] = state
                     continue
-                job = self._client.get_job(job_id) or record
-                self._maybe_notify(job_id, job, lane=lane)
+                status, job, installation = self._client.get_job(job_id)
+                if status == 404:
+                    if not self._matches_installation(installation):
+                        self._refetch_job(job_id, backoff=True)
+                        continue
+                    if job and job.get("code") == "not_found":
+                        self._drop_unavailable_watch(job_id)
+                        continue
+                if status == 200 and not self._matches_installation(installation, learn=True):
+                    return
+                with self._lock:
+                    if job_id in self._watch:
+                        self._known_state[job_id] = state
+                self._maybe_notify(job_id, (job if status == 200 else None) or record, lane=lane)
 
     def _stall_refetch(self) -> None:
         with self._lock:
@@ -591,14 +851,22 @@ class WakeCoordinator:
                 return
             ids = list(self._watch)
         for job_id in ids:
-            self._refetch_job(job_id, persist=False)
+            self._refetch_job(job_id)
 
-    def _maybe_notify(self, job_id: str, job: dict, *, lane: str | None) -> None:
+    def _maybe_notify(
+        self, job_id: str, job: dict, *, lane: str | None, cancel: threading.Event | None = None,
+    ) -> None:
         with self._lock:
-            if job_id in self._notified:
+            if (self._stop.is_set() or job_id not in self._watch or job_id in self._notified
+                    or (cancel is not None and cancel.is_set())):
                 return
+            self._queue_nudge(format_nudge(job, lane=lane))
             self._notified.add(job_id)
-        self.queue_nudge(format_nudge(job, lane=lane))
+
+    def _queue_nudge(self, text: str) -> None:
+        # Callers hold _lock.
+        self._batch_deadline = time.monotonic() + self._batch_s
+        self._pending.append(text)
 
     def tick_batch(self) -> None:
         if self._flusher and self._flusher.is_alive():
@@ -701,7 +969,11 @@ def start_wake(host, config_root: Path) -> WakeCoordinator | None:
         cred = host.wake_credential_path()
     except Exception:
         return None
-    from _lead_host import refetch_lead_credential_from_director
+    from _lead_host import _director_receiver, refetch_lead_credential_from_director
+
+    installation = meta.get("installation")
+    if not installation:
+        installation = _director_receiver(config_root, {**meta, "director": url}).get("installation")
 
     def client_factory(base_url: str, credential_file: Path):
         return DirectorClient(
@@ -711,6 +983,8 @@ def start_wake(host, config_root: Path) -> WakeCoordinator | None:
                 host.conversation_id, config_root, host.state),
         )
 
-    coord = WakeCoordinator(host, director_url=url, credential_file=cred, client_factory=client_factory)
+    coord = WakeCoordinator(
+        host, director_url=url, credential_file=cred, installation=installation, client_factory=client_factory,
+    )
     coord.start()
     return coord

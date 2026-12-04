@@ -14,8 +14,10 @@ from pathlib import Path
 import shutil
 import shlex
 import subprocess
+import stat
 import tempfile
 import threading
+import time
 sys.path.insert(0, str(next(p / "tasks/regressions/_lib" for p in Path(__file__).resolve().parents if (p / "tasks/regressions/_lib").is_dir())))  # frozen copies too
 from scratch import scratch_dir
 from hermetic_env import hermetic_env
@@ -24,6 +26,90 @@ SCRIPTS = Path(__file__).resolve().parents[3] / 'scripts'
 spec = importlib.util.spec_from_file_location('node_publish', SCRIPTS / 'node_publish.py')
 publisher = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(publisher)
+
+
+def check_archive_links(updater):
+    with scratch_dir(prefix='update-archive-links-') as tmp:
+        root = Path(tmp)
+        archive = root / 'bundle.tar.gz'
+        for kind, target, accepted in (
+            (tarfile.SYMTYPE, '../file', True),
+            (tarfile.LNKTYPE, 'nested/../file', True),
+            (tarfile.SYMTYPE, '../../outside', False),
+            (tarfile.LNKTYPE, '../outside', False),
+            (tarfile.SYMTYPE, '/outside', False),
+            (tarfile.LNKTYPE, '/outside', False),
+        ):
+            extracted = root / 'extracted'
+            extracted.mkdir()
+            with tarfile.open(archive, 'w:gz') as tar:
+                content = b'in-root file'
+                file = tarfile.TarInfo('file')
+                file.size = len(content)
+                tar.addfile(file, io.BytesIO(content))
+                directory = tarfile.TarInfo('nested')
+                directory.type = tarfile.DIRTYPE
+                tar.addfile(directory)
+                link = tarfile.TarInfo('nested/link')
+                link.type = kind
+                link.linkname = target
+                tar.addfile(link)
+            try:
+                updater.install_archive(archive, extracted)
+            except ValueError as error:
+                assert not accepted and 'unsafe bundle archive link' in str(error), error
+            else:
+                assert accepted and (extracted / 'nested/link').read_bytes() == content, target
+                if kind == tarfile.LNKTYPE:
+                    assert (extracted / 'nested/link').samefile(extracted / 'file')
+            shutil.rmtree(extracted)
+    print('install-update: in-root relative symlinks and hard links accepted, escaping and absolute links refused')
+
+
+def check_update_staging(updater):
+    from unittest.mock import patch
+
+    with scratch_dir(prefix='update-staging-') as tmp:
+        install_root = Path(tmp) / '.contextstack'
+        try:
+            with updater.update_staging(install_root) as stage:
+                assert stage.parent == install_root
+                assert stat.S_IMODE(install_root.stat().st_mode) == 0o700
+                assert stat.S_IMODE(stage.stat().st_mode) == 0o700
+                (stage / 'partial').touch()
+                raise RuntimeError('interrupted update')
+        except RuntimeError as error:
+            assert str(error) == 'interrupted update'
+        assert not stage.exists()
+
+        with patch.object(shutil, 'rmtree', side_effect=PermissionError('fixture cleanup failure')):
+            try:
+                with updater.update_staging(install_root):
+                    raise RuntimeError('interrupted update')
+            except RuntimeError as error:
+                assert str(error) == 'interrupted update'
+            else:
+                raise AssertionError('cleanup suppressed the update failure')
+
+        install_root.chmod(0o750)
+        stale, recent, unrelated = (
+            install_root / name for name in ('.cs-update-stale', '.cs-update-recent', 'releases')
+        )
+        old = time.time() - 25 * 60 * 60
+        with updater.update_staging(install_root) as locked:
+            for path in (stale, recent, unrelated):
+                path.mkdir()
+            for path in (stale, locked, unrelated):
+                os.utime(path, (old, old))
+            link = install_root / '.cs-update-link'
+            link.symlink_to(unrelated, target_is_directory=True)
+            with updater.update_staging(install_root):
+                assert not stale.exists()
+                assert locked.is_dir() and recent.is_dir() and unrelated.is_dir() and link.is_symlink()
+                assert stat.S_IMODE(install_root.stat().st_mode) == 0o750
+        assert not locked.exists()
+
+    print('install-update: private staging, failure cleanup, and sweep of stale unlocked directories')
 
 
 class Quiet(http.server.SimpleHTTPRequestHandler):
@@ -68,6 +154,9 @@ with scratch_dir(prefix='install-update-') as tmp:
     scripts.mkdir(parents=True)
     for name in ('cs', 'cs_update.py', 'cs_releases_manifest.py'):
         shutil.copy2(SCRIPTS / name, scripts / name)
+    ops = scripts.parent / 'ops/bin'
+    ops.mkdir(parents=True)
+    shutil.copy2(SCRIPTS.parent / 'ops/bin/_locked_staging.py', ops)
     # cs init is tested separately. This shim records invocation then dispatches updates to real cs.
     (scripts / 'cs').rename(scripts / 'cs-real')
     (scripts / 'cs').write_text('''#!/bin/sh
@@ -276,6 +365,10 @@ esac
         assert current.resolve().name == 'v1.0.0'
         run(cs, 'update')
         assert current.resolve().name == 'v2.0.0'
+        staged_bundle = Path((home / 'install-args').read_text().splitlines()[1])
+        assert staged_bundle.parent.parent == current.parent
+        assert staged_bundle.parent.name.startswith('.cs-update-')
+        assert not staged_bundle.parent.exists()
         assert (home / '.contextstack/releases/v1.0.0').is_dir()
         run('sh', str(SCRIPTS / 'install.sh'), '--link-dir', str(home / 'custom bin'), '--yes')
         assert (home / 'install-args').read_text().splitlines()[-3:] == ['--link-dir', str(home / 'custom bin'), '--yes']
@@ -309,6 +402,7 @@ esac
         archive = public / index['platforms'][target]['tarball']
         archive.write_bytes(b'corrupt')
         assert 'sha256' in run(cs, 'update', ok=False)
+        assert not list(current.parent.glob('.cs-update-*'))
         assert 'sha256' in run('sh', str(SCRIPTS / 'install.sh'), ok=False)
         assert current.resolve().name == 'v2.0.0'
         # A sidecar mismatch also refuses an otherwise intact archive.
@@ -346,6 +440,8 @@ esac
         update_spec = importlib.util.spec_from_file_location('cs_update', SCRIPTS / 'cs_update.py')
         updater = importlib.util.module_from_spec(update_spec)
         update_spec.loader.exec_module(updater)
+        check_update_staging(updater)
+        check_archive_links(updater)
         previous = os.environ.pop('CS_INSTALL_BASE', None)
         previous_dev = os.environ.pop('CS_INSTALL_DEV', None)
         try:

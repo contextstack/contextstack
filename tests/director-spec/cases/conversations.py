@@ -3,6 +3,7 @@ active turn with a queue behind it; stop and resume; replies as they are written
 thread, with summaries made by ordinary jobs. A protocol-2 stand-in node (harness/node2.py) plays the node and
 returns canned replies in the run's messages.jsonl, as the Rust runner records them."""
 import json
+import sqlite3
 import time
 from contextlib import closing
 
@@ -596,3 +597,64 @@ def conversation_model_harness_pair(ctx):
                "catalog value works without a separate harness field", a)
     a = c.call("POST", "conversations", body={**base, "harness": "pi", "model": "sonnet"}, key=new_key())
     ctx.expect(a.status == 422 and b"cannot run on harness" in a.body, "mismatched pair refused", a)
+
+
+@case(C, "conversations", "conversation-create-replay-gateway-down")
+def conversation_create_replay_gateway_down(ctx):
+    c, node = owner(ctx), ctx.node2()
+    body = {"spec": "chat", "model": "codex", "node": node.name}
+    key = new_key()
+    first = c.call("POST", "conversations", body=body, key=key)
+    ctx.expect(first.status == 201, "chat created while gateway is available", first)
+    ctx.target.restart(["--gateway", "http://127.0.0.1:1"])
+    try:
+        refused(ctx, c.call("POST", "conversations", body=body, key=new_key()),
+                502, "gateway_unavailable", "a fresh create still needs the catalog")
+        replay = c.call("POST", "conversations", body=body, key=key)
+        ctx.expect(replay.status == 200 and replay.header("idempotent-replayed") == "true"
+                   and replay.json["conversation"] == first.json["conversation"],
+                   "replay works with the gateway down", replay)
+        refused(ctx, c.call("POST", "conversations", body={**body, "model": "other"}, key=key),
+                409, "idempotency_conflict", "a changed model conflicts with the gateway down")
+    finally:
+        ctx.target.restart()
+
+
+@case(C, "conversations", "conversation-create-replay-default-node")
+def conversation_create_replay_default_node(ctx):
+    c, original, new = owner(ctx), ctx.node2(), ctx.node2()
+    previous = c.call("GET", "lead-node")
+    ctx.expect(previous.status == 200 and previous.json["source"] in ("default", "set"),
+               "read original home and source", previous)
+    body = {"spec": "chat", "model": "codex"}
+    key = new_key()
+    try:
+        ctx.expect(c.call("PUT", "lead-node", body={"node": original.name}).status == 200, "set original home")
+        first = c.call("POST", "conversations", body=body, key=key)
+        ctx.expect(first.status == 201 and first.json["conversation"]["node"] == original.name,
+                   "chat created on original home", first)
+        ctx.expect(c.call("PUT", "lead-node", body={"node": new.name}).status == 200, "change home")
+        fresh = c.call("POST", "conversations", body=body, key=new_key())
+        ctx.expect(fresh.status == 201 and fresh.json["conversation"]["node"] == new.name,
+                   "fresh create uses the new home", fresh)
+        replay = c.call("POST", "conversations", body=body, key=key)
+        ctx.expect(replay.status == 200 and replay.header("idempotent-replayed") == "true"
+                   and replay.json["conversation"] == first.json["conversation"],
+                   "replay keeps the original home", replay)
+        equivalent = {"model": "codex", "node": None, "title": None, "ignored": True, "spec": "chat"}
+        replay = c.call("POST", "conversations", body=equivalent, key=key)
+        ctx.expect(replay.status == 200 and replay.json["conversation"] == first.json["conversation"],
+                   "null defaults, key order and unknown fields preserve content", replay)
+        refused(ctx, c.call("POST", "conversations", body={**body, "node": original.name}, key=key),
+                409, "idempotency_conflict", "an explicit node changes the submitted content")
+    finally:
+        if previous.json["source"] == "default":
+            # The API can pin a home node but has no reset operation.
+            with closing(sqlite3.connect(ctx.target.data / "director.sqlite")) as db, db:
+                db.execute("DELETE FROM org_settings WHERE key = 'lead_node' AND value IN (?, ?)",
+                           (original.name, new.name))
+        else:
+            c.call("PUT", "lead-node", body={"node": previous.json["node"]})
+        restored = c.call("GET", "lead-node")
+        ctx.expect(restored.status == 200 and restored.json == previous.json,
+                   "restore original home node and source", restored)

@@ -13,7 +13,9 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 sys.path.insert(0, str(next(p / "tasks/regressions/_lib" for p in Path(__file__).resolve().parents if (p / "tasks/regressions/_lib").is_dir())))  # frozen copies too
 from scratch import scratch_dir, short_tmp
@@ -419,7 +421,7 @@ def test_report_lead_watch_unit() -> None:
         }
 
         def get_job(self, job_id):
-            return self.jobs[job_id]
+            return 200, self.jobs[job_id], None
 
     coord = _lead_wake.WakeCoordinator(
         Host(), director_url="unused", credential_file=Path("unused"),
@@ -467,6 +469,127 @@ def test_report_lead_watch_unit() -> None:
     coord.tick_batch()
     expect(bool(opened) and len(nudges) == 2 and "job_reconnect" in nudges[-1],
            "connect recovers an ending without an event")
+
+
+def test_refetch_during_read(root: Path) -> None:
+    class Host:
+        state = root
+
+    for cancel in (False, True):
+        host = Host()
+        host.conversation_id = "con_refetch_in_flight_%s" % cancel
+        coord = _lead_wake.WakeCoordinator(
+            host, director_url="unused", credential_file=Path("unused"), stall_s=0,
+        )
+        job_id = "job_in_flight"
+        job = {"job_id": job_id, "state": "running"}
+        first_read = threading.Event()
+        release_read = threading.Event()
+
+        def snapshot(_job_id):
+            result = job.copy()
+            if result["state"] == "running":
+                first_read.set()
+                release_read.wait(5)
+            return 200, result, None
+
+        with patch.object(coord._client, "get_job", side_effect=snapshot) as get:
+            worker = threading.Thread(target=coord.watch_job, args=(job_id,), daemon=True)
+            worker.start()
+            try:
+                expect(first_read.wait(2), "initial refetch captured the running state")
+                job["state"] = "done"
+                coord._resync_after_hello()
+                coord._resync_after_hello()
+                expect(get.call_count == 1, "hello resyncs coalesce while a read is in flight")
+                if cancel:
+                    coord.stop()
+                release_read.set()
+                worker.join(2)
+                expect(not worker.is_alive(), "refetch finishes promptly after the first read")
+                if cancel:
+                    expect(get.call_count == 1 and not coord._pending,
+                           "stop cancels the pending reread and queues no notice")
+                else:
+                    expect(get.call_count == 2, "a single reread observes the job after resync")
+                    notice = _lead_wake.format_nudge(job)
+                    expect(coord._pending == [notice], "reread queues the notice without a stall refetch")
+                    coord._resync_after_hello()
+                    expect(coord._pending == [notice],
+                           "resync queues exactly one notice for the ended job")
+            finally:
+                coord.stop()
+                release_read.set()
+                worker.join(2)
+
+
+def test_refetch_retry(root: Path) -> None:
+    class Host:
+        state = root
+        conversation_id = "con_refetch_retry"
+
+    for trigger in ("watch", "hello"):
+        job_id = "job_retry_" + trigger
+        coord = _lead_wake.WakeCoordinator(
+            Host(), director_url="unused", credential_file=Path("unused"),
+        )
+        ended = {"job_id": job_id, "state": "done"}
+        try:
+            with patch.object(coord._client, "get_job", side_effect=[RuntimeError(), (503, None, None), (200, ended, None)]) as get:
+                if trigger == "watch":
+                    coord.watch_job(job_id)
+                else:
+                    coord._watch[job_id] = None
+                    coord._resync_after_hello()
+                expect(wait_until(lambda: len(coord._pending) == 1, timeout=5),
+                       "%s refetch recovers after two failures without any events" % trigger)
+                expect(get.call_count == 3, "%s refetch makes three attempts" % trigger)
+                expect(wait_until(lambda: job_id not in coord._refetches),
+                       "%s refetch stops after success" % trigger)
+            with patch.object(coord._client, "get_job", return_value=(200, ended, None)):
+                coord._resync_after_hello()
+            expect(len(coord._pending) == 1, "%s retry queues exactly one notice" % trigger)
+        finally:
+            coord.stop()
+
+    for cancel in ("stop", "unwatch"):
+        job_id = "job_retry_" + cancel
+        coord = _lead_wake.WakeCoordinator(
+            Host(), director_url="unused", credential_file=Path("unused"),
+        )
+        retrying = threading.Event()
+        worker = []
+        retry = coord._retry_refetch_job
+
+        def track_retry(*args):
+            worker.append(threading.current_thread())
+            retry(*args)
+
+        def unavailable(*_args, **_kwargs):
+            if worker:
+                retrying.set()
+            return 401, {"code": "unauthenticated"}, None
+
+        try:
+            with patch.object(coord._client, "request", side_effect=unavailable) as get:
+                with patch.object(coord, "_retry_refetch_job", track_retry):
+                    coord.watch_job(job_id)
+                    expect(retrying.wait(5), "an unauthorized job read is retried until %s" % cancel)
+                    expect(coord.blocks_idle_exit(), "an unauthorized job read leaves the watch active")
+                if cancel == "stop":
+                    coord.stop()
+                else:
+                    coord.drop_watches_for_nudge(_lead_wake.format_nudge(
+                        {"job_id": job_id, "state": "done"}, lane=None,
+                    ))
+                expect(bool(worker), "%s test started a retry worker" % cancel)
+                if worker:
+                    worker[0].join(1)
+                    expect(not worker[0].is_alive(), "%s cancels the retry wait promptly" % cancel)
+                expect(get.call_count == 2 and not coord._pending,
+                       "%s prevents further refetches and notices" % cancel)
+        finally:
+            coord.stop()
 
 
 def test_socket_not_listening(mode="bound") -> None:
@@ -730,6 +853,80 @@ def test_other_lanes_redaction(state: Path, cs_root: Path, env: dict, fake: Fake
            "other-lanes line is redacted", nudge)
 
 
+@contextmanager
+def following_stream(root: Path, *, ping_s=None, stall_s=0):
+    fake = FakeDirector(ping_s=ping_s, chunked=True)
+    fake.start()
+    credential = root / "quiet-credential"
+    credential.write_text("fixture")
+    coord = _lead_wake.WakeCoordinator(
+        SimpleNamespace(state=root, conversation_id="con_stream"),
+        director_url=fake.url, credential_file=credential, stall_s=stall_s,
+    )
+    fake.set_job("job_stream", state="running")
+    coord._watch["job_stream"] = None
+    worker = threading.Thread(target=coord._run, daemon=True)
+    worker.start()
+    try:
+        assert wait_until(lambda: fake.job_reads >= 1), "stream never reached hello resync"
+        yield fake, coord
+    finally:
+        coord.stop()
+        worker.join(5)
+        expect(not worker.is_alive(), "quiet stream stops promptly")
+        fake.stop()
+
+
+def test_quiet_stream(root: Path) -> None:
+    with following_stream(root, ping_s=15, stall_s=1.5) as (fake, _):
+        time.sleep(3.3)
+        expect(fake.stream_requests == 1, "quiet stream opens once",
+               "%d GET events requests in 3.3 s" % fake.stream_requests)
+        expect(fake.job_reads >= 2, "stall refetch runs while the stream is quiet")
+
+
+def test_stream_frames(root: Path) -> None:
+    with following_stream(root) as (fake, coord):
+        fake.emit(b"id: epoch:2\nevent: change\ndata: {\"kind\":\"job\",")
+        time.sleep(1.2)
+        fake.emit(b"\"id\":\"job_stream\",\"record\":{\"state\":\"done\"}}\n\n")
+        expect(wait_until(lambda: "job_stream" in coord._notified, timeout=2),
+               "partial SSE line survives a quiet interval")
+        expect(fake.stream_requests == 1, "split line stays on the same stream")
+
+        reads = fake.job_reads
+        fake.emit(b"event: reset\ndata: {}\n\n")
+        expect(wait_until(lambda: fake.job_reads > reads, timeout=2), "reset refetches watched jobs")
+        expect(fake.stream_requests == 1, "reset keeps the live stream")
+
+        for event, delay in ((b"revoked", 0.5), (b"resync", 1.0), (None, 2.0)):
+            requests, reads = fake.stream_requests, fake.job_reads
+            started = time.monotonic()
+            if event is None:
+                fake.drop_streams()
+            else:
+                fake.emit(b"event: " + event + b"\ndata: {}\n\n")
+            label = event.decode() if event else "server close"
+            expect(wait_until(lambda: fake.job_reads > reads, timeout=5),
+                   "%s reconnects and refetches" % label)
+            expect(fake.stream_requests == requests + 1 and time.monotonic() - started >= delay,
+                   "%s reconnects once with backoff" % label)
+
+
+def test_stream_liveness(root: Path) -> None:
+    with patch.object(_lead_wake, "STREAM_POLL_S", 0.1, create=True), patch.object(
+        _lead_wake, "STREAM_DEAD_S", 2, create=True,
+    ):
+        with following_stream(root, ping_s=0.25) as (fake, _):
+            time.sleep(3)
+            expect(fake.stream_requests == 1, "ping-only stream survives beyond the dead threshold")
+        with following_stream(root) as (fake, _):
+            expect(not wait_until(lambda: fake.stream_requests >= 2, timeout=1.5),
+                   "a stream with no bytes stays connected before the dead threshold")
+            expect(wait_until(lambda: fake.stream_requests >= 2, timeout=5),
+                   "a stream with no bytes reconnects after the dead threshold")
+
+
 def main() -> int:
     for mode in ("bound", "stale", "missing"):
         test_socket_not_listening(mode)
@@ -749,7 +946,12 @@ def main() -> int:
         with scratch_dir(prefix="lead-wakeups-") as raw:
             root = Path(raw)
             state, cs_root, _cfg, env = start_fixture_env(root, fake)
+            test_quiet_stream(root)
+            test_stream_frames(root)
+            test_stream_liveness(root)
             test_report_lead_watch_unit()
+            test_refetch_during_read(root)
+            test_refetch_retry(root)
             test_review_fixes_unit(root, state, cs_root, env)
             test_single_nudge(state, cs_root, env, fake)
             test_batch_two(state, cs_root, env, fake)

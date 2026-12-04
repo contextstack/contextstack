@@ -683,7 +683,8 @@ def uninstall(purge, load=True, purge_secrets=False):
             elif (ROOT / d).exists():
                 shutil.rmtree(ROOT / d)
                 removed.append(str(ROOT / d))
-    return {"ok": True, "removed": removed, "kept": sorted(p.name for p in ROOT.iterdir()) if ROOT.is_dir() else []}
+    kept = sorted(p.name for p in ROOT.iterdir() if not p.name.startswith(".cs-update-")) if ROOT.is_dir() else []
+    return {"ok": True, "removed": removed, "kept": kept}
 
 
 def main():

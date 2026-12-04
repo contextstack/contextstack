@@ -36,7 +36,7 @@ def record(rig, cid):
 
 
 def reports(rig, cid):
-    return [json.loads(c["body"])["state"] for c in rig.calls("POST", "control/" + cid) if c["status"] == 200]
+    return [json.loads(c["body"])["state"] for c in rig.calls("POST", "control/" + cid) if c.get("status") == 200]
 
 
 def terminal_sent(rig, job_id):
@@ -181,9 +181,11 @@ def _(ctx):
     rig.listen()
     c = settled(rig, cid)
     ctx.expect(c["state"] == "applied" and c["outcome"] == "stopped", "applied stopped", c)
-    ctx.expect(reports(rig, cid)[:1] == ["received"] and reports(rig, cid)[-1] == "applied", "received first", reports(rig, cid))
-    rec = record(rig, cid)
-    ctx.expect(rec["outcome"] == "stopped" and "outcome" in rec["reported"], "the record holds the outcome", rec)
+    rec = rig.until(lambda: rec if "outcome" in (rec := record(rig, cid))["reported"] else None,
+                    15, "the node recorded the outcome acknowledgment")
+    ctx.expect(rec["outcome"] == "stopped", "the record holds the outcome", rec)
+    states = reports(rig, cid)
+    ctx.expect(states[:1] == ["received"] and states[-1] == "applied", "received first", states)
     rows = [r for r in rig.dispatch_rows() if r.get("director_job") == jid]
     ctx.expect([r["state"] for r in rows] == ["pending", "cancelled"], "a cancelled terminal row", rows)
     sent = rig.until(lambda: terminal_sent(rig, jid), 15, "job_terminal sent")
@@ -191,7 +193,7 @@ def _(ctx):
     applied_at = max(i for i, x in enumerate(rig.director.calls) if x["path"] == "control/" + cid)
     sent_at = min(i for i, x in enumerate(rig.director.calls) if x["path"] == "envelopes")
     ctx.expect(applied_at < sent_at, "the outcome before job_terminal")
-    ctx.expect(rig.director.jobs[jid]["state"] == "error", "the job is over on the Director")
+    rig.until(lambda: rig.director.jobs[jid]["state"] == "error", 15, "the job is over on the Director")
 
 
 @case(N, "control", "node2-cancel-never-pulled")
