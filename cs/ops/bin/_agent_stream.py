@@ -536,6 +536,7 @@ def run_streaming(command, workspace, env, timeout, on_line, memory_cap_mb=None,
                 except subprocess.TimeoutExpired:
                     pass
         except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+            timed_out = captured["timed_out"] = isinstance(error, subprocess.TimeoutExpired)
             kill_group()
             proc.wait()
             if trace is not None:
@@ -543,7 +544,7 @@ def run_streaming(command, workspace, env, timeout, on_line, memory_cap_mb=None,
             stdout, stderr = text()
             if trace_errors:
                 raise trace_errors[0]
-            if isinstance(error, subprocess.TimeoutExpired):
+            if timed_out:
                 raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr) from None
             raise Cancelled(stdout, stderr) from None
         kill_group()
@@ -581,10 +582,9 @@ def run_streaming(command, workspace, env, timeout, on_line, memory_cap_mb=None,
                             if on_evidence is not None:
                                 on_evidence(processes.evidence)
                     finally:
-                        # Cleanup deadlines/errors must not mask a received TERM:
-                        # the caller still has to close the partial turn. Readers
-                        # must finish before that discard, even on this path.
-                        if cancelled:
+                        # Honor TERM during cleanup unless the task already timed out.
+                        # Finish the readers before the caller discards the partial turn.
+                        if cancelled and not captured.get("timed_out"):
                             raise Cancelled(*text())
                 finally:
                     # Keep later TERM harmless until the executor records the

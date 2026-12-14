@@ -636,6 +636,30 @@ including when the node loses the native host’s response.
 
 ### Land requests (protocol 2)
 
+`POST land-requests` accepts `{repo, lane, job_id?}` and returns the request
+with its current stage and ID (200). It selects the newest eligible finished
+job for that repo and lane on the authenticated node. If supplied, `job_id`
+must match that job. Unknown lanes, mismatched jobs and jobs on other nodes
+return 404. The current run must pass its check. The request uses the standalone
+job approval flow and always requires an owner decision after inspection.
+Repeating the submission resumes an active request and preserves denied,
+landed and red results. After a refused attempt, resubmission creates a new
+request requiring fresh inspection and owner approval. A conflicting active
+request returns 409. An expired request can be replaced subject to the late
+outcome window.
+
+An interrupted claim also displays as `refused`. Only a settled interruption
+with zero attempts and no landed record permits a fresh node request for the
+same commit. Inspection must confirm the same run and unchanged main commit,
+and the owner must approve again. If main moved, check whether the interrupted
+process committed before preparing any further changes. The old claim remains
+settled. A conflicting late outcome returns 409. The node serializes landing
+under the repository lock and checks both pins again while holding it, so a
+surviving child either holds the lock or leaves a changed pin after committing.
+
+`GET land-requests/ID` returns the request with its current stage, including
+terminal requests. A request assigned to another node returns 404.
+
 `GET land-requests` returns `{land_requests: [...]}` with up to 100 land approvals
 assigned to the authenticated node. It lists pending and approved unclaimed
 requests first, followed by active claims with a claim ID. Use

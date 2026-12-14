@@ -20,6 +20,7 @@ DOC = """cs: see and control this machine's ContextStack install.
   cs director set-url URL                    validate and change the configured Director address
   cs director retire-local-owner            remove the old host's Director owner credential file
   cs repo add PATH [--name NAME] [--branch BRANCH] [--gate CMD]
+  cs repo add --clone URL [DIR] [--name NAME] [--branch BRANCH] [--gate CMD]
   cs repo list | remove NAME                 register, list or remove this machine's repos
   cs land REPO LANE [-m MSG] [--job JOB] [--json]
                                              land: accept a task lane's result into a repo's main line after its check
@@ -1392,8 +1393,34 @@ def cmd_repo(args):
 def cmd_land(args):
     """The checkout's own lane code beside this script (an install's cs is a link into its kit)."""
     ops = Path(__file__).resolve().parents[1] / "ops/bin"
-    lanes = load_script("_lanes", ops / "_lanes.py")
     expected = tuple(args.request_pin) if args.request_pin else None
+    if not expected:
+        configured = configured_director()
+        install = read_json(CONFIG / "install.json", {}) or {}
+        if configured and not install.get("serve_director_rs"):
+            if args.message is not None or args.allow_agent_config or args.host_probes or args.yes_host_probes:
+                raise Stop("cs land: local landing options are unavailable for Director requests", 2)
+            if not receiver():
+                raise Stop("cs land: a remote Director requires a configured node receiver", 2)
+            lead_land = load_script("_lead_land", ops / "_lead_land.py")
+            from _director_client import Client, receiver_config
+
+            try:
+                cfg = receiver_config(configured)
+                token = parse_node_env(NODE_ENV).get(cfg["token_env"])
+                return lead_land.request_cli(Client(cfg, token=token or ""), args, state_root(),
+                                             ops.parents[1], CONFIG)
+            except (OSError, ValueError) as error:
+                answer = getattr(error, "answer", None)
+                answer = answer if isinstance(answer, dict) else {}
+                message = answer.get("detail") or answer.get("message") or str(error)
+                if getattr(error, "status", None) == 404:
+                    if answer.get("code") == "land_lane_not_found":
+                        message = f"no eligible finished job for {args.repo}/{args.lane} ({message})"
+                    elif answer.get("code") == "unknown_route" or not answer:
+                        message = f"upgrade the Director to 0.5 for remote landing ({message})"
+                raise Stop(f"cs land: {message}", 2) from error
+    lanes = load_script("_lanes", ops / "_lanes.py")
     code, result = lanes.land(args.repo, args.lane, args.message, allow_agent_config=args.allow_agent_config,
                               state=state_root(), expected=expected, owner_approved=args.request_owner,
                               host_probes=args.host_probes, yes_host_probes=args.yes_host_probes,
@@ -1567,7 +1594,8 @@ def main(argv=None):
     repo = sub.add_parser("repo", help="register this machine's git repositories")
     actions = repo.add_subparsers(dest="action", required=True)
     add = actions.add_parser("add")
-    add.add_argument("path")
+    add.add_argument("path", nargs="?", metavar="PATH_OR_DIR")
+    add.add_argument("--clone", metavar="URL", help="clone a repository before registering it")
     add.add_argument("--name")
     add.add_argument("--branch")
     add.add_argument("--gate")
@@ -1581,6 +1609,7 @@ def main(argv=None):
     ld.add_argument("lane")
     ld.add_argument("-m", "--message")
     ld.add_argument("--job", help="Director job whose run this landing records (default: newest finished job for this repo and lane)")
+    ld.add_argument("--no-wait", action="store_true", help="submit a remote land request and print its ID")
     ld.add_argument("--json", action="store_true")
     ld.add_argument("--request-land-check", choices=("host", "sandbox"), help=argparse.SUPPRESS)
     ld.add_argument("--request-pin", nargs=2, help=argparse.SUPPRESS)

@@ -40,7 +40,7 @@ from pathlib import Path
 
 from _job_reason import persist_output, redact as redact_secrets
 from _lead_session import ClaudeStreamSession, SessionExited, TurnCancelled, prepare_runtime_home, redact_msg
-from _lead_wake import start_wake
+from _lead_wake import read_wake_installation, resolve_director_url, start_wake
 from _lead_socket import private_socket_dir, read_socket_token, remove_socket_dir, sweep_socket_dirs, temporary_socket_dir
 from _roots import roots
 
@@ -61,6 +61,19 @@ def session_credential_path(state: Path, conversation_id: str) -> Path:
     return session_dir(state, conversation_id) / CRED_NAME
 
 
+def _local_director(config_root: Path):
+    for path in (config_root / "policy/spool.json", config_root / "install.json"):
+        try:
+            config = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        source = (config.get("receiver") or {}) if path.name == "spool.json" else config
+        director = source.get("url" if path.name == "spool.json" else "director")
+        if director:
+            return director, source.get("installation")
+    return None, None
+
+
 def migrate_legacy_lead_config(config_root: Path, state: Path) -> None:
     """Move config/hosted-lead.json and config/lead-credential into per-conversation storage."""
     meta_path = config_root / "hosted-lead.json"
@@ -77,8 +90,16 @@ def migrate_legacy_lead_config(config_root: Path, state: Path) -> None:
     sess.mkdir(parents=True, exist_ok=True)
     session_meta = sess / "meta.json"
     if not session_meta.is_file():
-        payload = {k: meta[k] for k in ("director", "node", "model", "title") if meta.get(k)}
+        payload = {k: meta[k] for k in ("director", "installation", "node", "model", "title") if meta.get(k)}
         payload["conversation_id"] = cid
+        if not payload.get("installation"):
+            installation = read_wake_installation(sess)
+            if not installation:
+                director, known = _local_director(config_root)
+                if director and director.rstrip("/") == resolve_director_url(payload):
+                    installation = known
+            if installation:
+                payload["installation"] = installation
         session_meta.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     dest = session_credential_path(state, cid)
     if dest.is_file():
@@ -114,18 +135,14 @@ def conversation_meta(config_root: Path, state: Path, conversation_id: str) -> d
             return legacy_meta
     if session_credential_path(state, conversation_id).is_file():
         return {}
-    for path in (config_root / "policy/spool.json", config_root / "install.json"):
-        try:
-            config = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        director = (config.get("receiver") or {}).get("url") if path.name == "spool.json" else config.get("director")
-        if director:
-            meta.update(director=director, conversation_id=conversation_id)
-            meta_path.parent.mkdir(parents=True, exist_ok=True)
-            meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            os.chmod(meta_path, 0o600)
-            return meta
+    director, installation = _local_director(config_root)
+    if director:
+        meta.update(director=director, conversation_id=conversation_id)
+        if installation:
+            meta["installation"] = installation
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.chmod(meta_path, 0o600)
     return meta
 
 
@@ -180,9 +197,12 @@ def _write_session_credential_locked(state: Path, conversation_id: str, token: s
         cs_lead.write_atomic(cred_path, (str(token).strip() + "\n").encode())
 
 
-def _mint_lead_credential_from_node(conversation_id: str, config_root: Path, state: Path) -> str | None:
+def _mint_lead_credential_from_node(conversation_id: str, config_root: Path, state: Path, *,
+                                   director_url: str | None = None) -> str | None:
     migrate_legacy_lead_config(config_root, state)
     meta = conversation_meta(config_root, state, conversation_id)
+    if director_url and resolve_director_url(meta) != director_url:
+        return None
     cfg = _director_receiver(config_root, meta)
     if not cfg:
         return None
@@ -213,9 +233,10 @@ def fetch_lead_credential_from_director(conversation_id: str, config_root: Path,
     return True
 
 
-def refetch_lead_credential_from_director(conversation_id: str, config_root: Path, state: Path) -> bool:
+def refetch_lead_credential_from_director(conversation_id: str, config_root: Path, state: Path, *,
+                                         director_url: str | None = None) -> bool:
     """Replace the stored lead credential from the node route (used after Client API 401)."""
-    minted = _mint_lead_credential_from_node(conversation_id, config_root, state)
+    minted = _mint_lead_credential_from_node(conversation_id, config_root, state, director_url=director_url)
     if not minted:
         return False
     _write_session_credential_locked(state, conversation_id, minted)
@@ -225,13 +246,13 @@ def refetch_lead_credential_from_director(conversation_id: str, config_root: Pat
 def director_client_for_host(host: "ConversationHost") -> "DirectorClient":
     from _lead_wake import DirectorClient
 
-    meta = host.conversation_meta()
-    url = str(meta.get("director") or "").strip()
+    url = resolve_director_url(host.active_conversation_meta())
     if not url:
         fail("no Director URL for this conversation")
 
     def refetch() -> bool:
-        return refetch_lead_credential_from_director(host.conversation_id, host.config_root, host.state)
+        return refetch_lead_credential_from_director(host.conversation_id, host.config_root, host.state,
+                                                    director_url=url)
 
     return DirectorClient(url, host.wake_credential_path(), refetch_credential=refetch)
 
@@ -635,6 +656,8 @@ class ConversationHost:
       self._lock = threading.Lock()
       self._last_turn_at = 0.0
       self._wake = None
+      self._active_meta: dict | None = None
+      self._restart_for_move = False
       self._sock_path: Path | None = None
       self._turn_depth = 0
       self._token: str | None = None
@@ -657,6 +680,13 @@ class ConversationHost:
       with self._lock:
           if self._turn_depth > 0:
               return False
+          self._refresh_director()
+          if self._restart_for_move and self._workspace is not None:
+              try:
+                  self._ensure_session(self._workspace)
+              except (OSError, RuntimeError, ValueError) as exc:
+                  self._wake_log("WAKE-SESSION-START-FAILED: %s" % type(exc).__name__)
+                  return False
           sess = self._session
           if not sess or not sess.alive:
               return False
@@ -701,6 +731,28 @@ class ConversationHost:
   def conversation_meta(self) -> dict:
       return conversation_meta(self.config_root, self.state, self.conversation_id)
 
+  def active_conversation_meta(self) -> dict:
+      return self._active_meta if self._active_meta is not None else self.conversation_meta()
+
+  def poll_director(self) -> None:
+      if self._lock.acquire(blocking=False):
+          try:
+              self._refresh_director()
+          finally:
+              self._lock.release()
+
+  def _refresh_director(self) -> None:
+      if not self._wake or self._active_meta is None or self._turn_depth:
+          return
+      meta = self.conversation_meta()
+      url = resolve_director_url(meta)
+      if url and self._wake.move_to(url):
+          self._active_meta = meta
+          if self._session is not None:
+              self._restart_for_move = True
+              self._session.stop()
+              self._session = None
+
   def _wake_log(self, line: str) -> None:
       try:
           log = sessions_root(self.state) / ("%s-serve.log" % self.conversation_id)
@@ -734,41 +786,14 @@ class ConversationHost:
       with self._lock:
           if cancelled is not None and cancelled():
               raise TurnCancelled("turn cancelled")
+          self._refresh_director()
           ensure_session_credential(self.conversation_id, self.config_root, self.state, self.model)
           ws = self.validate_workspace(workspace)
           if self._workspace is None:
               self._workspace = ws
               self._tmp = Path(tempfile.mkdtemp(prefix="lead-host-"))
-          cred = credential_path(self.config_root, self.conversation_id, self.state)
-          mcp = build_mcp_config(ws, cred, conversation_meta(self.config_root, self.state, self.conversation_id))
           text = message if message is not None else turn_message(ws, first_turn=self._first_turn)
-          if self._session is None or not self._session.alive:
-              if self._session is not None:
-                  self._session.stop()
-              saved = load_state(state_file(self.state, self.conversation_id)).get("cli_session_id")
-              home = sessions_root(self.state) / self.conversation_id / "home"
-              # Resume only a session this conversation's home holds (an id saved under an older,
-              # per-turn HOME cannot be resumed and fails the turn).
-              if saved and not any((home / ".claude").rglob("%s.jsonl" % saved)):
-                  saved = None
-              extra_env = {}
-              if self._sock_path:
-                  extra_env["LEAD_HOST_SOCKET"] = str(self._sock_path)
-              self._session = make_session(
-                  ws,
-                  self._tmp,
-                  model=self.model,
-                  resume=saved,
-                  binary=self.cli_binary,
-                  mcp_config=mcp,
-                  transcript=state_file(self.state, self.conversation_id).with_suffix(".ndjson"),
-                  sandbox=self.sandbox,
-                  cli_extra=self._cli_extra,
-                  extra_env=extra_env,
-                  runtime_home=sessions_root(self.state) / self.conversation_id / "home",
-              ).start()
-              if saved:
-                  self._first_turn = False
+          self._ensure_session(ws)
           # Counted only once the session is up: a setup failure above must not leave nudges blocked forever.
           self._turn_depth += 1
           try:
@@ -794,6 +819,38 @@ class ConversationHost:
               self._turn_depth -= 1
               if self._turn_depth == 0 and self._wake:
                   self._wake.force_flush()
+
+  def _ensure_session(self, ws: Path) -> None:
+      if self._session is None or not self._session.alive:
+          cred = credential_path(self.config_root, self.conversation_id, self.state)
+          mcp = build_mcp_config(ws, cred, self.active_conversation_meta())
+          if self._session is not None:
+              self._session.stop()
+          saved = load_state(state_file(self.state, self.conversation_id)).get("cli_session_id")
+          home = sessions_root(self.state) / self.conversation_id / "home"
+          # Resume only a session this conversation's home holds (an id saved under an older,
+          # per-turn HOME cannot be resumed and fails the turn).
+          if saved and not any((home / ".claude").rglob("%s.jsonl" % saved)):
+              saved = None
+          extra_env = {}
+          if self._sock_path:
+              extra_env["LEAD_HOST_SOCKET"] = str(self._sock_path)
+          self._session = make_session(
+              ws,
+              self._tmp,
+              model=self.model,
+              resume=saved,
+              binary=self.cli_binary,
+              mcp_config=mcp,
+              transcript=state_file(self.state, self.conversation_id).with_suffix(".ndjson"),
+              sandbox=self.sandbox,
+              cli_extra=self._cli_extra,
+              extra_env=extra_env,
+              runtime_home=sessions_root(self.state) / self.conversation_id / "home",
+          ).start()
+          if saved:
+              self._first_turn = False
+      self._restart_for_move = False
 
 
 def _serve_ready_seconds() -> float:
@@ -1075,7 +1132,10 @@ def serve_loop(
         sessions_root(state).mkdir(parents=True, exist_ok=True)
         host = ConversationHost(conversation_id, state, config_root, model=model, cli_binary=cli_binary, sandbox=sandbox)
         host._sock_path = sock_path
+        host._active_meta = host.conversation_meta()
         host._wake = start_wake(host, config_root)
+        if host._wake is None:
+            host._active_meta = None
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         remove_stale_socket(sock_path)
         host._token = secrets.token_urlsafe(32)
@@ -1106,6 +1166,7 @@ def serve_loop(
                     pass
                 break
             if host._wake:
+                host.poll_director()
                 host._wake.tick_batch()
             ready, _, _ = select.select([server], [], [], SERVE_POLL_S)
             if not ready:

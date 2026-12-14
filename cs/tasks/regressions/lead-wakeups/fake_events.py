@@ -15,10 +15,12 @@ from http_fixture import read_request_body  # noqa: E402
 
 
 class FakeDirector:
-    def __init__(self, *, ping_s=None, chunked=False):
+    def __init__(self, *, ping_s=None, chunked=False, installation=None):
         self.ping_s = ping_s
         self.chunked = chunked
         self.stream_requests = 0
+        self.resume_ids: list[str | None] = []
+        self.installation = installation
         self.job_reads = 0
         self.jobs: dict[str, dict] = {}
         self.turns: dict[str, list[dict]] = {}
@@ -44,6 +46,11 @@ class FakeDirector:
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_args):
                 return
+
+            def send_response(self, code, message=None):
+                super().send_response(code, message)
+                if director.installation:
+                    self.send_header("ContextStack-Installation", director.installation)
 
             def do_POST(self):  # noqa: N802
                 raw = read_request_body(self)
@@ -84,6 +91,10 @@ class FakeDirector:
                 self.send_error(404)
 
             def do_GET(self):  # noqa: N802
+                if self.path == "/api/v1/nodes/me/status":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
                 if not self.headers.get("Authorization", "").startswith("Bearer "):
                     self.send_error(401)
                     return
@@ -98,6 +109,7 @@ class FakeDirector:
                     q: queue.Queue = queue.Queue()
                     with director._lock:
                         director.stream_requests += 1
+                        director.resume_ids.append(self.headers.get("Last-Event-ID"))
                         director._streams.append(q)
                     try:
                         self.send_response(200)

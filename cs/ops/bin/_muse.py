@@ -73,10 +73,11 @@ class Cancelled(RuntimeError):
 
 
 class CleanupFailed(RuntimeError):
-    """Job-process cleanup or tracking failed after the CLI ran; carries what the CLI wrote."""
-    def __init__(self, error, stdout="", stderr="", returncode=None):
+    """Job cleanup or tracking failed. Carries CLI output and whether its deadline expired."""
+    def __init__(self, error, stdout="", stderr="", returncode=None, *, timed_out=False):
         super().__init__(str(error))
         self.stdout, self.stderr, self.returncode = stdout, stderr, returncode
+        self.timed_out = timed_out
 
 
 def close_processes(processes, captured, step=None):
@@ -91,7 +92,8 @@ def close_processes(processes, captured, step=None):
         if output is None and captured.get("snapshot") is not None:
             output = captured["snapshot"]()
         stdout, stderr = output or ("", "")
-        raise CleanupFailed(error, stdout, stderr, captured.get("returncode")) from error
+        raise CleanupFailed(error, stdout, stderr, captured.get("returncode"),
+                            timed_out=captured.get("timed_out", False)) from error
 
 
 def run_process(command, workspace, env, timeout, input_text=None, on_started=None, memory_cap_mb=None,
@@ -152,13 +154,16 @@ def run_process(command, workspace, env, timeout, input_text=None, on_started=No
                 raise KeyboardInterrupt()
             stdout, stderr = communicate(input_text, timeout=timeout)
         except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+            timed_out = isinstance(error, subprocess.TimeoutExpired)
+            if timed_out:
+                captured.update(timed_out=True, output=(error.stdout, error.stderr))
             signal.signal(signal.SIGTERM, defer_cancel)
             kill_group()
             # communicate retains output read before the timeout. Reading pipes
             # directly loses it and can hang on a surviving child's open pipe.
             stdout, stderr = communicate(timeout=5)
             captured.update(output=(stdout, stderr), returncode=proc.returncode)
-            if isinstance(error, subprocess.TimeoutExpired):
+            if timed_out:
                 raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr) from None
             raise Cancelled(stdout, stderr) from None
         captured.update(output=(stdout, stderr), returncode=proc.returncode)

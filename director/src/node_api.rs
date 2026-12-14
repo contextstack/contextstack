@@ -81,7 +81,7 @@ pub async fn handle(state: &Arc<State>, call: &Call, rest: &str) -> Reply {
         Err(e) => return internal(&e),
     };
     let node_id = principal.id;
-    let name = principal.name;
+    let name = &principal.name;
     let Some(v) = valid_protocol else {
         return refusal(
             426,
@@ -97,14 +97,14 @@ pub async fn handle(state: &Arc<State>, call: &Call, rest: &str) -> Reply {
         let noted = {
             let db = state.store.db();
             debug_assert_eq!(db.scope().org_id, principal.registered_by.scope.org_id);
-            fleet::note_protocol(&db, node_id, &name, v)
+            fleet::note_protocol(&db, node_id, name, v)
         };
         if let Err(e) = noted {
             return internal(&e);
         }
         let node = Node {
             id: node_id,
-            name: &name,
+            name,
             version: v,
         };
         if v >= 2 && call.method == "GET" && rest == "work" {
@@ -116,7 +116,7 @@ pub async fn handle(state: &Arc<State>, call: &Call, rest: &str) -> Reply {
         {
             crate::action_approvals::node(state, call, node_id, job, parts)
         } else if v >= 2 && crate::policy::node_land_route(&call.method, rest) {
-            crate::lead_land::node(state, call, node_id, rest)
+            crate::lead_land::node(state, call, &principal, rest)
         } else if v >= 2 && crate::policy::node_release_route(&call.method, rest) {
             crate::lead_install::node(state, call, node_id, rest)
         } else if v >= 2 && crate::policy::node_browser_action_route(&call.method, rest) {

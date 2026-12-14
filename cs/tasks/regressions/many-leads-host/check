@@ -41,7 +41,9 @@ class MintOwner:
             return 200, {"conversation": {"conversation_id": cid, "lead": cid != "con_plain"}}, b""
         raise AssertionError((method, path))
 
-with scratch_dir(prefix="many-leads-host-") as tmp:
+# The outer sandbox reserves lead-sessions even under temporary roots.
+with scratch_dir(prefix="many-leads-host-") as tmp, patch.object(
+        _lead_host, "sessions_root", side_effect=lambda state: state / "fixture-sessions"):
     root = Path(tmp)
     cfg = root / "config"
     state = root / "state"
@@ -55,9 +57,10 @@ with scratch_dir(prefix="many-leads-host-") as tmp:
         "serve_director_rs": True, "director_rs_listen": ["127.0.0.1:1"],
     }))
     (cfg / "policy").mkdir()
-    (cfg / "policy/spool.json").write_text(json.dumps({"receiver": {"kind": "director", "url": "http://127.0.0.1:1"}}))
+    (cfg / "policy/spool.json").write_text(json.dumps({"receiver": {
+        "kind": "director", "url": "http://127.0.0.1:1", "installation": "fixture-install"}}))
     cid_a, cid_b = "con_lead_a", "con_lead_b"
-    sess_b = state / "lead-sessions" / cid_b
+    sess_b = _lead_host.session_dir(state, cid_b)
     sess_b.mkdir(parents=True)
     (sess_b / "meta.json").write_text(json.dumps({"director": "http://127.0.0.1:1", "model": "claude-code-sonnet", "conversation_id": cid_b}) + "\n")
     (cfg / "hosted-lead.json").write_text(json.dumps({
@@ -79,8 +82,9 @@ with scratch_dir(prefix="many-leads-host-") as tmp:
         with patch.object(cs_lead, "OwnerClient", MintOwner):
             _lead_host.ensure_lead_ready("con_client", cfg, state, "sonnet")
             _lead_host.ensure_lead_ready("con_client", cfg, state, "sonnet")
-        meta = json.loads((state / "lead-sessions/con_client/meta.json").read_text())
+        meta = json.loads((_lead_host.session_dir(state, "con_client") / "meta.json").read_text())
         expect(meta["director"] == "http://127.0.0.1:1", "client conversation uses node Director URL and saves it")
+        expect(meta.get("installation") == "fixture-install", "client conversation saves the receiver installation")
         expect(MintOwner.mints == [cid_b, "con_client"], "first use mints once without fetching or installing bundles")
         expect(_lead_host.conversation_meta(cfg, state, cid_a)["director"] == "http://fixture", "session URL takes precedence")
         with patch.object(cs_lead, "OwnerClient", MintOwner):

@@ -68,35 +68,53 @@ print("the agent's real answer")
     launcher = fake / "sandbox-exec"
     launcher.write_text("#!/bin/sh\nshift 2\nexec \"$@\"\n")
     launcher.chmod(0o755)
-    result = subprocess.run(
-        cli_command(ops / "_executor.py"),
-        input=json.dumps({
-            "executor": "fake-claude",
-            "task": "tasks/fixture",
-            "exp": "task-fixture",
-            "trial": 1,
-            "timeout_s": 30,
-        }),
-        cwd=code_root,
-        text=True,
-        capture_output=True,
-        timeout=90,
-        env={**{k: v for k, v in hermetic_env().items() if k not in ("CS_STATE_ROOT", "CSGATEWAY_ENDPOINT")}, "HOME": str(home), "PATH": str(fake) + os.pathsep + os.environ["PATH"], "ANTHROPIC_API_KEY": "must-not-leak"},
-    )
-    assert "Traceback" not in result.stderr, result.stderr
-    receipt = json.loads(result.stdout.splitlines()[-1])
-    # A cleanup/tracking failure after the CLI finished is a retryable interruption, never a missing row.
-    assert receipt["verdict"] == "fail" and receipt["stop"] == "interrupted", (receipt, result.stderr)
-    rows = [json.loads(line) for line in (ledger / "ledger.jsonl").read_text().splitlines()]
-    assert len(rows) == 1, rows
-    row = rows[0]
-    assert row["stop"] == "interrupted", row
     sys.path.insert(0, str(ops))
     from _errors import row_error
-    assert (row.get("error") or row_error(row) or {}).get("retryable") is True, row
-    assert "cleanup" in row["note"], row
-    run = code_root / row["transcript"]
-    log = (run / "cli.log").read_text()
-    assert "the agent's real answer" in log, log
-    assert "job process cleanup deadline exceeded" in log, log
-print("check: a job-process cleanup failure keeps the CLI output and ends in a retryable interrupted row")
+
+    for trial, stop in enumerate(("interrupted", "timeout"), start=1):
+        if stop == "timeout":
+            # Expire the streaming deadline before the first wait. The copied job
+            # tracker still raises during real cleanup, as it does for the first run.
+            stream = ops / "_agent_stream.py"
+            source = stream.read_text()
+            countdown = "remaining = deadline - time.monotonic()"
+            assert source.count(countdown) == 1
+            stream.write_text(source.replace(countdown, "remaining = 0"))
+            template["fake-claude"].update(cost_class="api", unmetered=True)
+            del template["fake-claude"]["cost_usd"]
+            (ops / "executor-templates.json").write_text(json.dumps(template))
+        result = subprocess.run(
+            cli_command(ops / "_executor.py"),
+            input=json.dumps({
+                "executor": "fake-claude",
+                "task": "tasks/fixture",
+                "exp": "task-fixture",
+                "trial": trial,
+                "timeout_s": 30,
+            }),
+            cwd=code_root,
+            text=True,
+            capture_output=True,
+            timeout=90,
+            env={**{k: v for k, v in hermetic_env().items() if k not in ("CS_STATE_ROOT", "CSGATEWAY_ENDPOINT")}, "HOME": str(home), "PATH": str(fake) + os.pathsep + os.environ["PATH"], "ANTHROPIC_API_KEY": "must-not-leak"},
+        )
+        assert "Traceback" not in result.stderr, result.stderr
+        receipt = json.loads(result.stdout.splitlines()[-1])
+        assert receipt["verdict"] == "fail" and receipt["stop"] == stop, (receipt, result.stderr)
+        rows = [json.loads(line) for line in (ledger / "ledger.jsonl").read_text().splitlines()]
+        assert len(rows) == trial, rows
+        row = rows[-1]
+        assert row["stop"] == stop, row
+        assert "job process cleanup deadline exceeded" in row["note"], row
+        run = code_root / row["transcript"]
+        assert (run / "finalized.json").is_file(), row
+        log = (run / "cli.log").read_text()
+        if stop == "interrupted":
+            assert (row.get("error") or row_error(row) or {}).get("retryable") is True, row
+            assert "the agent's real answer" in log, log
+        else:
+            assert result.returncode == 1 and row["cli_exit"] is None, (result.returncode, row)
+            assert "timed out" in row["note"] and row["cost_usd"] is None, row
+            assert "cost unmetered" in (run / "transcript.md").read_text()
+        assert "job process cleanup deadline exceeded" in log, log
+print("check: job-process cleanup failures preserve timeout or interruption and finalize the run")

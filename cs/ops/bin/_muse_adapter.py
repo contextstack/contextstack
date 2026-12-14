@@ -472,7 +472,10 @@ def run(c):
     except _muse.ForcedStop as error:
         finish_resource(error.result)
     except (ValueError, RuntimeError, OSError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired, _muse.Cancelled) as error:
-        stop = ("timeout" if isinstance(error, subprocess.TimeoutExpired) else
+        cleanup_timeout = isinstance(error, _muse.CleanupFailed) and error.timed_out
+        if cleanup_timeout:
+            row["note"] = ("preflight job process cleanup failed after timeout: %s" % error)[:480]
+        stop = ("timeout" if isinstance(error, subprocess.TimeoutExpired) or cleanup_timeout else
                 "cancelled" if isinstance(error, _muse.Cancelled) else "muse_preflight" if muse else "cli_preflight")
         finish("fail" if stop in ("timeout", "cancelled") else "void", stop, stderr=str(error))
     try:
@@ -491,6 +494,10 @@ def run(c):
     except (_muse.Cancelled, sys.modules["_muse"].Cancelled) as error:
         finish("fail", "cancelled", error.stdout or "", error.stderr or "")
     except (ValueError, OSError, RuntimeError) as error:
+        if isinstance(error, (_muse.CleanupFailed, sys.modules["_muse"].CleanupFailed)) and error.timed_out:
+            detail = "task job process cleanup failed after timeout: %s" % error
+            row["note"] = detail[:480]
+            finish("fail", "timeout", str(error.stdout or ""), "%s\n%s" % (error.stderr or "", detail))
         finish("fail", "muse_launch" if muse else "cli_launch", getattr(error, "stdout", ""), str(error))
     if getattr(cli, "forced_meta", None):
         finish_resource(cli)

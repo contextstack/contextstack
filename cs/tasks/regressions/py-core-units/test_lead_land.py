@@ -2,6 +2,7 @@
 import json
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import test_lanes
@@ -156,6 +157,49 @@ class LandRequestTests(unittest.TestCase):
         self.assertEqual(self.g("rev-parse", "HEAD"), landed)
         self.assertEqual(outcomes, [{"status": "interrupted", "attempts": [], "claim_revision": 2,
                                      "claim_id": claimed["claim_id"]}])
+
+    def test_cli_resumes_lost_outcome_without_a_second_land(self):
+        self.lane()
+        pin = landing.inspect("repo", "safe")
+        row = dict(pin, id="act_fixture", status="approved", stage="approved", repo="repo", lane="safe",
+                   job_id="fixture", target_run_id="fixture-run")
+        records = {}
+        outcomes = []
+
+        def rpc(method, path, body=None, **kwargs):
+            if path == "land-requests" or method == "GET":
+                return dict(row)
+            if path.endswith("/claim"):
+                row.update(claim_revision=2, claim_id=body["claim_id"], claimed_at="now", stage="landing")
+                return dict(row)
+            if path.endswith("/progress"):
+                return {}
+            if path == "runs/fixture-run/land":
+                saved = records.setdefault(kwargs["headers"]["Idempotency-Key"], body)
+                self.assertEqual(saved, body)
+                return {"land_id": "fixture-land"}
+            self.assertTrue(path.endswith("/outcome"), path)
+            outcomes.append(body)
+            row["stage"] = "landed"
+            if len(outcomes) == 1:
+                raise landing.DirectorUnreachable("outcome response lost")
+            return dict(row)
+
+        args = SimpleNamespace(repo="repo", lane="safe", job="fixture", no_wait=False, json=True)
+        client = Mock()
+        client.call.side_effect = rpc
+        code = test_lanes.HERE.parents[2]
+        with patch.object(landing, "land", wraps=landing.land) as run, patch("builtins.print"):
+            with self.assertRaisesRegex(ValueError, "act_fixture.*outcome response lost"):
+                landing.request_cli(client, args, self.root, code, self.root)
+            head = self.g("rev-parse", "HEAD")
+            self.assertNotEqual(head, pin["base"])
+            self.assertEqual(landing.request_cli(client, args, self.root, code, self.root), 0)
+            run.assert_called_once()
+        self.assertEqual(self.g("rev-parse", "HEAD"), head)
+        self.assertEqual(list(records), ["act_fixture:1"])
+        self.assertEqual(outcomes, [outcomes[0], outcomes[0]])
+        self.assertFalse(list((self.root / "node/land-requests").glob("*.json")))
 
     def run_gate(self, gate, timeout=5):
         self.configure(gate=gate, gate_timeout_s=timeout)

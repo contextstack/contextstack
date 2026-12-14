@@ -456,11 +456,11 @@ def test_report_lead_watch_unit() -> None:
             expect(False, "timed-out event stream is reopened")
     opened = []
 
-    def open_stream():
+    def open_stream(client):
         opened.append(True)
         return type("Stream", (), {"close": lambda self: None})()
 
-    def follow(stream):
+    def follow(stream, client, changed):
         expect("job_reconnect" in coord._notified, "connect refetch precedes following events")
         coord.stop()
 
@@ -927,6 +927,109 @@ def test_stream_liveness(root: Path) -> None:
                    "a stream with no bytes reconnects after the dead threshold")
 
 
+def test_live_director_move(root: Path) -> None:
+    old = FakeDirector(installation="move-fixture", ping_s=0.1)
+    new = FakeDirector(installation="move-fixture", ping_s=0.1)
+    old.start()
+    new.start()
+    entered, finish = threading.Event(), threading.Event()
+    launches, nudges, replies = [], [], []
+
+    class Session:
+        alive = True
+        session_id = None
+
+        def start(self):
+            return self
+
+        def run_turn(self, text, **kwargs):
+            if text == "hold":
+                entered.set()
+                assert finish.wait(10), "test did not release the turn"
+            return "turn reply"
+
+        def stop(self):
+            self.alive = False
+
+        def send(self, text):
+            nudges.append(text)
+
+        def collect_turn(self, **kwargs):
+            return "wake reply"
+
+    def make_session(*args, **kwargs):
+        mcp = kwargs["mcp_config"]["mcpServers"]["contextstack"]["args"]
+        launches.append(mcp[mcp.index("--director") + 1])
+        return Session()
+
+    host = worker = None
+    try:
+        state, _, cfg, env = start_fixture_env(root / "move", old)
+        with (patch.dict(os.environ, env, clear=True),
+              patch.object(_lead_host, "sessions_root", side_effect=lambda state: state / "fixture-sessions"),
+              patch.object(_lead_host, "make_session", make_session)):
+            ws = workspace_turn(root, "move", name="turn-move").resolve()
+            for director in (old, new):
+                director.add_turn(CONV, ws.name)
+                director.set_job("job_move", state="running")
+            host = _lead_host.ConversationHost(CONV, state, cfg, sandbox=False)
+            host._active_meta = host.conversation_meta()
+            host._wake = _lead_wake.start_wake(host, cfg)
+            worker = threading.Thread(target=lambda: replies.append(host.handle_turn(ws, "hold")), daemon=True)
+            worker.start()
+            assert entered.wait(5), "lead never entered its turn"
+            host.watch_job("job_move", lane="move")
+            assert wait_until(lambda: old.stream_requests > 0), "old wake stream never opened"
+            old.emit_job_change("job_move")
+            assert wait_until(lambda: host._wake._cursor == "2"), "old wake cursor was not recorded"
+            metadata = _lead_host.session_dir(state, CONV) / "meta.json"
+            original = host.conversation_meta()
+            _lead_host.save_state(metadata, {**original, "director": new.url})
+            host.poll_director()
+            expect(launches == [old.url] and host._session.alive and new.stream_requests == 0
+                   and host.active_conversation_meta()["director"] == old.url,
+                   "mid-turn move leaves the CLI and wake origin untouched")
+
+            finish.set()
+            worker.join(5)
+            expect(replies == ["turn reply"], "in-flight turn finishes on the old CLI")
+            host.poll_director()
+            assert wait_until(lambda: new.stream_requests > 0), "wake stream did not move"
+            expect(new.resume_ids[0] == "2", "moved stream uses the old resume cursor")
+            new.set_job("job_move", state="done")
+            new.emit_job_change("job_move")
+            assert wait_until(lambda: new.wake_posts == 1), "moved watch did not deliver its completion"
+            expect(launches == [old.url, new.url], "next CLI launches MCP against the new Director")
+            new.emit_job_change("job_move")
+            stream_requests = new.stream_requests
+            new.drop_streams()
+            assert wait_until(lambda: new.stream_requests > stream_requests), "new stream did not reconnect"
+
+            old.installation = "other-fixture"
+            _lead_host.save_state(metadata, original)
+            host.poll_director()
+            host._wake._next_move_probe = 0
+            host.poll_director()
+            assert wait_until(lambda: new.wake_posts == 2), "wrong-installation notice was not delivered"
+            host.handle_turn(ws, "after refusal")
+            expect(launches == [old.url, new.url] and old.stream_requests == 1 and old.wake_posts == 0,
+                   "wrong installation leaves MCP and wake at the accepted origin")
+            expect(sum("job_move" in nudge for nudge in nudges) == 1,
+                   "completion is delivered once across move, duplicate event, and reconnect")
+            expect(sum("different installation" in nudge for nudge in nudges) == 1,
+                   "wrong installation is reported once")
+    finally:
+        finish.set()
+        if worker:
+            worker.join(5)
+        if host and host._wake:
+            host._wake.stop()
+        if host and host._tmp:
+            shutil.rmtree(host._tmp)
+        old.stop()
+        new.stop()
+
+
 def main() -> int:
     for mode in ("bound", "stale", "missing"):
         test_socket_not_listening(mode)
@@ -946,6 +1049,7 @@ def main() -> int:
         with scratch_dir(prefix="lead-wakeups-") as raw:
             root = Path(raw)
             state, cs_root, _cfg, env = start_fixture_env(root, fake)
+            test_live_director_move(root)
             test_quiet_stream(root)
             test_stream_frames(root)
             test_stream_liveness(root)

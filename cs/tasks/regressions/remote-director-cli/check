@@ -68,6 +68,7 @@ class RemoteDirectorTest(unittest.TestCase):
 
     def test_remote_commands(self):
         client_bearers = []
+        status_authenticated = []
         redirect = []
         installation = ["fixture-install"]
         paired_token = "csd_fixture-client"
@@ -88,11 +89,12 @@ class RemoteDirectorTest(unittest.TestCase):
                 if self.path != "/api/v1/nodes/me/status":
                     self.send_error(404)
                     return
+                status_authenticated.append("Authorization" in self.headers)
                 body = {"schema_version": 17}
                 if self.headers.get("Authorization") == "Bearer fixture-token":
                     body["last_seen_at"] = "2026-11-29T12:00:00Z"
                 self.send_response(200)
-                self.send_header("ContextStack-Installation", installation[0])
+                self.send_header("ContextStack-Installation", getattr(self.server, "installation", installation[0]))
                 self.end_headers()
                 self.wfile.write(json.dumps(body).encode())
 
@@ -100,6 +102,13 @@ class RemoteDirectorTest(unittest.TestCase):
                 # Read the body before answering: closing a socket with unread request bytes makes the kernel
                 # send RST, which cs pair sees as "Connection reset by peer" when the host is busy.
                 self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if self.path == "/api/v1/nodes/me/land-requests":
+                    status, answer = self.server.land_error
+                    self.send_response(status)
+                    self.send_header("ContextStack-Installation", installation[0])
+                    self.end_headers()
+                    self.wfile.write(json.dumps(answer).encode())
+                    return
                 if self.path != "/api/v1/pair":
                     self.send_error(404)
                     return
@@ -110,7 +119,9 @@ class RemoteDirectorTest(unittest.TestCase):
             def log_message(self, *_):
                 pass
 
-        with TemporaryDirectory(prefix="director-url-") as tmp, _Server(("127.0.0.1", 0), Handler) as server:
+        with (TemporaryDirectory(prefix="director-url-") as tmp,
+              _Server(("127.0.0.1", 0), Handler) as server,
+              _Server(("127.0.0.1", 0), Handler) as old_server):
             home = Path(tmp).resolve()  # macOS /var is /private/var; compare resolved paths
             root = home / ".contextstack"
             release = root / "releases/fixture"
@@ -119,19 +130,27 @@ class RemoteDirectorTest(unittest.TestCase):
             (root / "current").symlink_to(release)
             (release / "cs").symlink_to(CS)
             closed, remote = "http://127.0.0.1:1", f"http://127.0.0.1:{server.server_port}"
+            old_origin = f"http://127.0.0.1:{old_server.server_port}"
             config = root / "config"
+            sessions = root / "state/fixture-sessions"
+            offline = "http://localhost:1"
             stored = {
+                sessions / "wake/meta.json": {"director": offline},
+                sessions / "unbound/meta.json": {"director": offline},
+                sessions / "unknown/meta.json": {"director": offline},
+                sessions / "foreign/meta.json": {"director": old_origin},
+                sessions / "conflict/meta.json": {"director": closed},
                 config / "install.json": {"director": closed, "serve_director_rs": True,
                                           "director_rs_listen": ["127.0.0.1:1"]},
                 config / "policy/spool.json": {"receiver": {"kind": "director", "url": closed, "token_env": "NODE_TOKEN",
                                                           "installation": "fixture-install", "node": "fixture"}},
-                config / "hosted-lead.json": {"director": closed, "conversation_id": "fixture",
-                                              "installation": "fixture-install"},
+                config / "hosted-lead.json": {"director": old_origin, "conversation_id": "fixture"},
                 config / "client-credential.json": {"director": closed, "token": "csd_fixture-stale", "installation": "fixture-install"},
                 root / "state/fixture-sessions/fixture/meta.json": {"director": closed, "title": "Keep me",
                                                                  "installation": "fixture-install"},
                 root / "state/fixture-sessions/second/meta.json": {"director": closed},
                 root / "state/fixture-sessions/third/meta.json": {"director": closed, "installation": "other-install"},
+                root / "state/fixture-sessions/legacy/meta.json": {"director": old_origin, "title": "Legacy"},
                 root / "state/client-web/app/private/client-web/connection.json": {
                     "url": closed, "mode": "device", "token": "csd_web", "installation": "fixture-install"},
             }
@@ -139,6 +158,9 @@ class RemoteDirectorTest(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(json.dumps(body))
                 path.chmod(0o640)
+            for cid, proof in (("wake", "fixture-install"), ("unknown", "invalid id"),
+                               ("foreign", "other-install"), ("conflict", "other-install")):
+                (sessions / cid / "wake-installation").write_text(proof + "\n")
             node_env = config / "node-env.txt"
             node_env.write_text("NODE_TOKEN=fixture-token\n")
             owner = root / "state/director/local-credential"
@@ -156,9 +178,9 @@ class RemoteDirectorTest(unittest.TestCase):
             }))
             restart_log = home / "restarts"
 
-            def cs(*args, stdin=""):
+            def cs(*args, stdin="", stop_before=""):
                 env = hermetic_env()
-                env.update(HOME=str(home), CS_PLATFORM="macos", NO_PROXY="127.0.0.1")
+                env.update(HOME=str(home), CS_PLATFORM="macos", NO_PROXY="127.0.0.1,localhost")
                 # The lane sandbox protects *.env basenames, including in a fake home.
                 runner = """
 import importlib.machinery, importlib.util, json, subprocess, sys
@@ -182,10 +204,19 @@ cs.client_web_env = lambda: client_web_env({"EnvironmentVariables": {"DIRECTOR_E
 cs.curl = lambda url, *a, **kw: (0, "")
 cs.run = lambda *a, **kw: subprocess.CompletedProcess([], 1, "", "")
 cs.land_check_findings = cs.cli_pin_findings = cs.toolchain_findings = lambda: []
-sys.exit(cs.main(sys.argv[5:]))
+if sys.argv[5]:
+    director = cs.director_module()
+    cs.director_module = lambda: director
+    write = director.write_atomic
+    def interrupt(path, data):
+        if path.name == sys.argv[5]:
+            sys.exit(75)
+        write(path, data)
+    director.write_atomic = interrupt
+sys.exit(cs.main(sys.argv[6:]))
 """
                 return subprocess.run([sys.executable, "-I", "-c", runner, str(CS / "scripts/cs"),
-                                       str(node_env), str(web), str(restart_log), *args],
+                                       str(node_env), str(web), str(restart_log), stop_before, *args],
                                       env=env, input=stdin, capture_output=True, text=True, timeout=45)
 
             def data(*args):
@@ -195,6 +226,8 @@ sys.exit(cs.main(sys.argv[5:]))
 
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
+            old_thread = threading.Thread(target=old_server.serve_forever, daemon=True)
+            old_thread.start()
             try:
                 status = data("status")
                 self.assertIsNone(status["director"])
@@ -215,21 +248,53 @@ sys.exit(cs.main(sys.argv[5:]))
                 self.assertEqual(before, {path: path.read_bytes() for path in before})
                 installation[0] = "fixture-install"
 
+                # This lead has no wake file and its old Director is offline.
+                lead = sessions / "second/meta.json"
+                spool = config / "policy/spool.json"
+                for stop in ("hosted-lead.json", "spool.json"):
+                    interrupted = cs("director", "set-url", remote, stop_before=stop)
+                    self.assertEqual(interrupted.returncode, 75, interrupted.stderr)
+                    self.assertEqual(json.loads(spool.read_text())["receiver"]["url"], closed)
+                    self.assertEqual(json.loads(lead.read_text())["director"],
+                                     closed if stop == "hosted-lead.json" else remote)
+                    retry = cs("director", "set-url", remote)
+                    self.assertEqual(retry.returncode, 0, retry.stderr)
+                    self.assertEqual(json.loads(lead.read_text()), {"director": remote, "installation": "fixture-install"})
+                    self.assertEqual(json.loads(spool.read_text())["receiver"]["url"], remote)
+                    for path, content in before.items():
+                        path.write_bytes(content)
+                    restart_log.unlink()
+
                 changed = cs("director", "set-url", remote + "/")
                 self.assertEqual(changed.returncode, 0, changed.stderr)
+                self.assertFalse(any(status_authenticated), "move probes must be anonymous")
                 self.assertEqual(restart_log.read_text(), f"com.contextstack.node-listen {remote}\n")
                 for path, expected in stored.items():
                     repointed = expected.get("installation") == "fixture-install" or path.name in {"install.json", "spool.json"}
-                    self.assertEqual(json.loads(path.read_text()),
-                                     json.loads(json.dumps(expected).replace(closed, remote)) if repointed else expected)
+                    if path.parent.name in {"second", "wake", "legacy"} or path.name == "hosted-lead.json":
+                        repointed = True
+                        expected = {**expected, "director": remote, "installation": "fixture-install"}
+                    elif repointed:
+                        expected = json.loads(json.dumps(expected).replace(closed, remote))
+                    self.assertEqual(json.loads(path.read_text()), expected)
                     self.assertEqual(path.stat().st_mode & 0o777, 0o640)
                     if repointed:
                         self.assertIn(f"Updated {path}", changed.stdout)
+                    else:
+                        self.assertIn(f"Skipped {path}", changed.stdout)
                 self.assertEqual(web.read_text(), f'APP_KEY=fixture-app-key\nDIRECTOR_URL={remote}\nDIRECTOR_LOCAL_CREDENTIAL=""\n')
                 self.assertIn(f"pair again: cs pair --accept CODE --director {remote}", changed.stdout)
                 self.assertEqual(web.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(owner.read_bytes(), before[owner])
                 self.assertIn("already set", cs("director", "set-url", remote).stdout)
+
+                old_server.installation = "other-install"
+                legacy = root / "state/fixture-sessions/second/meta.json"
+                legacy.write_text(json.dumps({"director": old_origin}))
+                changed = cs("director", "set-url", remote)
+                self.assertEqual(changed.returncode, 0, changed.stderr)
+                self.assertIn(f"Skipped {legacy}", changed.stdout)
+                self.assertEqual(json.loads(legacy.read_text()), {"director": old_origin})
 
                 spool = config / "policy/spool.json"
                 paired = config / "client-credential.json"
@@ -242,13 +307,29 @@ sys.exit(cs.main(sys.argv[5:]))
                 self.assertIn("Node credential does not belong", refused.stderr)
                 receiver["url"] = remote
                 spool.write_text(json.dumps({"receiver": receiver}))
-                for session in ("second", "third"):
+                for session in ("second", "third", "unknown", "unbound", "foreign", "conflict"):
                     (root / "state/fixture-sessions" / session / "meta.json").unlink()
                 paired.write_text(json.dumps(stored[paired]))
                 changed = cs("director", "set-url", remote)
                 self.assertEqual(changed.returncode, 0, changed.stderr)
                 self.assertEqual(json.loads(paired.read_text())["director"], remote)
                 self.assertNotIn("pair again", changed.stdout)
+
+                install = config / "install.json"
+                original = install.read_bytes()
+                install.write_text(json.dumps({"director": remote, "serve_director_rs": False}))
+                for status, answer, expected in (
+                    (409, {"detail": "busy lane", "message": "fallback"}, "busy lane"),
+                    (409, {"message": "fallback"}, "fallback"),
+                    (409, {}, "HTTP 409"),
+                    (404, {"code": "unknown_route", "detail": "no such route"}, "upgrade the Director to 0.5"),
+                    (404, {"code": "land_lane_not_found"}, "no eligible finished job for demo/work"),
+                ):
+                    server.land_error = status, answer
+                    failed = cs("land", "demo", "work", "--no-wait")
+                    self.assertEqual(failed.returncode, 2, failed.stderr)
+                    self.assertIn(expected, failed.stderr)
+                install.write_bytes(original)
 
                 connection = data("status")["director_connection"]
                 self.assertTrue(connection["reachable"])
@@ -309,6 +390,8 @@ sys.exit(cs.main(sys.argv[5:]))
                 self.assertTrue(smoke["ok"])
                 self.assertEqual([row["name"] for row in smoke["checks"]], ["services"])
             finally:
+                old_server.shutdown()
+                old_thread.join()
                 server.shutdown()
                 thread.join()
 

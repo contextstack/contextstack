@@ -58,6 +58,19 @@ def summary(result):
     return ", ".join(fields)
 
 
+def _wake_installation(sessions, path, record):
+    from _lead_wake import read_wake_installation
+
+    if path.name == "hosted-lead.json":
+        cid = record.get("conversation_id")
+        if not isinstance(cid, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", cid):
+            return None
+        session = sessions / cid
+    else:
+        session = path.parent
+    return read_wake_installation(session)
+
+
 def set_url(cs, raw):
     try:
         url = _origin(raw, "cs director set-url")
@@ -72,13 +85,15 @@ def set_url(cs, raw):
     from cs_lead import sessions_dir
 
     with install_lock("cs director set-url"):
-        paths = [cs.CONFIG / "install.json", cs.CONFIG / "policy/spool.json"]
+        spool = cs.CONFIG / "policy/spool.json"
+        paths = [cs.CONFIG / "install.json", spool]
         changes = {}
         existing = [path for path in paths if path.is_file()]
         if not existing:
             raise cs.Stop("No Director configuration found on this machine")
         needs_pairing = False
         installation = connection["installation"]
+        receiver_url = receiver_installation = None
         for path in existing:
             old = path.read_bytes()
             data = json.loads(old)
@@ -90,7 +105,11 @@ def set_url(cs, raw):
                     continue
                 key = "url"
                 receiver_installation = target.get("installation")
-                if ((receiver_installation or _origin(target[key], "node receiver") != url)
+                try:
+                    receiver_url = _origin(target.get(key), "node receiver")
+                except (AttributeError, ValueError):
+                    receiver_url = None
+                if ((receiver_installation or receiver_url != url)
                         and receiver_installation != installation):
                     raise cs.Stop(f"Node credential does not belong to the Director at {url}. "
                                   "Register the node with that Director and install its node credential.")
@@ -104,10 +123,11 @@ def set_url(cs, raw):
             Path(env.get("LARAVEL_STORAGE_PATH") or cs.ROOT / "state/client-web")
             / "app/private/client-web/connection.json")
         settings = Path(settings)
+        leads = [cs.CONFIG / "hosted-lead.json", *sorted(sessions_dir(cs.ROOT).glob("*/meta.json"))]
         records = [(cs.CONFIG / "client-credential.json", "director"),
-                   (cs.CONFIG / "hosted-lead.json", "director"),
-                   *((path, "director") for path in sorted(sessions_dir(cs.ROOT).glob("*/meta.json"))),
-                   (settings, "url")]
+                   *((path, "director") for path in leads), (settings, "url")]
+        verified = {url: installation}
+        skipped_leads = []
         web = {}
         for path, key in records:
             try:
@@ -119,9 +139,30 @@ def set_url(cs, raw):
                 continue
             if path == settings:
                 web = record.copy()
-            if not record.get(key) or record[key] == url:
+            if not record.get(key):
+                continue
+            if path in leads and not record.get("installation"):
+                try:
+                    old_url = _origin(record[key], "hosted lead")
+                except (AttributeError, ValueError):
+                    old_url = None
+                proof = _wake_installation(sessions_dir(cs.ROOT), path, record)
+                if not proof and old_url == receiver_url:
+                    proof = receiver_installation
+                if not proof and old_url:
+                    if old_url not in verified:
+                        verified[old_url] = probe(old_url).get("installation")
+                    proof = verified[old_url]
+                if not old_url or proof != installation:
+                    skipped_leads.append(path)
+                    needs_pairing = True
+                    continue
+                record["installation"] = installation
+            elif record[key] == url:
                 continue
             if record.get("installation") != installation or (path == settings and record.get("mode") != "device"):
+                if path in leads:
+                    skipped_leads.append(path)
                 needs_pairing = True
                 continue
             record[key] = url
@@ -142,6 +183,10 @@ def set_url(cs, raw):
                 changes[env_path.resolve()] = old, new
             else:
                 needs_pairing = True
+        # Keep the old receiver as proof for legacy leads until all other writes finish.
+        spool = spool.resolve()
+        if spool in changes:
+            changes[spool] = changes.pop(spool)
         written = []
         try:
             for path, (old, new) in changes.items():
@@ -166,6 +211,8 @@ def set_url(cs, raw):
                 backend.restart_if_loaded(label)
     for path in changes:
         print(f"Updated {path}")
+    for path in skipped_leads:
+        print(f"Skipped {path}: could not verify it belongs to the Director installation at {url}")
     if not changes:
         print(f"Director URL already set to {url}")
     if needs_pairing:

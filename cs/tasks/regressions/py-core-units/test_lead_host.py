@@ -443,11 +443,21 @@ class HostTests(unittest.TestCase):
         self.cred.unlink()
         self.write('lead-credential', 'legacy', self.config)
         self.write('hosted-lead.json', {'conversation_id': 'conversation', 'credential_file': 'config/lead-credential',
-                                      'director': 'http://director.invalid'}, self.config)
+                                      'director': 'http://director.invalid', 'installation': 'fixture-install'}, self.config)
         self.assertEqual(m.credential_path(self.config, 'conversation', self.state).read_text(), 'legacy')
+        self.assertEqual(self.host.conversation_meta()['installation'], 'fixture-install')
         self.assertEqual(self.cred.stat().st_mode & 0o777, 0o600)
         with self.assertRaisesRegex(SystemExit, 'missing for conversation'):
             m.credential_path(self.config, 'other', self.state)
+
+    def test_migration_uses_session_or_matching_receiver_installation(self):
+        self.write('policy/spool.json', {'receiver': {'url': 'http://same.invalid/', 'installation': 'local'}}, self.config)
+        for cid, url, expected in [('match', 'same', 'local'), ('other', 'other', None), ('wake', 'same', 'foreign')]:
+            self.write('hosted-lead.json', {'director': f'http://{url}.invalid', 'conversation_id': cid}, self.config)
+            if cid == 'wake':
+                self.write('wake-installation', 'foreign', m.session_dir(self.state, cid))
+            meta = m.conversation_meta(self.config, self.state, cid)
+            self.assertEqual(meta.get('installation'), expected)
 
     def test_credential_resolver_refuses_absolute_traversal_missing_and_escaping_symlinks(self):
         outside = self.write('outside', 'secret', self.root)
@@ -694,7 +704,8 @@ class HostTests(unittest.TestCase):
         meta = m.conversation_meta(self.config, self.state, 'new')
         self.assertEqual(meta, {'director': 'http://install.invalid', 'conversation_id': 'new'})
         self.assertEqual(m.conversation_meta(self.config, self.state, 'new'), meta)
-        self.write('policy/spool.json', {'receiver': {'url': 'http://spool.invalid'}}, self.config)
+        self.write('policy/spool.json', {'receiver': {'url': 'http://spool.invalid', 'installation': 'local-id'}}, self.config)
+        self.assertEqual(m.conversation_meta(self.config, self.state, 'spool')['installation'], 'local-id')
         self.assertEqual(m.conversation_meta(self.config, self.state, 'spool')['director'], 'http://spool.invalid')
         self.write('hosted-lead.json', 'broken', self.config)
         self.assertIsNone(m.resolve_conversation_id_or_none(self.config))

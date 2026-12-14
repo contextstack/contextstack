@@ -60,6 +60,46 @@ No signed-in agent? Use a provider API key instead: `cs init --api-key PROVIDER`
 
 Register your project before starting a task lane: `cs repo add ~/path/to/project`. This uses its current branch; `--gate CMD` adds a landing check (default: repo commit hooks only). `cs repo list` shows local repos; the lead sees machine reports through `list_repos`.
 
+To clone and register a project in one step, run `cs repo add --clone URL DIR`. Use `--branch BRANCH` to select a branch and `--name NAME` to override the project directory name used for registration. The destination must be absent or empty.
+
+Set your repository preferences in `settings.json` beside the repos file. The default is
+`~/.contextstack/config/settings.json`. If you set `CS_CONFIG_ROOT`, use that directory.
+If you set `CS_REPOS_FILE`, use the directory containing that file.
+
+- `repo_layout` defaults to `"project"`. Clones store Git data in `DIR/.bare` and check out the selected branch in `DIR/<branch>`, so lane worktrees stay inside `DIR`. Set it to `"sibling"` to clone a plain checkout into `DIR` and put lanes alongside it. Either setting allows you to register an existing checkout with `cs repo add PATH`.
+- `projects_root` is unset by default, so cloning requires `DIR`. Set it to a path such as `"~/src"` to allow `cs repo add --clone URL` to derive a project directory from the remote repository name.
+
+To prepare each new lane, edit the repo's entry in `~/.contextstack/config/repos.json` (or the file selected by
+`CS_CONFIG_ROOT` or `CS_REPOS_FILE`). Set `lane_setup` to a list of argument arrays. ContextStack runs them
+on the host in order from the new worktree before any agent or check starts. Each command has five minutes
+to complete. Output is recorded in `lane-setup.log`.
+Gitignored setup files stay out of lane commits and are allowed when landing.
+
+Adding `lane_setup` does not affect existing lanes. When recreating a lane's worktree, ContextStack
+skips setup if the branch isn't at main's current commit. Review the code before running the commands by hand.
+
+**Setup commands run as you on the host, outside the sandbox.** The environment is cleaned and
+excludes your SSH agent and user Git configuration. Commands can still read files in your home
+directory, including credential files. Only run setup commands and project scripts you trust.
+
+ContextStack copies dependencies only for its own `clients/web` layout. It does not copy your
+project's `vendor` or `node_modules`. Install dependencies before running commands that need them.
+
+```json
+{
+  "my-laravel-app": {
+    "path": "/path/to/my-laravel-app",
+    "branch": "main",
+    "lane_setup": [
+      ["cp", "-n", ".env.example", ".env"],
+      ["composer", "install", "--no-interaction"],
+      ["php", "artisan", "key:generate", "--force"],
+      ["touch", "database/database.sqlite"]
+    ]
+  }
+}
+```
+
 ## Your first conversation
 
 Open the **ContextStack desktop app** (a separate download; see [desktop app](desktop-app.md)). On the Mac where you ran `cs init` it connects by itself. In **Conversations**, your “Welcome to ContextStack” thread is in the list; use **New conversation**, pick a **Model**, add an optional first message, and send.

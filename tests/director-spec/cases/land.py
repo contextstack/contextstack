@@ -14,6 +14,148 @@ def revision(record):
 C = "client"
 
 
+@case(C, "land", "node-land-request")
+def node_land_request(ctx):
+    exercise_requests(ctx, ("deny", "approve"))
+
+
+@case(C, "land", "node-land-refused-retry")
+def node_land_refused_retry(ctx):
+    exercise_requests(ctx, ("refused", "red"))
+
+
+@case(C, "land", "node-land-interrupted-retry")
+def node_land_interrupted_retry(ctx):
+    exercise_requests(ctx, ("interrupted", "moved", "recorded", "partial", "late"))
+
+
+def exercise_requests(ctx, lanes):
+    n, other, c = ctx.node2(), ctx.node2("other"), owner(ctx)
+    for lane in lanes:
+        decision = "deny" if lane == "deny" else "approve"
+        repo = "fixture"
+        body = {"repo": repo, "lane": lane}
+        got = submitted(ctx, c, n, meta=body)
+        job = got["jobs"][0]["job_id"]
+        accept(ctx, n, job)
+        run = finish(ctx, n, job, run_id=f"{ctx.serial_tag()}-{lane}",
+                     row_fields={"verdict": "pass", "lane": {**body, "path": lane,
+                                 "branch": "lane/" + lane, "base": "main", "dirty_at_start": False}})["envelope"]["run_id"]
+        selected = dict(body, job_id=job)
+        refused(ctx, other.call("POST", "land-requests", body=body),
+                404, "land_lane_not_found", "implicit lookup stays on the authenticated node")
+        refused(ctx, other.call("POST", "land-requests", body=selected),
+                404, "land_lane_not_found", "another node cannot select this job")
+        created = n.call("POST", "land-requests", body=body)
+        ctx.expect(created.status == 200 and created.json["stage"] == "pinning"
+                   and created.json["target_run_id"] == run, "node selects its own finished run", created)
+        row = created.json
+        path = "land-requests/" + row["id"]
+        ctx.expect(n.call("POST", "land-requests", body=selected).json["id"] == row["id"],
+                   "explicit job resumes the same request")
+        refused(ctx, other.call("GET", path), 404, "land_lane_not_found", "another node cannot read this request")
+        evidence = {"commit": "1" * 40, "base": "2" * 40, "protected": False,
+                    "tracing": False, "land_check": "host", "diff_stat": "1 file changed"}
+        pinned = n.call("POST", path + "/inspect", body=evidence)
+        ctx.expect(pinned.status == 200 and pinned.json["status"] == "needs_owner",
+                   "node request requires owner confirmation", pinned)
+        claim_body = dict(evidence, claim_id="node-claim")
+        refused(ctx, n.call("POST", path + "/claim", body=claim_body), 409, "conflict", "waiting for owner")
+        decided = c.call("POST", f"action-approvals/{row['id']}/decide",
+                         body={"decision": decision, "revision": pinned.json["revision"]})
+        ctx.expect(decided.status == 200, "owner decides the request", decided)
+        if decision == "deny":
+            refused(ctx, n.call("POST", path + "/claim", body=claim_body), 409, "conflict", "owner denied")
+            replay = n.call("POST", "land-requests", body=selected)
+            ctx.expect(replay.json["stage"] == "denied" and replay.json["id"] == row["id"],
+                       "resubmission preserves denial", replay)
+            ctx.expect(c.call("GET", "runs/" + run).json.get("land") is None, "denial has no land record")
+            continue
+        claim = n.call("POST", path + "/claim", body=claim_body)
+        ctx.expect(claim.status == 200, "approved node claim", claim)
+        landed = dict(land_body("landed", commit="3" * 40), **body)
+        if lane != "approve":
+            retry_after_outcome(ctx, n, c, selected, run, path, evidence, claim.json, landed)
+            continue
+        key = row["id"] + ":1"
+        first = n.land(run, landed, key)
+        ctx.expect(first.status == 201, "canonical land record created", first)
+        outcome = {"status": "succeeded", "attempts": [landed], "claim_id": "node-claim",
+                   "claim_revision": claim.json["claim_revision"]}
+        settled = n.call("POST", path + "/outcome", body=outcome)
+        ctx.expect(settled.status == 200, "outcome saved", settled)
+        retried = n.land(run, landed, key)
+        ctx.expect(retried.status == 200 and retried.json["land_id"] == first.json["land_id"],
+                   "land replay retains its record", retried)
+        replay = n.call("POST", path + "/outcome", body=outcome)
+        ctx.expect(replay.status == 200 and replay.json["revision"] == settled.json["revision"],
+                   "outcome replay retains its revision", replay)
+        observed = n.call("GET", path)
+        ctx.expect(observed.status == 200 and observed.json["stage"] == "landed", "node sees outcome", observed)
+        resumed = n.call("POST", "land-requests", body=selected)
+        ctx.expect(resumed.json["id"] == row["id"] and resumed.json["stage"] == "landed",
+                   "resubmitting a landed run returns its settled request", resumed)
+        canonical = c.call("GET", "runs/" + run).json["land"]
+        ctx.expect(canonical["land_id"] == first.json["land_id"] and canonical["attempts"] == [],
+                   "only one land record", canonical)
+
+
+def retry_after_outcome(ctx, n, c, selected, run, path, evidence, claim, landed):
+    lane = selected["lane"]
+    ctx.expect(n.call("POST", "land-requests", body=selected).json["id"] == claim["id"],
+               "an unsettled claim is still active")
+    attempts = []
+    if lane in ("refused", "red", "partial"):
+        attempt = land_body("refused" if lane == "refused" else "failed", repo=selected["repo"], lane=lane)
+        attempts.append(attempt)
+        ctx.expect(n.land(run, attempt, claim["id"] + ":1").status == 201, "record attempt")
+    if lane == "recorded":
+        ctx.expect(n.land(run, landed, claim["id"] + ":1").status == 201, "child recorded a land")
+    outcome = {"status": "failed" if lane in ("refused", "red") else "interrupted",
+               "attempts": attempts, "claim_revision": claim["claim_revision"], "claim_id": "node-claim"}
+    result = n.call("POST", path + "/outcome", body=outcome)
+    ctx.expect(result.status == 200, "settle the original claim", result)
+    retry = n.call("POST", "land-requests", body=selected)
+    if lane == "recorded":
+        refused(ctx, retry, 409, "conflict", "a landed run cannot be retried")
+        return
+    if lane in ("red", "partial"):
+        ctx.expect(retry.json["id"] == claim["id"] and retry.json["stage"] == ("red" if lane == "red" else "refused"),
+                   "red and interrupted second attempts preserve their result", retry)
+        return
+    new_id = retry.json["id"]
+    ctx.expect(new_id != claim["id"] and retry.json["stage"] == "pinning", "fresh inspection required", retry)
+    new_path = "land-requests/" + new_id
+    refused(ctx, n.call("POST", path + "/claim", body=dict(evidence, claim_id="node-claim")),
+            409, "conflict", "old approval consumed")
+    refused(ctx, n.call("POST", path + "/outcome", body=dict(outcome, status="succeeded", attempts=[landed])),
+            409, "conflict", "late success cannot replace settled outcome")
+    if lane == "moved":
+        changed = n.call("POST", new_path + "/inspect", body=dict(evidence, base=landed["commit"]))
+        ctx.expect(changed.json["status"] == "expired", "child may have committed without reporting", changed)
+        ctx.expect(changed.json["outcome"]["reason"] ==
+                   "The earlier land was interrupted and main has moved since. Check whether it committed. "
+                   "If it did not, make a new lane commit and try again.",
+                   "explain how to recover after main moved", changed)
+        return
+    pinned = n.call("POST", new_path + "/inspect", body=evidence)
+    ctx.expect(pinned.json["status"] == "needs_owner", "same pin requires fresh approval", pinned)
+    new_claim = dict(evidence, claim_id="retry")
+    refused(ctx, n.call("POST", new_path + "/claim", body=new_claim), 409, "conflict", "no approval yet")
+    approved = c.call("POST", f"action-approvals/{new_id}/decide",
+                      body={"decision": "approve", "revision": pinned.json["revision"]})
+    ctx.expect(approved.status == 200, "owner approves the retry", approved)
+    if lane == "late":
+        ctx.expect(n.land(run, landed, claim["id"] + ":1").status == 201, "child reports after reapproval")
+        refused(ctx, n.call("POST", new_path + "/claim", body=new_claim),
+                409, "conflict", "landed record blocks a new claim")
+        return
+    claimed = n.call("POST", new_path + "/claim", body=new_claim)
+    ctx.expect(claimed.status == 200, "fresh claim succeeds", claimed)
+    refused(ctx, n.call("POST", new_path + "/claim", body=dict(new_claim, claim_id="another")),
+            409, "conflict", "cannot claim twice")
+
+
 def ready_run(ctx):
     n = ctx.node2()
     c = owner(ctx)

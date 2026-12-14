@@ -63,6 +63,150 @@ class LanesTests(unittest.TestCase):
         self.assertEqual(self.g('rev-parse', 'HEAD'), before)
         self.assertEqual(self.g('status', '--porcelain'), '')
 
+    def test_lane_setup_runs_once_in_order_and_ignored_files_can_land(self):
+        (self.main / '.gitignore').write_text('/local-setup\n')
+        self.commit(self.main, 'ignore lane setup output')
+        self.configure(lane_setup=[
+            [sys.executable, '-c', "import os; from pathlib import Path; "
+             "assert 'SETUP_TEST_SECRET' not in os.environ; Path('local-setup').write_text('first')"],
+            [sys.executable, '-c', "from pathlib import Path; p = Path('local-setup'); "
+             "print(p.read_text()); p.write_text(p.read_text() + ' second')"],
+        ])
+        cfg = lanes.repo_config('repo')
+        log = self.root / 'lane-setup.log'
+        with patch.dict(os.environ, SETUP_TEST_SECRET='fixture'):
+            info = lanes.ensure_lane(cfg, 'safe', setup_log=log)
+        workspace = Path(info['path'])
+        self.assertFalse(info['dirty_at_start'])
+        self.assertIn('\nfirst\n', log.read_text())
+        self.assertFalse((self.main / 'local-setup').exists())
+        (workspace / 'local-setup').write_text('kept')
+        self.assertFalse(lanes.ensure_lane(cfg, 'safe')['created'])
+        self.assertEqual((workspace / 'local-setup').read_text(), 'kept')
+        (workspace / 'file').write_text('lane change\n')
+        lanes.commit_lane(workspace, 'lane edit', main=self.main, lane='safe')
+        self.assertEqual(self.g('ls-files', 'local-setup', cwd=workspace), '')
+        rc, result = lanes.land('repo', 'safe')
+        self.assertEqual(rc, 0, result)
+        self.assertEqual((self.main / 'file').read_text(), 'lane change\n')
+
+    def test_recreated_worktree_setup_requires_review_of_lane_commits(self):
+        import io
+
+        marker = self.root / 'ran'
+        log = self.root / 'setup.log'
+        self.configure(lane_setup=[[sys.executable, '-c',
+                                    'import pathlib, sys; pathlib.Path(sys.argv[1]).touch()', str(marker)]])
+        for situation in ('new', 'equal', 'behind', 'ahead'):
+            with self.subTest(situation=situation), patch('sys.stderr', new_callable=io.StringIO) as stderr:
+                ws = Path(lanes.ensure_lane(self.cfg, 'safe', setup_log=log)['path'])
+                if situation in ('behind', 'ahead'):
+                    self.assertFalse(marker.exists())
+                    self.assertEqual(stderr.getvalue(), log.read_text())
+                    self.assertIn('Skipped lane_setup', log.read_text())
+                    self.assertIn(str(ws), log.read_text())
+                    self.assertIn('manually', log.read_text())
+                else:
+                    self.assertTrue(marker.exists())
+                    marker.unlink()
+                if situation == 'equal':
+                    (self.main / 'extra').touch()
+                    self.commit(self.main, 'advance main')
+                if situation == 'behind':
+                    self.g('reset', '--hard', 'main', cwd=ws)
+                    (ws / 'file').write_text('unreviewed')
+                    self.commit(ws, 'lane change')
+                self.g('worktree', 'remove', str(ws))
+
+    def test_recreated_lane_setup_ignores_forged_commit_graph(self):
+        ws = self.lane()
+        self.g('worktree', 'remove', str(ws))
+        (self.main / 'extra').touch()
+        self.commit(self.main, 'advance main')
+        (self.main / 'another').touch()
+        main = self.commit(self.main, 'advance again')
+        self.g('commit-graph', 'write', '--reachable')
+
+        # Replace the first parent in main's CDAT entry with the position of the lane tip.
+        graph = self.main / '.git/objects/info/commit-graph'
+        data = bytearray(graph.read_bytes())
+        chunk = data.index(b'CDAT') + 4
+        offset = int.from_bytes(data[chunk:chunk + 8], 'big')
+        ids = sorted(self.g('rev-list', '--all').splitlines())
+        size = len(main) // 2
+        parent = offset + ids.index(main) * (size + 16) + size
+        data[parent:parent + 4] = ids.index(self.g('rev-parse', 'lane/safe')).to_bytes(4, 'big')
+        graph.unlink()
+        graph.write_bytes(data)
+
+        # Put the forged edge below the tip so rev-list follows the cached parent.
+        (self.main / 'tip').touch()
+        head = self.commit(self.main, 'tip')
+        self.assertEqual(self.g('rev-list', '-1', f'{head}..lane/safe'), '')
+        self.configure(lane_setup=[[sys.executable, '-V']])
+        with patch.object(lanes, 'run_lane_setup') as setup, patch('sys.stderr'):
+            lanes.ensure_lane(self.cfg, 'safe')
+            setup.assert_not_called()
+
+    def test_lane_setup_failure_rolls_back_and_allows_retry_without_setup(self):
+        log = self.root / 'lane-setup.log'
+        cfg = {**self.cfg, 'lane_setup': [
+            [sys.executable, '-c', "from pathlib import Path; Path('partial').touch(); "
+             "print('setup diagnostic'); raise SystemExit(17)"],
+        ]}
+        with self.assertRaisesRegex(lanes.LaneError, r'lane_setup .*failed with exit code 17'):
+            lanes.ensure_lane(cfg, 'safe', setup_log=log)
+        self.assertIn('\nsetup diagnostic\n', log.read_text())
+        self.assertNotIn(str(self.root / 'safe'), lanes.worktrees(self.main))
+        self.assertFalse((self.root / 'safe').exists())
+        self.assertEqual(self.g('branch', '--list', 'lane/safe'), '')
+        self.assertFalse((lanes.lane_admin(self.main, 'safe') / 'reservation').exists())
+
+        log.unlink()
+        cfg.pop('lane_setup')
+        info = lanes.ensure_lane(cfg, 'safe', setup_log=log)
+        self.assertTrue(info['created'])
+        self.assertFalse(info['dirty_at_start'])
+        self.assertFalse(log.exists())
+
+    def test_interrupted_setup_stops_process_and_rolls_back(self):
+        pid_file = self.root / 'setup.pid'
+        self.configure(lane_setup=[
+            [sys.executable, '-c', "import os, signal, sys; from pathlib import Path; "
+             "Path('partial').touch(); Path(sys.argv[1]).write_text(str(os.getpid())); "
+             "signal.alarm(10); os.kill(os.getppid(), signal.SIGTERM); signal.pause()", str(pid_file)],
+        ])
+
+        def assert_rolled_back():
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(pid_file.read_text()), 0)
+            self.assertNotIn(str(self.root / 'safe'), lanes.worktrees(self.main))
+            self.assertFalse((self.root / 'safe').exists())
+            self.assertEqual(self.g('branch', '--list', 'lane/safe'), '')
+
+        done = subprocess.run(
+            [sys.executable, '-c', "import _lanes; _lanes.ensure_lane(_lanes.repo_config('repo'), 'safe')"],
+            env={**os.environ, 'PYTHONPATH': str(Path(lanes.__file__).parent)},
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(done.returncode, 128 + signal.SIGTERM, done.stderr)
+        assert_rolled_back()
+
+        interruption = KeyboardInterrupt()
+
+        def cancel(*_):
+            raise interruption
+
+        previous = signal.signal(signal.SIGTERM, cancel)
+        try:
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                lanes.ensure_lane(lanes.repo_config('repo'), 'safe')
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+        self.assertIs(caught.exception, interruption)
+        assert_rolled_back()
+        self.assertTrue(lanes.ensure_lane({**self.cfg, 'lane_setup': []}, 'safe')['created'])
+
     def test_lane_loss_without_reservation_metadata_checks_workspace(self):
         first = lanes.ensure_lane(self.cfg, 'safe')
         second = lanes.ensure_lane(self.cfg, 'safe')

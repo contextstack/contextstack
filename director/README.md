@@ -29,9 +29,11 @@ binary and launchd label keep the name `director-rs`.
 
 After moving an installation, run `cs director set-url URL` on each node or lead host. It checks the
 Director API and updates the node receiver and install record. Paired CLI, hosted-lead and client-web
-credentials move with their recorded installation ID. Pairings with a missing or different installation
-ID need a new pairing code. The command restarts the installed node listener. Restart any running
-hosted-lead process so it reconnects with the new address.
+credentials move with their recorded installation ID. For older lead records, the command checks the
+session's saved wake installation, then the receiver at the old address, then the old Director if needed.
+It skips unverified leads and restarts the installed node listener. A running lead finishes its current
+turn and verifies the new Director's installation before reconnecting. Pair CLI and web clients again
+if their installation ID is missing or different.
 
 On the former Director host, run
 `~/.contextstack/current/cs/scripts/node-release activate RELEASE_ID --no-serve-director-rs`

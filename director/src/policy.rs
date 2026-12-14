@@ -1028,7 +1028,8 @@ pub fn node_land_route(method: &str, path: &str) -> bool {
     let parts: Vec<_> = path.split('/').collect();
     matches!(
         (method, parts.as_slice()),
-        ("GET", ["land-requests"])
+        ("GET" | "POST", ["land-requests"])
+            | ("GET", ["land-requests", _])
             | (
                 "POST",
                 [

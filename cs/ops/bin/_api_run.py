@@ -293,6 +293,7 @@ def launch(code_root, runner, args):
 
 def _launch(code_root, runner, args, locks):
     binding = None
+    setup_log = None
     env = os.environ.copy()
     for key in ("CS_HARNESS_LANE", "CS_HARNESS_SANDBOX", "CS_HARNESS_TOOLCHAIN_ENV"):
         env.pop(key, None)
@@ -315,7 +316,7 @@ def _launch(code_root, runner, args, locks):
             rc, out, _ = execute_harness(code_root, runner, ["run", *args], env=env)
     else:
         if repo is not None or lane is not None:
-            from _lanes import assert_lane_git_pointer, ensure_lane, git_common_dir, lane_lock, repo_config
+            from _lanes import assert_lane_git_pointer, ensure_lane, git_common_dir, lane_admin, lane_lock, repo_config
             from _toolchains import discover, discover_sandbox_links, harness_lane_env
             if not isinstance(repo, str) or not isinstance(lane, str):
                 raise ValueError("a lane spec names both repo: and lane:")
@@ -326,6 +327,8 @@ def _launch(code_root, runner, args, locks):
             cfg = repo_config(repo)
             binding = locks.enter_context(lane_lock(cfg, lane))
             workspace_binding = ensure_lane(cfg, lane)
+            if workspace_binding["created"] and cfg["lane_setup"]:
+                setup_log = lane_admin(cfg["path"], lane) / "lane-setup.log"
             env["CS_HARNESS_LANE"] = json.dumps(workspace_binding)
             workspace, main = workspace_binding["path"], workspace_binding["main"]
             gitdir = assert_lane_git_pointer(workspace, main, lane)
@@ -347,6 +350,11 @@ def _launch(code_root, runner, args, locks):
     run_dir = None
     try:
         run_dir = Path(json.loads(out)["run_dir"])
+        if setup_log is not None:
+            run_dir = run_dir.resolve()
+            if run_dir.parent != runs_dir(code_root).resolve() or not run_dir.is_dir():
+                raise ValueError("run_dir must be a directory under the runs root")
+            write_atomic(run_dir / setup_log.name, setup_log.read_text(encoding="utf-8"), mode=0o600)
         receipt, result = finish_request(code_root, run_dir, foreground=True, lane_binding=binding)
         row = receipt["row"]
     except (OSError, ValueError, KeyError, TypeError) as error:

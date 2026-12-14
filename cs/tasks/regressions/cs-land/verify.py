@@ -7,7 +7,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -494,6 +496,97 @@ with patch.object(_land_check, "sys", SimpleNamespace(platform="darwin")), \
         expect(not marker.exists(), "sandboxed land never executes the candidate hook callee on the host")
 
 toolchains.stop()
+
+main = gwt(tmp / "director-request")
+repos.write_text(json.dumps({"demo": {"path": str(main), "gate": "true"}}))
+lane = Path(_lanes.ensure_lane(_lanes.repo_config("demo"), "remote")["path"])
+(lane / "remote.txt").write_text("candidate\n")
+_lanes.commit_lane(lane, "remote", main=main, lane="remote")
+before = state(main)
+config = fixture_home / ".contextstack/config"
+(config / "policy").mkdir(parents=True, exist_ok=True)
+node_env = config / "node-env.txt"
+node_env.write_text("FIXTURE_TOKEN=fixture-node\n")
+install = config / "install.json"
+install.write_text('{"serve_director_rs": false}')
+# The credential guard reserves the actual node.env filename.
+runner = """
+import runpy
+import sys
+from pathlib import Path
+
+main = runpy.run_path(sys.argv[1])["main"]
+main.__globals__["NODE_ENV"] = Path(sys.argv[2])
+sys.exit(main(sys.argv[3:]))
+"""
+argv = [sys.executable, "-I", "-c", runner, str(KIT / "scripts/cs"), str(node_env),
+        "land", "demo", "remote", "--json", "--job", "fixture-job"]
+
+
+def cli_land(*extra):
+    return subprocess.run([*argv, *extra], capture_output=True, text=True, env=ENV, timeout=10)
+
+
+def director_at(port):
+    (config / "policy/spool.json").write_text(json.dumps({"receiver": {
+        "kind": "director", "url": f"http://127.0.0.1:{port}", "node": "fixture", "token_env": "FIXTURE_TOKEN"}}))
+
+
+row = dict(id="act_fixture", repo="demo", lane="remote", job_id="fixture-job", status="pending", stage="pinning")
+calls = []
+
+
+class NodeRequestHandler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def respond(self):
+        path = self.path.removeprefix("/api/v1/nodes/me/")
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"null")
+        calls.append((self.command, path, body, self.headers.get("Authorization")))
+        if path.endswith("/inspect"):
+            row.update(status="needs_owner", stage="waiting_on_owner")
+        data = json.dumps(row).encode()
+        self.send_response(200)
+        self.send_header("ContextStack-Protocol", "2")
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    do_GET = do_POST = respond
+
+
+with ThreadingHTTPServer(("127.0.0.1", 0), NodeRequestHandler) as server:
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    director_at(server.server_port)
+    try:
+        pending = cli_land("--no-wait")
+        expect(pending.returncode == 0 and json.loads(pending.stdout)["id"] == "act_fixture"
+               and json.loads(pending.stdout)["stage"] == "waiting_on_owner",
+               "remote --no-wait submits and pins with a request ID", pending)
+        expect(calls[0][:3] == ("POST", "land-requests", {"repo": "demo", "lane": "remote", "job_id": "fixture-job"})
+               and all(call[3] == "Bearer fixture-node" for call in calls),
+               "remote --job uses only the node credential and node API")
+        row.update(status="denied", stage="denied")
+        denied = cli_land()
+        expect(denied.returncode == 2 and json.loads(denied.stdout)["stage"] == "denied"
+               and state(main) == before and not any("/claim" in call[1] for call in calls),
+               "the CLI leaves main untouched after denial", denied)
+    finally:
+        server.shutdown()
+        thread.join()
+
+director_at(1)
+unavailable = cli_land()
+expect(unavailable.returncode == 2 and state(main) == before,
+       "Director outage before approval leaves main untouched", unavailable)
+install.write_text('{"serve_director_rs": true}')
+local = cli_land()
+expect(local.returncode == 0 and json.loads(local.stdout)["status"] == "landed"
+       and (main / "remote.txt").is_file(), "a local Director retains local-first landing", local)
+
 if problems:
     print("cs-land: %d failed" % len(problems))
     raise SystemExit(1)

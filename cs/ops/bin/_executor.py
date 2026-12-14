@@ -463,8 +463,12 @@ def main(argv=None) -> int:
         except (TypeError, ValueError):
             fail("template cost_per_1k is not a number")
     auth_verified = auth == "none"
+    run_id = reserved_id
+    run_dir = state_dir(CODE_ROOT) / "runs" / run_id
+    if run_dir.is_symlink() or not run_dir.is_dir() or os.environ.get("CS_TRIAL") != str(trial):
+        fail("CLI run reservation missing or mismatched")
     # A repo lane (_lanes): the spec names `repo:` and `lane:`, and the agent works in that lane's worktree beside the
-    # repo's main checkout instead of a fresh workspace. Refused here, before any run effect, when it cannot be.
+    # repo's main checkout instead of a fresh workspace. Prepare the worktree before launching the agent.
     lane = repo_config = repo_view = None
     repo_denies = []
     planning_lane = None
@@ -492,15 +496,11 @@ def main(argv=None) -> int:
             atexit.register(lease.__exit__, None, None, None)
             if name == "gate" and not _lanes.lane_path(cfg, name_of_lane).is_dir():
                 fail("gate requires an existing lane worktree")
-            lane = _lanes.ensure_lane(cfg, name_of_lane)
+            lane = _lanes.ensure_lane(cfg, name_of_lane, setup_log=run_dir / "lane-setup.log")
         except _lanes.LaneError as error:
             fail("lane: %s" % error)
     if name == "gate" and not lane:
         fail("gate requires a repo and lane")
-    run_id = reserved_id
-    run_dir = state_dir(CODE_ROOT) / "runs" / run_id
-    if run_dir.is_symlink() or not run_dir.is_dir() or os.environ.get("CS_TRIAL") != str(trial):
-        fail("CLI run reservation missing or mismatched")
     approval_prefix = None
     approval_job = os.environ.get("CS_JOB_ID")
     cli_name = Path(binary).name
@@ -972,39 +972,31 @@ def main(argv=None) -> int:
             finally:
                 row.setdefault("calls", []).append({"stage": stage, "per_call_latency_ms":
                     (time.monotonic() - call_started) * 1000})
-        except (subprocess.TimeoutExpired, Cancelled) as error:
-            timed_out = isinstance(error, subprocess.TimeoutExpired)
-            if mapper is not None:
-                close_turn(mapper, stage + (" timed out after %ss" % limit if timed_out else " cancelled"))
-            row["seconds"] = time.time() - started
-            row["cli_exit"] = None
-            row["note"] = stage + (" timed out after %ss" % limit if timed_out else " cancelled")
-            log = (
-                "stage=%s\ntimeout after %ss: %s\nstdout:\n%s\nstderr:\n%s\n"
-                % (stage, limit, error, timeout_output(error.stdout),
-                   timeout_output(error.stderr))
+        except (subprocess.TimeoutExpired, RuntimeError) as error:
+            cleanup = not isinstance(error, (subprocess.TimeoutExpired, Cancelled))
+            timed_out = isinstance(error, subprocess.TimeoutExpired) or (
+                isinstance(error, CleanupFailed) and error.timed_out
             )
-            persist_output(run_dir / "cli.log", log)
-            persist_output(run_dir / "transcript.md", log)
-            record_usage(log)
-            try:
-                verify_login_files(tmpl, HOME, login_snapshot)
-            except ValueError:
-                pass
-            emit("fail", "timeout" if timed_out else "cancelled")
-        except RuntimeError as error:
-            # Job-process cleanup or tracking failed (seen live: 'job process cleanup deadline
-            # exceeded'). The CLI's work may be complete: keep its output and end with a
-            # retryable stop row instead of crashing before any row (a non-retryable no_row void).
-            note = "%s job process cleanup failed: %s" % (stage, error)
+            if timed_out:
+                stop = "timeout"
+                note = "%s timed out after %ss" % (stage, limit)
+                if cleanup:
+                    note += ". Job process cleanup failed: %s" % error
+            elif cleanup:
+                stop, note = "interrupted", "%s job process cleanup failed: %s" % (stage, error)
+            else:
+                stop, note = "cancelled", stage + " cancelled"
             if mapper is not None:
                 close_turn(mapper, note)
             row["seconds"] = time.time() - started
-            row["cli_exit"] = getattr(error, "returncode", None)
+            row["cli_exit"] = getattr(error, "returncode", None) if stop == "interrupted" else None
             row["note"] = note[:480]
+            diagnostic = "timeout after %ss: %s" % (limit, error)
+            if cleanup:
+                diagnostic = note if timed_out else "cleanup failed: %s" % error
             log = (
-                "stage=%s\ncleanup failed: %s\nstdout:\n%s\nstderr:\n%s\n"
-                % (stage, error, timeout_output(getattr(error, "stdout", "")),
+                "stage=%s\n%s\nstdout:\n%s\nstderr:\n%s\n"
+                % (stage, diagnostic, timeout_output(getattr(error, "stdout", "")),
                    timeout_output(getattr(error, "stderr", "")))
             )
             persist_output(run_dir / "cli.log", log)
@@ -1014,7 +1006,7 @@ def main(argv=None) -> int:
                 verify_login_files(tmpl, HOME, login_snapshot)
             except ValueError:
                 pass
-            emit("fail", "interrupted")
+            emit("fail", stop)
 
 
     row["cli_invoked"] = True

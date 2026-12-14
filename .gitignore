@@ -30,3 +30,4 @@ __pycache__/
 # tool call logs written by test runs
 **/.cs-calls.jsonl
 /.tmp/
+/.t/

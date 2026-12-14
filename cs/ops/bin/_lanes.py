@@ -2,7 +2,8 @@
 Not an op; stdlib only. Plan.RealWork.Install 2026-11-11, decisions 4 and 5.
 
 A job's spec names `repo:` and `lane:` (both or neither). The repo name resolves through the node's repos file,
-`~/.contextstack/config/repos.json` (env CS_REPOS_FILE overrides it):
+`~/.contextstack/config/repos.json` by default (CS_CONFIG_ROOT sets its directory,
+and CS_REPOS_FILE overrides the full path):
 
   {"contextstack": {"path": "/Users/me/src/contextstack/main",   the main checkout (required)
                     "branch": "main",                             the branch lanes start from and land on
@@ -13,6 +14,7 @@ A job's spec names `repo:` and `lane:` (both or neither). The repo name resolves
                     "hook_gated": ["cs/"],                   paths whose change makes the hooks run the gate
                                                                   themselves: then the explicit gate is skipped
                     "gate_timeout_s": 3600,
+                    "lane_setup": [["command", "arg"]],           runs on the host in each new lane worktree
                     "land_check": "sandbox",                      opts a repo into the sandboxed land check
                     "land_prefetch": [{"kind": "npm", "path": "web"}],
                                                                   the dependency projects it pre-fetches (npm,
@@ -62,7 +64,7 @@ from _estate_io import write_atomic
 LANE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 DEFAULTS = {"branch": "main", "hooks_path": None, "gate": None, "gate_steps": None, "hook_gated": [],
             "gate_timeout_s": 3600, "land": "squash", "land_check": "host", "land_prefetch": None,
-            "land_build": None, "tracked_secret_allowlist": []}
+            "land_build": None, "tracked_secret_allowlist": [], "lane_setup": []}
 TAIL = 4000
 LANE_UNAVAILABLE_MAX_AGE_S = 24 * 60 * 60
 
@@ -87,7 +89,16 @@ class LaneUnavailable(LaneError):
 
 
 def repos_file():
-    return Path(os.environ.get("CS_REPOS_FILE") or Path.home() / ".contextstack/config/repos.json")
+    override = os.environ.get("CS_REPOS_FILE")
+    if override:
+        return Path(override)
+    config_root = os.environ.get("CS_CONFIG_ROOT")
+    if not config_root:
+        return Path.home() / ".contextstack/config/repos.json"
+    config = Path(os.path.normpath(config_root))
+    if not config.is_absolute() or not config.is_dir():
+        raise ValueError('CS_CONFIG_ROOT="%s": want an absolute existing directory' % config)
+    return config.resolve() / "repos.json"
 
 
 def clean_env(extra=None):
@@ -348,6 +359,17 @@ def read_repos():
     return repos
 
 
+def validate_lane_setup(name, entry):
+    commands = entry.get("lane_setup", []) if isinstance(entry, dict) else []
+    if not isinstance(commands, list) or any(
+        not isinstance(argv, list) or not argv
+        or any(not isinstance(arg, str) or "\0" in arg for arg in argv)
+        or not argv[0]
+        for argv in commands
+    ):
+        raise LaneError(f"repo {name!r}: lane_setup must be a list of non-empty argv arrays of strings")
+
+
 def repo_config(name, *, repos=None):
     """The repos file's entry for `name`, with defaults filled and `path` a resolved Path."""
     path = repos_file()
@@ -361,6 +383,7 @@ def repo_config(name, *, repos=None):
     unknown = set(entry) - set(DEFAULTS) - {"path"}
     if unknown:
         raise LaneError("repo %r in %s: unknown keys %s" % (name, path, ", ".join(sorted(unknown))))
+    validate_lane_setup(name, entry)
     cfg = {**DEFAULTS, **entry, "name": name}
     cfg["path"] = Path(os.path.expanduser(str(entry["path"]))).resolve()
     if cfg["land"] not in ("squash", "merge"):
@@ -838,7 +861,42 @@ def lane_execution(main, lane, binding):
         raise LaneError("lane %s has no matching machine reservation" % lane)
 
 
-def ensure_lane(cfg, lane):
+def run_lane_setup(commands, path, log_path):
+    from _job_reason import redact
+
+    env = git_environment()
+    with log_path.open("w", encoding="utf-8") as log:
+        for argv in commands:
+            command = redact(json.dumps(argv))
+            log.write(f"lane_setup {command}\n")
+            log.flush()
+            try:
+                with subprocess.Popen(argv, cwd=path, env=env, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      text=True, errors="replace", start_new_session=True) as process:
+                    try:
+                        stdout, _ = process.communicate(timeout=300)
+                    except BaseException:
+                        # Stop setup and its child processes before removing the worktree.
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        process.wait()
+                        raise
+            except subprocess.TimeoutExpired as error:
+                log.write(redact((error.output or b"").decode("utf-8", errors="replace")))
+                raise LaneError(f"lane_setup {command} timed out after 300 seconds (log: {log_path})") from None
+            except OSError as error:
+                reason = redact(str(error))
+                log.write(reason + "\n")
+                raise LaneError(f"lane_setup {command} could not start: {reason} (log: {log_path})") from None
+            log.write(redact(stdout) + f"\nexit={process.returncode}\n")
+            if process.returncode:
+                raise LaneError(f"lane_setup {command} failed with exit code {process.returncode} (log: {log_path})")
+
+
+def ensure_lane(cfg, lane, *, setup_log=None):
     """Create (or reuse) the lane's worktree; returns {repo, lane, path, branch, base, created, dirty_at_start}."""
     check_lane(cfg, lane)
     main, path, branch = cfg["path"], lane_path(cfg, lane), "lane/" + lane
@@ -846,6 +904,7 @@ def ensure_lane(cfg, lane):
     refuse_tracked_secrets(cfg)
     trees = worktrees(main)
     created = False
+    created_branch = False
     if str(path.resolve()) in trees and not path.is_dir():
         out(main, "worktree", "prune")  # registered but gone: forget it, then add it again
         trees = worktrees(main)
@@ -861,8 +920,49 @@ def ensure_lane(cfg, lane):
     else:
         out(main, "worktree", "add", "-q", "-b", branch, str(path), head)
         created = True
+        created_branch = True
     if created:
-        clone_lane_dependencies(main, path)
+        # A launcher with the default SIGTERM disposition must unwind so setup can roll back.
+        from threading import current_thread, main_thread
+
+        def interrupt_setup(signum, _frame):
+            raise SystemExit(128 + signum)
+
+        handle_term = (cfg.get("lane_setup") and current_thread() is main_thread()
+                       and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL)
+        try:
+            if handle_term:
+                signal.signal(signal.SIGTERM, interrupt_setup)
+            clone_lane_dependencies(main, path)
+            if cfg.get("lane_setup"):
+                if setup_log is None:
+                    admin = lane_admin(main, lane)
+                    admin.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    setup_log = admin / "lane-setup.log"
+                # The shared commit-graph is lane-writable. Compare full IDs without walking history.
+                if not created_branch and lane_out(main, lane, path, "rev-parse", "--verify", "HEAD") != head:
+                    warning = (f"Skipped lane_setup for {branch}: its tip differs from {cfg['branch']}'s "
+                               f"current commit. Review the code before running the lane_setup commands "
+                               f"from repos.json manually in {path}.")
+                    setup_log.write_text(warning + "\n", encoding="utf-8")
+                    print(warning, file=sys.stderr)
+                else:
+                    run_lane_setup(cfg["lane_setup"], path, setup_log)
+        except BaseException as error:
+            try:
+                out(main, "worktree", "remove", "--force", str(path))
+                if created_branch:
+                    out(main, "branch", "-D", branch)
+            except (OSError, LaneError) as cleanup:
+                if isinstance(error, (OSError, ValueError)):
+                    raise LaneError(f"{error}; lane cleanup failed: {cleanup}") from None
+                raise error from cleanup
+            if isinstance(error, (OSError, ValueError)) and not isinstance(error, LaneError):
+                raise LaneError(str(error)) from None
+            raise
+        finally:
+            if handle_term:
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
     dirty = bool(lane_out(main, lane, path, "status", "--porcelain"))
     base = lane_out(main, lane, path, "rev-parse", "HEAD")
     grader_base = base if base == head else out(main, "merge-base", head, base)

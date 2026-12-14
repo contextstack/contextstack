@@ -110,7 +110,7 @@ pub fn request(state: &State, call: &Call, client: &Client, conversation: &str) 
         }
         let id = create(
             &tx,
-            client,
+            client.member_id(),
             (repo, lane, &run),
             Some((conversation, node)),
             None,
@@ -176,7 +176,7 @@ const LATEST_JOB_REQUEST: &str =
 
 fn create(
     db: &ScopedConnection,
-    client: &Client,
+    requester: &str,
     (repo, lane, run): (&str, &str, &str),
     conversation: Option<(&str, i64)>,
     job: Option<&str>,
@@ -214,7 +214,7 @@ fn create(
     )?;
     db.execute(
         "INSERT INTO land_requests (org_id,approval_id,requested_by_member_id) VALUES (:org_id,?1,?2)",
-        params![id, client.member_id()],
+        params![id, requester],
     )?;
     touch(db, Record::ActionApproval, &id)?;
     Ok(id)
@@ -380,7 +380,7 @@ fn request_job_land(
         };
         let id = create(
             &tx,
-            client,
+            client.member_id(),
             (&repo, &lane, &run),
             None,
             Some(job),
@@ -542,12 +542,16 @@ pub(crate) fn job_land(db: &ScopedConnection, job: &str) -> rusqlite::Result<Job
             JobLand::Blocked
         });
     }
-    if db.prepare(
-        "SELECT 1 FROM lands WHERE +org_id = :org_id AND run_id=?1 AND current=1 AND state='landed'",
-    )?.exists([&run])? {
+    if already_landed(db, &run)? {
         return Ok(JobLand::Blocked);
     }
     Ok(JobLand::Ready { repo, lane, run })
+}
+
+fn already_landed(db: &ScopedConnection, run: &str) -> rusqlite::Result<bool> {
+    db.prepare(
+        "SELECT 1 FROM lands WHERE +org_id = :org_id AND run_id=?1 AND current=1 AND state='landed'",
+    )?.exists([run])
 }
 
 pub(crate) fn stage(row: &Value) -> &'static str {
@@ -599,12 +603,25 @@ fn current_job(
     job: &str,
     run: &str,
 ) -> rusqlite::Result<bool> {
-    db.prepare(&format!(
-        "SELECT 1 FROM (SELECT j.job_id,j.run_id {JOB_LANES} AND j.node_id=?1
-          AND json_extract(i.meta,'$.repo')=?2 AND json_extract(i.meta,'$.lane')=?3
-          ORDER BY j.rowid DESC LIMIT 1) WHERE job_id=?4 AND run_id=?5"
-    ))?
-    .exists(params![node, repo, lane, job, run])
+    Ok(latest_lane_job(db, node, repo, lane)?.is_some_and(|(j, r)| j == job && r == run))
+}
+
+fn latest_lane_job(
+    db: &ScopedConnection,
+    node: i64,
+    repo: &str,
+    lane: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    db.query_row(
+        &format!(
+            "SELECT j.job_id,j.run_id {JOB_LANES} AND j.node_id=?1
+             AND json_extract(i.meta,'$.repo')=?2 AND json_extract(i.meta,'$.lane')=?3
+             ORDER BY j.rowid DESC LIMIT 1"
+        ),
+        params![node, repo, lane],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
 }
 
 pub(crate) fn current_job_pin(db: &ScopedConnection, row: &Value) -> rusqlite::Result<bool> {
@@ -920,20 +937,35 @@ fn inspect(
         [id],
         |r| r.get(0),
     )?;
-    let prior: Option<bool> = tx
+    // An interrupted child may have committed without reporting it. Only an
+    // owner-mediated retry of the same run and unchanged main pin is safe.
+    let (repo, lane) = (text(&row, "repo"), text(&row, "lane"));
+    let run = text(&row, "target_run_id");
+    let owner_retry = standalone && !lead_requested;
+    let prior: Option<String> = tx
         .query_row(
             &format!(
-                "SELECT COALESCE(json_extract(outcome,'$.status') IN ('failed','expired'),0) {NODE_LANDS}
+                "SELECT CASE
+             WHEN json_extract(outcome,'$.status') IN ('failed','expired') THEN 'retry'
+             WHEN ?5 AND status='approved' AND json_extract(outcome,'$.status')='interrupted'
+                 AND json_array_length(outcome,'$.attempts')=0
+                 AND json_extract(request,'$.target_run_id')=?6
+             THEN CASE json_extract(request,'$.base') WHEN ?7 THEN 'retry' ELSE 'moved' END
+             ELSE 'blocked' END AS decision
+           {NODE_LANDS}
            AND json_extract(request,'$.repo')=?2 AND json_extract(request,'$.lane')=?3
            AND json_extract(request,'$.commit')=?4 AND (status='denied' OR claimed_at IS NOT NULL)
-           ORDER BY 1 LIMIT 1"
+           ORDER BY decision='retry', decision='moved' LIMIT 1"
             ),
-            params![node, text(&row, "repo"), text(&row, "lane"), commit],
+            params![node, repo, lane, commit, owner_retry, run, base],
             |r| r.get(0),
         )
         .optional()?;
-    let already_decided = prior == Some(false);
-    let reason = if already_decided {
+    let already_decided = matches!(prior.as_deref(), Some("blocked" | "moved"))
+        || (standalone && already_landed(&tx, run)?);
+    let reason = if prior.as_deref() == Some("moved") {
+        "The earlier land was interrupted and main has moved since. Check whether it committed. If it did not, make a new lane commit and try again."
+    } else if already_decided {
         "This lane commit was already claimed or denied."
     } else if lead_requested {
         policy(&tx, node, &row)?
@@ -949,7 +981,7 @@ fn inspect(
     };
     let mut pin = json!({
         "commit":commit,"base":base,"protected":body["protected"],"tracing":body["tracing"],
-        "reason": format!("Land {}/{} at {commit} locally", text(&row,"repo"), text(&row,"lane"))
+        "reason": format!("Land {repo}/{lane} at {commit} locally")
     });
     if mode {
         pin["land_check"] = row["land_check"].clone();
@@ -1001,7 +1033,7 @@ fn claim(
             .iter()
             .any(|&key| body[key] != row[key]);
     let target_changed = if standalone {
-        !current_job_pin(&tx, row)?
+        !current_job_pin(&tx, row)? || already_landed(&tx, text(row, "target_run_id"))?
     } else {
         target(
             &tx,
@@ -1063,12 +1095,91 @@ fn claim(
     })
 }
 
-pub fn node(state: &State, call: &Call, node: i64, path: &str) -> Reply {
-    let db = state.store.db();
+fn node_request(
+    db: &mut ScopedConnection,
+    node: i64,
+    requester: &str,
+    body: &Value,
+) -> rusqlite::Result<Reply> {
+    let (repo, lane) = (text(body, "repo"), text(body, "lane"));
+    let job_id = body.get("job_id");
+    if !slug(repo)
+        || !slug(lane)
+        || job_id.is_some_and(|id| id.as_str().is_none_or(str::is_empty))
+        || body
+            .as_object()
+            .is_none_or(|m| m.len() != 2 + usize::from(job_id.is_some()))
+    {
+        return Ok(bad("supply a repo and lane, and optionally a job_id"));
+    }
+    let tx = write_tx(db)?;
+    let Some((job, run)) = latest_lane_job(&tx, node, repo, lane)?
+        .filter(|(job, _)| job_id.is_none_or(|id| id == job))
+    else {
+        return Ok(missing());
+    };
+    let eligible = job_land(&tx, &job)?;
+    if let JobLand::Replay(id) = eligible {
+        return node_detail(&tx, &id);
+    }
+    // Refused attempts are retryable. The same display stage also covers
+    // interruptions, but only a settled interruption with no attempts qualifies.
+    if let Some(id) = tx
+        .query_row(LATEST_JOB_REQUEST, [&job], |r| r.get::<_, String>(0))
+        .optional()?
+        && let Some(row) = record(&tx, &id)?
+        && row["target_run_id"] == run
+        && (matches!(stage(&row), "denied" | "landed" | "red")
+            || (row["outcome"]["status"] == "interrupted"
+                && row["outcome"]["attempts"] != json!([])))
+    {
+        return Ok(json(200, &with_stage(row)));
+    }
+    match eligible {
+        JobLand::Ready { .. } => {
+            let id = create(&tx, requester, (repo, lane, &run), None, Some(&job), false)?;
+            tx.commit()?;
+            node_detail(db, &id)
+        }
+        JobLand::Missing => Ok(missing()),
+        _ => Ok(conflict()),
+    }
+}
+
+fn node_detail(db: &ScopedConnection, id: &str) -> rusqlite::Result<Reply> {
+    Ok(record(db, id)?.map_or_else(missing, |row| json(200, &with_stage(row))))
+}
+
+pub fn node(
+    state: &State,
+    call: &Call,
+    principal: &crate::access::NodePrincipal,
+    path: &str,
+) -> Reply {
+    let node = principal.id;
+    let mut db = state.store.db();
     let parts: Vec<_> = path.split('/').collect();
     let result = (|| {
         crate::action_approvals::expire_land_requests(&db)?;
         match (call.method.as_str(), parts.as_slice()) {
+            ("POST", ["land-requests"]) => {
+                let body = serde_json::from_slice(&call.body).unwrap_or_default();
+                node_request(
+                    &mut db,
+                    node,
+                    &principal.registered_by.scope.member_id,
+                    &body,
+                )
+            }
+            ("GET", ["land-requests", id]) => {
+                if !db
+                    .prepare(&format!("SELECT 1 {NODE_LANDS} AND id=?2"))?
+                    .exists(params![node, id])?
+                {
+                    return Ok(missing());
+                }
+                node_detail(&db, id)
+            }
             ("GET", ["land-requests"]) => {
                 let mut stmt = db.prepare(&format!(
                     "SELECT id {NODE_LANDS} AND status IN ('pending','approved')

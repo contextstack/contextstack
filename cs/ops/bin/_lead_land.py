@@ -4,6 +4,7 @@ The optional node policy/land-retry.json lists exact check rule messages in
 known_flaky and maps timeout-eligible rule messages to standalone argv in
 isolated_checks. Both default to empty.
 """
+import fcntl
 import json
 import re
 import subprocess
@@ -224,8 +225,7 @@ def claim_and_execute(client, code, path, intent, policy):
     execute(client, code, row, path, policy)
 
 
-def poll(client, state, code, config):
-    directory = state / "node/land-requests"
+def retry_policy(config):
     try:
         policy = json.loads((config / "policy/land-retry.json").read_text())
     except (OSError, ValueError):
@@ -234,26 +234,38 @@ def poll(client, state, code, config):
         policy = {}
     flaky = policy.get("known_flaky")
     commands = policy.get("isolated_checks")
-    policy = {"known_flaky": flaky if isinstance(flaky, list) else [],
-              "isolated_checks": commands if isinstance(commands, dict) else {}}
-    # node-listen holds the node's listener lock for the lifetime of this poller.
-    for path in sorted(directory.glob("act_*.json")):
-        receipt = json.loads(path.read_text())
-        if "claim" in receipt:
-            claim_and_execute(client, code, path, receipt, policy)
-        else:
-            settle(client, path, receipt)
-    for row in client.call("GET", "land-requests").get("land_requests", []):
-        prefix = "land-requests/" + row["id"]
+    return {"known_flaky": flaky if isinstance(flaky, list) else [],
+            "isolated_checks": commands if isinstance(commands, dict) else {}}
+
+
+def advance(client, code, directory, request_id, policy, *, row=None, inspect_only=False):
+    """Serialize receipt handling between the listener and foreground commands."""
+    prefix = "land-requests/" + request_id
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Keep the lock inode stable while other processes may have it open.
+    with (directory / (request_id + ".lock")).open("a") as held:
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return row
+        path = directory / (request_id + ".json")
+        if path.exists():
+            if not inspect_only:
+                receipt = json.loads(path.read_text())
+                if "claim" in receipt:
+                    claim_and_execute(client, code, path, receipt, policy)
+                else:
+                    settle(client, path, receipt)
+            return None
+        if row is None:
+            row = client.call("GET", prefix)
         if row["status"] == "pending":
             try:
                 evidence = inspect(row["repo"], row["lane"])
             except (lanes.LaneError, ValueError, OSError):
-                client.call("POST", prefix + "/unavailable", {})
-                continue
+                return client.call("POST", prefix + "/unavailable", {})
             row = client.call("POST", prefix + "/inspect", evidence)
-        if row["status"] == "approved" and not row.get("claimed_at"):
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not inspect_only and row["status"] == "approved" and not row.get("claimed_at"):
             observed = {}
             if row.get("job_id") or (row.get("land_check") and not row.get("decided_by")):
                 try:
@@ -261,7 +273,66 @@ def poll(client, state, code, config):
                 except (lanes.LaneError, ValueError, OSError):
                     pass  # The node can no longer verify the approved pin.
             observed["claim_id"] = uuid.uuid4().hex
-            path = directory / (row["id"] + ".json")
-            intent = {"id": row["id"], "claim": observed}
+            intent = {"id": request_id, "claim": observed}
             write_json(path, intent)
             claim_and_execute(client, code, path, intent, policy)
+            return None
+        return row
+
+
+def poll(client, state, code, config):
+    directory = state / "node/land-requests"
+    policy = retry_policy(config)
+    for path in sorted(directory.glob("act_*.json")):
+        advance(client, code, directory, path.stem, policy)
+    for row in client.call("GET", "land-requests").get("land_requests", []):
+        if row["status"] == "pending" or (row["status"] == "approved" and not row.get("claimed_at")):
+            try:
+                advance(client, code, directory, row["id"], policy, row=row)
+            except DirectorUnreachable as error:
+                if error.status != 409:
+                    raise
+                # A foreground command may have advanced the listed snapshot.
+
+
+def request_cli(client, args, state, code, config):
+    body = {"repo": args.repo, "lane": args.lane}
+    if args.job is not None:
+        body["job_id"] = args.job
+    row = client.call("POST", "land-requests", body)
+    request_id = row["id"]
+    prefix = "land-requests/" + request_id
+    directory = state / "node/land-requests"
+    policy = retry_policy(config)
+    announced = None
+    while True:
+        try:
+            updated = advance(client, code, directory, request_id, policy, inspect_only=args.no_wait)
+            row = updated if updated and "stage" in updated else client.call("GET", prefix)
+        except DirectorUnreachable as error:
+            if error.status == 409:
+                row = client.call("GET", prefix)
+            else:
+                raise ValueError(f"land request {request_id}: {error}. Rerun cs land to resume.") from error
+        stage = row["stage"]
+        if stage not in ("pinning", "waiting_on_owner", "approved", "landing") or args.no_wait:
+            if args.json:
+                print(json.dumps(row, sort_keys=True))
+            else:
+                print(request_status(row))
+            return 0 if stage in ("landed", "pinning", "waiting_on_owner", "approved", "landing") else 2
+        if stage != announced:
+            print(request_status(row), file=sys.stderr, flush=True)
+            announced = stage
+        time.sleep(1)
+
+
+def request_status(row):
+    stage = row["stage"]
+    message = f"land request {row['id']} for {row['repo']}/{row['lane']}: {stage.replace('_', ' ')}"
+    if stage in ("pinning", "waiting_on_owner"):
+        job = row.get("job_id")
+        page = f" under Lanes, job {job}" if job else " under Lanes"
+        return message + f". Approve in the ContextStack client{page} once pinned."
+    reason = (row.get("outcome") or {}).get("reason") or row.get("review_reason")
+    return message + (f". {reason}" if reason and stage not in ("landed", "approved", "landing") else "")

@@ -185,7 +185,7 @@ class Client:
             raise DirectorUnreachable("%s: HTTP %s" % (where, error.code), error.code, _json(error)) from error
         except DirectorUnreachable:
             raise
-        except (urllib.error.URLError, OSError, ValueError) as error:
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as error:
             raise DirectorUnreachable("%s: %s" % (where, error)) from error
 
     def _check_answer(self, where, headers):

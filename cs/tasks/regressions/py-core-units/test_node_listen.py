@@ -282,15 +282,23 @@ class ListenerTests(unittest.TestCase):
         self.assertEqual(self.client.call.call_args.args[2]['active'][0]['run_id'], 'run')
 
     def test_repo_inventory_changes_trigger_status_without_jobs(self):
-        repos = [{'name': 'project', 'path': '/project', 'branch': 'main'}]
-        calls = iter([[], repos, []])
-        waits = iter([False, False, False, True])
-        with patch.object(self.listener.stop, 'wait', side_effect=lambda _: next(waits)), \
+        configs = iter([{}, {'project': '/project',
+                            'other': {'path': '/other', 'lane_setup': 'invalid'}}, {}])
+        repos = [{'name': 'other', 'path': '/other', 'branch': 'main'},
+                 {'name': 'project', 'path': '/project', 'branch': 'main'}]
+
+        def wait(_):
+            config = next(configs, None)
+            if config is None:
+                return True
+            (self.root / 'repos.json').write_text(json.dumps(config))
+            return False
+
+        with patch.object(self.listener.stop, 'wait', side_effect=wait), \
              patch.object(self.listener, 'active', return_value=[]), \
              patch.object(self.m, 'live_runs', return_value={}), \
              patch.object(self.m, 'status_extras', return_value={}), \
              patch.object(self.m, 'status_limits', return_value={}), \
-             patch.object(self.m, 'repo_inventory', side_effect=lambda: next(calls)), \
              patch.object(self.m, 'report_pending'), patch.object(self.listener, 'retry_pending'):
             self.client.call.return_value = {}
             self.listener.duties_loop(now=lambda: 100)

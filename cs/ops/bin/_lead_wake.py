@@ -25,6 +25,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from http.client import HTTPException
 from pathlib import Path
 from typing import Callable
 
@@ -77,6 +78,14 @@ class _WakeStreamSocket:
             if count:
                 self._last_bytes = time.monotonic()
             return count
+
+
+def read_wake_installation(session: Path) -> str | None:
+    try:
+        value = (session / INSTALLATION_FILE).read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        return None
+    return value if INSTALLATION.fullmatch(value) else None
 
 
 def resolve_director_url(meta: dict | None) -> str | None:
@@ -217,11 +226,13 @@ class DirectorClient:
         return self.credential_file.read_text(encoding="utf-8").strip()
 
     def request(self, method: str, path: str, *, stream: bool = False, timeout: float = 30,
-                include_installation: bool = False):
+                include_installation: bool = False, last_event_id: str | None = None):
         def attempt():
             headers = {}
             if stream:
                 headers["Accept"] = "text/event-stream"
+            if last_event_id:
+                headers["Last-Event-ID"] = last_event_id
             req = urllib.request.Request(self.base + path, method=method, headers=headers)
             req.add_unredirected_header("Authorization", "Bearer " + self.token())
             try:
@@ -245,6 +256,25 @@ class DirectorClient:
             return answer.status, json.loads(raw or b"{}"), installation
         result = attempt() if stream else self._once_more_on_unauthorized(attempt)
         return result if include_installation else result[:2]
+
+    def probe_installation(self) -> str | None:
+        # Check the origin before using the conversation credential there.
+        url = self.base.removesuffix("/client/") + "/nodes/me/status"
+        try:
+            parts = urllib.parse.urlsplit(url)
+            if parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None:
+                return None
+            response = urllib.request.urlopen(url, timeout=3)
+        except urllib.error.HTTPError as error:
+            response = error
+        except (OSError, ValueError, HTTPException):
+            return None
+        with response:
+            installation = response.headers.get(INSTALLATION_HEADER)
+            if (response.geturl() == url and response.code in (200, 401)
+                    and installation and INSTALLATION.fullmatch(installation)):
+                return installation
+        return None
 
     def get_job(self, job_id: str) -> tuple[int, dict | None, str | None]:
         status, body, installation = self.request(
@@ -341,9 +371,16 @@ class WakeCoordinator:
     ):
         self._host = host
         self._director_url = director_url
-        self._installation = installation or self._load_installation()
+        self._installation = installation or read_wake_installation(self._session_dir())
         self._installation_notified = False
-        self._client = (client_factory or DirectorClient)(director_url, credential_file)
+        self._client_factory = client_factory or DirectorClient
+        self._credential_file = credential_file
+        self._client = self._client_factory(director_url, credential_file)
+        self._stream_changed = threading.Event()
+        self._cursor: str | None = None
+        self._rejected_url: str | None = None
+        self._probe_url: str | None = None
+        self._next_move_probe = 0.0
         self._stall_s = stall_s if stall_s is not None else _stall_seconds()
         self._batch_s = batch_s if batch_s is not None else _batch_seconds()
         self._watch: dict[str, str | None] = {}
@@ -362,17 +399,48 @@ class WakeCoordinator:
         self._pending: list[str] = []
         self._batch_deadline = 0.0
 
+    def move_to(self, url: str) -> bool:
+        """Verify and switch origins while the host holds its turn lock."""
+        if url == self._director_url:
+            self._rejected_url = None
+            self._probe_url = None
+            return False
+        if url == self._probe_url and time.monotonic() < self._next_move_probe:
+            return False
+        self._probe_url = url
+        self._next_move_probe = time.monotonic() + STREAM_RETRY_MAX_S
+        candidate = self._client_factory(url, self._credential_file)
+        if self._installation is None:
+            old_installation = self._client.probe_installation()
+            if old_installation is None:
+                return False
+            if not self._matches_installation(old_installation, learn=True):
+                return False
+        installation = candidate.probe_installation()
+        if installation is None:
+            return False
+        if installation != self._installation:
+            if url != self._rejected_url:
+                self._matches_installation(installation)
+            self._rejected_url = url
+            return False
+        self._matches_installation(installation)
+        with self._lock:
+            for refetch in self._refetches.values():
+                refetch.cancel.set()
+            self._refetches.clear()
+            self._stream_changed.set()
+            self._stream_changed = threading.Event()
+            self._client = candidate
+            self._director_url = url
+        self._rejected_url = None
+        self._next_move_probe = 0.0
+        return True
+
     def _session_dir(self) -> Path:
         from _lead_host import sessions_root
 
         return sessions_root(self._host.state) / self._host.conversation_id
-
-    def _load_installation(self) -> str | None:
-        try:
-            value = (self._session_dir() / INSTALLATION_FILE).read_text(encoding="utf-8").strip()
-        except (OSError, ValueError):
-            return None
-        return value if INSTALLATION.fullmatch(value) else None
 
     def _matches_installation(
         self, installation: str | None, resync: _Resync | None = None, *, learn: bool = False,
@@ -551,17 +619,23 @@ class WakeCoordinator:
         delay = STREAM_RETRY_S
         while not self._stop.is_set():
             started = time.monotonic()
+            with self._lock:
+                client, changed = self._client, self._stream_changed
             try:
-                stream = self._open_stream()
+                stream = self._open_stream(client)
                 if stream is not None:
                     started = time.monotonic()
                     try:
-                        self._resync_after_hello()
-                        self._follow(stream)
+                        if not changed.is_set():
+                            self._resync_after_hello()
+                            self._follow(stream, client, changed)
                     finally:
                         stream.close()
             except Exception:
                 pass
+            if changed.is_set():
+                delay = STREAM_RETRY_S
+                continue
             if time.monotonic() - started >= STREAM_DEAD_S:
                 delay = STREAM_RETRY_S
             self._stop.wait(delay)
@@ -580,10 +654,13 @@ class WakeCoordinator:
                 next_spool_at = now + self._spool_backoff
             self._flush(respect_deadline=respect)
 
-    def _open_stream(self):
+    def _open_stream(self, client=None):
+        client = client or self._client
         try:
-            status, stream, installation = self._client.request(
+            resume = {"last_event_id": self._cursor} if self._cursor else {}
+            status, stream, installation = client.request(
                 "GET", "events", stream=True, timeout=20, include_installation=True,
+                **resume,
             )
         except Exception:
             return None
@@ -771,13 +848,16 @@ class WakeCoordinator:
             self._maybe_notify(job_id, job, lane=lane, cancel=cancel)
         return True
 
-    def _follow(self, stream) -> None:
-        event: str | None = None
+    def _follow(self, stream, client=None, changed=None) -> None:
+        client = client or self._client
+        changed = changed if changed is not None else self._stream_changed
+        event: str | None = "hello"  # _open_stream consumed the hello event field.
+        event_id: str | None = None
         next_stall = time.monotonic() + self._stall_s if self._stall_s > 0 else None
 
         def tick():
             nonlocal next_stall
-            if self._stop.is_set():
+            if self._stop.is_set() or changed.is_set():
                 raise OSError("wake stopped")
             if next_stall is not None and time.monotonic() >= next_stall:
                 self._stall_refetch()
@@ -796,9 +876,18 @@ class WakeCoordinator:
             if not raw:
                 return
             if raw.strip() == b"":
+                with self._lock:
+                    if changed.is_set():
+                        return
+                    if event_id is not None:
+                        self._cursor = event_id or None
                 event = None
+                event_id = None
                 continue
-            if raw.startswith((b":", b"id:")):
+            if raw.startswith(b"id:"):
+                event_id = raw[3:].strip().decode("utf-8", "replace")
+                continue
+            if raw.startswith(b":"):
                 continue
             ev, data = parse_sse_lines(raw)
             if ev is not None:
@@ -811,6 +900,13 @@ class WakeCoordinator:
             if data is None:
                 continue
             self._last_event_at = time.monotonic()
+            if event == "hello":
+                try:
+                    hello = json.loads(data)
+                except ValueError:
+                    continue
+                if isinstance(hello, dict) and not hello.get("replay") and isinstance(hello.get("cursor"), str):
+                    event_id = hello["cursor"]
             if event == "change":
                 try:
                     payload = json.loads(data)
@@ -827,23 +923,25 @@ class WakeCoordinator:
                 state = str(record.get("state") or "")
                 if state not in ENDED:
                     with self._lock:
-                        if job_id in self._watch:
+                        if job_id in self._watch and not changed.is_set():
                             self._known_state[job_id] = state
                     continue
-                status, job, installation = self._client.get_job(job_id)
+                status, job, installation = client.get_job(job_id)
+                if changed.is_set():
+                    return
                 if status == 404:
                     if not self._matches_installation(installation):
                         self._refetch_job(job_id, backoff=True)
                         continue
                     if job and job.get("code") == "not_found":
-                        self._drop_unavailable_watch(job_id)
+                        self._drop_unavailable_watch(job_id, changed)
                         continue
                 if status == 200 and not self._matches_installation(installation, learn=True):
                     return
                 with self._lock:
-                    if job_id in self._watch:
+                    if job_id in self._watch and not changed.is_set():
                         self._known_state[job_id] = state
-                self._maybe_notify(job_id, (job if status == 200 else None) or record, lane=lane)
+                self._maybe_notify(job_id, (job if status == 200 else None) or record, lane=lane, cancel=changed)
 
     def _stall_refetch(self) -> None:
         with self._lock:
@@ -958,7 +1056,7 @@ def start_wake(host, config_root: Path) -> WakeCoordinator | None:
     if not wake_enabled():
         return None
     try:
-        meta = host.conversation_meta()
+        meta = host.active_conversation_meta() if hasattr(host, "active_conversation_meta") else host.conversation_meta()
     except Exception:
         meta = None
     url = resolve_director_url(meta)
@@ -980,7 +1078,7 @@ def start_wake(host, config_root: Path) -> WakeCoordinator | None:
             base_url,
             credential_file,
             refetch_credential=lambda: refetch_lead_credential_from_director(
-                host.conversation_id, config_root, host.state),
+                host.conversation_id, config_root, host.state, director_url=base_url),
         )
 
     coord = WakeCoordinator(
