@@ -59,6 +59,24 @@ LOGIN_EXPIRED = re.compile(
 LOGIN_REFRESH_CLIS = ("pi", "codex", "grok")
 
 
+def cli_failure_stop(binary, cli, native_stop, auth_text, *, row=None):
+    stderr = cli.stderr or ""
+    if cli.returncode != 0:
+        if binary == "cursor-agent" and re.search(r"RetriableError:\s*\[unavailable\]", stderr):
+            return "provider_unavailable"
+        if binary == "gemini" and "no longer supported for Gemini Code Assist for individuals" in stderr:
+            if row is not None:
+                from _job_reason import GEMINI_RETIREMENT_REASON
+                row["reason"] = GEMINI_RETIREMENT_REASON
+            return "auth_expired"
+        if AUTH_EXPIRED.search(auth_text):
+            return "auth_expired"
+    if binary in LOGIN_REFRESH_CLIS and (LOGIN_EXPIRED.search(stderr) or
+                                        (native_stop != "done" and LOGIN_EXPIRED.search(auth_text))):
+        return "auth_expired"
+    return None
+
+
 def fail(msg):
     sys.exit("executor: " + msg)
 
@@ -105,7 +123,7 @@ def allowlist_env(extra_drop, tmpdir, workspace=None):
     drop = {str(k) for k in (extra_drop or [])}
     from _toolchains import lane_path, toolchain_lane_env
     path = lane_path(os.environ.get("PATH", ""))
-    out = {"GIT_TERMINAL_PROMPT": "0", "PATH": path, "TMPDIR": str(tmpdir), "TMP": str(tmpdir), "TEMP": str(tmpdir)}
+    out = {"GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "PATH": path, "TMPDIR": str(tmpdir), "TMP": str(tmpdir), "TEMP": str(tmpdir)}
     out.update(toolchain_lane_env(tmpdir, workspace))
     for k, v in os.environ.items():
         if k in drop or CRED_ENV.search(k) or k not in KEEP_ENV:
@@ -758,6 +776,7 @@ def main(argv=None) -> int:
         cleanup()
         if planning_lane:
             collect_plan(cli_tmp / "plan.md", run_dir / "plan.md")
+        _lanes.add_setup_note(extra if extra and "note" in extra else row, lane)
         receipt = finish.execution_receipt(
             run_dir, ws, row, spec_id, str(a.get("task") or ""), task.name, started,
             check_window, mode, stop, verdict, extra, trace, lane, bool(repo_view), grant_paths,
@@ -794,8 +813,13 @@ def main(argv=None) -> int:
             preflight_timeout = remaining_check_time(30, deadline)
             if preflight_timeout <= 0:
                 raise subprocess.TimeoutExpired(preflight, 0)
-            probe = subprocess.run([str(preflight)], cwd=str(ws), env=child_env,
-                                   capture_output=True, text=True, timeout=preflight_timeout)
+            if lane:
+                command = sandbox_cmd(str(preflight), [], ws, cli_tmp, run_dir / "preflight.sb",
+                                      read_roots=(*sandbox_read_roots, preflight.parent), caller=sandbox_caller)
+                probe = run_process(command, str(ws), child_env, preflight_timeout)
+            else:
+                probe = subprocess.run([str(preflight)], cwd=str(ws), env=child_env,
+                                       capture_output=True, text=True, timeout=preflight_timeout)
         except subprocess.TimeoutExpired:
             row["seconds"] = time.time() - started
             emit("fail", "preflight_timeout")
@@ -867,7 +891,7 @@ def main(argv=None) -> int:
     cli_env.update(native_env)
     loopback_ports = ()
     if approval_prefix:
-        approval_bridge = _lane_mcp.start(ws, cli_tmp, run_dir, name, approval_job, approval_prefix)
+        approval_bridge = _lane_mcp.start(ws, cli_tmp, run_dir, name, approval_job, approval_prefix, lane)
         atexit.register(approval_bridge.close)
         args = _lane_mcp.stage(cli_name, args, cli_env, approval_bridge.config)
         if sys.platform == "linux":
@@ -1112,16 +1136,11 @@ def main(argv=None) -> int:
             pl = forced_meta.get("provider_limit") if isinstance(forced_meta.get("provider_limit"), dict) else {}
             if pl:
                 row["allowance"] = enrich_allowance(row.get("allowance"), pl)
-    elif cli.returncode != 0 and Path(binary).name == "cursor-agent" and re.search(r"RetriableError:\s*\[unavailable\]", cli.stderr or ""):
-        native_stop = "provider_unavailable"
-        row["reason"] = ("Cursor could not reach its model (unavailable); "
-                         "the model's quota may be used up — try another model")
-    elif (Path(binary).name in LOGIN_REFRESH_CLIS and (LOGIN_EXPIRED.search(cli.stderr or "") or
-            (native_stop != "done" and LOGIN_EXPIRED.search(auth_text)))) or (
-            cli.returncode != 0 and AUTH_EXPIRED.search(auth_text)):
-        # Auth death is a cohort-wide class: do not leave it as a generic executor_exit_
-        # that would be misclassified as a generic executor failure.
-        native_stop = "auth_expired"
+    elif failure := cli_failure_stop(Path(binary).name, cli, native_stop, auth_text, row=row):
+        native_stop = failure
+        if failure == "provider_unavailable":
+            row["reason"] = ("Cursor could not reach its model (unavailable); "
+                             "the model's quota may be used up — try another model")
     elif budget_broker is not None:
         try:
             native = native_result(cli.stdout, limits, budget_broker.admission)

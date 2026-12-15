@@ -44,12 +44,17 @@ def action_prefix():
     return [str(sandbox), "--policy", str(ROOT / "policy/sandbox.json"), "--"]
 
 
-def start(workspace, tmp, run_dir, model, job, prefix):
+def start(workspace, tmp, run_dir, model, job, prefix, lane=None):
     env = {key: os.environ[key] for key in ("HOME", "LANG", "CS_CONFIG_ROOT")
            if key in os.environ}
     env.update(TMPDIR=str(run_dir), PYTHONDONTWRITEBYTECODE="1")
+    view = ""
+    if lane:
+        from _lanes import git_common_dir
+        view = json.dumps(dict(path=str(git_common_dir(lane["main"])), deny_write=[],
+                               lane_git=dict(main=str(lane["main"]), lane=lane["lane"])))
     command = {"command": sys.executable, "args": [str(Path(__file__).resolve()),
-               str(run_dir), model, job, json.dumps(prefix)]}
+               str(run_dir), model, job, json.dumps(prefix), view]}
     return HostMCPBridge({"mcpServers": {"contextstack": command}}, workspace,
                          env=env, secret_dir=tmp, loopback=True)
 
@@ -132,8 +137,8 @@ def serve(input_stream, output_stream, run_action):
 
 
 if __name__ == "__main__":
-    run, model, job, prefix = sys.argv[1:]
+    run, model, job, prefix, view = sys.argv[1:]
     workspace = Path.cwd()
     prefix = json.loads(prefix)
     serve(sys.stdin, sys.stdout, lambda action: request_action(
-        ROOT, Path(run), model, "", action, job=job, workspace=workspace, prefix=prefix))
+        ROOT, Path(run), model, view, action, job=job, workspace=workspace, prefix=prefix))

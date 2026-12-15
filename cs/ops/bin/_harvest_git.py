@@ -83,6 +83,16 @@ def initialize(workspace, setup=None, commit=None):
     return repo
 
 
+def check_filters(workspace, git_dir, names, source, env):
+    """Only check-attr may consult owner and system attributes. It never runs drivers."""
+    ws = Path(workspace).resolve()
+    cmd = ["git", "-C", str(ws), "--no-pager", "--git-dir=" + str(git_dir), "--work-tree=" + str(ws),
+           "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+           "check-attr", *source, "-z", "--stdin", "filter"]
+    return subprocess.run(cmd, input=b"".join(os.fsencode(name) + b"\0" for name in names),
+                          capture_output=True, env=env)
+
+
 def driver_overrides(config):
     """Disable every configured driver, including drivers activated by workspace attributes."""
     drivers = []

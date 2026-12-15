@@ -36,11 +36,12 @@ def clip(text):
     return raw.decode("utf-8", "replace")
 
 
-def check_json(run_dir, stimulus_sha, window, exit_code=None, output="", verdict=None, *, grader=None):
+def check_json(run_dir, stimulus_sha, window, exit_code=None, output="", verdict=None, *, grader=None,
+               candidate_tree=None, replace=False):
     """check.json as finalize-run's run_check writes it; exit_code None is a check that did not run (skipped,
-    with the run's verdict), so finalize-run never runs it afterwards. Written once."""
+    with the run's verdict), so finalize-run never runs it afterwards. Lane recovery can revoke a stale pass."""
     path = Path(run_dir) / "check.json"
-    if path.is_file():
+    if path.is_file() and not replace:
         return
     if exit_code is None:
         value = {"verdict": verdict or "fail", "exit_code": 0, "output": "", "skipped": True}
@@ -48,6 +49,8 @@ def check_json(run_dir, stimulus_sha, window, exit_code=None, output="", verdict
         value = {"verdict": "pass" if exit_code == 0 else "fail", "exit_code": exit_code,
                  "output": clip(redact(output)), "skipped": False}
     value.update(grader or {})
+    if candidate_tree:
+        value["candidate_tree"] = candidate_tree
     value.update(window=int(window), stimulus_sha=stimulus_sha or "")
     write_atomic(path, (json.dumps(value, sort_keys=True) + "\n").encode("utf-8"))
 
@@ -104,6 +107,10 @@ def terminal(run_dir, ws, row, run_id, spec_id, task, started, check_window, tra
     if cli_row:
         value["cli_row"] = row
         if cli_lane:
+            # Finishing checks can replace the executor's note with a diagnostic.
+            if cli_lane.get("setup_skipped"):
+                from _lanes import add_setup_note
+                add_setup_note(row, cli_lane)
             value["cli_lane"] = {key: cli_lane[key] for key in ("main", "lane")}
     if row.get("reason"):
         value["reason"] = str(row["reason"])

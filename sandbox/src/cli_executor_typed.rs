@@ -1,5 +1,5 @@
 //! Python caller and toolchain rule ordering for native v1 requests.
-use super::{ExecutorRequest, Failure, Path, PathBuf};
+use super::{ExecutorRequest, Failure, Path};
 
 fn rule(action: &str, operation: &str, kind: &str, path: &Path) -> Result<String, Failure> {
     Ok(format!(
@@ -16,9 +16,6 @@ pub(super) fn caller_rules(request: &ExecutorRequest) -> Result<Vec<String>, Fai
         }
     }
     if let Some(lane) = &request.lane {
-        if let Some(common) = &lane.common_git_dir {
-            rules.push(rule("deny", "file-write*", "subpath", common)?);
-        }
         let mut others: Vec<_> = lane.other_worktrees.iter().collect();
         others.sort();
         for other in others {
@@ -26,49 +23,16 @@ pub(super) fn caller_rules(request: &ExecutorRequest) -> Result<Vec<String>, Fai
                 rules.push(rule("deny", "file-write*", "subpath", other)?);
             }
         }
-        for root in lane.own_worktree.iter().chain(lane.own_git_dir.iter()) {
+        if let Some(root) = &lane.own_worktree {
             rules.push(rule("allow", "file-write*", "subpath", root)?);
-        }
-        if let Some(common) = &lane.common_git_dir {
-            rules.push(rule(
-                "allow",
-                "file-write*",
-                "subpath",
-                &common.join("objects"),
-            )?);
-        }
-        for path in &lane.ref_paths {
-            rules.push(rule("allow", "file-write*", "literal", path)?);
-            rules.push(rule(
-                "allow",
-                "file-write*",
-                "literal",
-                &PathBuf::from(format!("{}.lock", path.display())),
-            )?);
-        }
-        for root in lane
-            .own_worktree
-            .iter()
-            .chain(lane.own_git_dir.iter())
-            .chain(lane.common_git_dir.iter())
-        {
             rules.push(rule("allow", "file-read*", "subpath", root)?);
         }
-        if let Some(gitdir) = &lane.own_git_dir {
-            for rel in ["config", "config.worktree", "commondir", "gitdir"] {
-                let path = gitdir.join(rel);
-                rules.push(rule("deny", "file-write*", "literal", &path)?);
-                rules.push(rule(
-                    "deny",
-                    "file-write*",
-                    "literal",
-                    &PathBuf::from(format!("{}.lock", path.display())),
-                )?);
-            }
-            for rel in ["info", "hooks"] {
-                rules.push(rule("deny", "file-write*", "subpath", &gitdir.join(rel))?);
-            }
-        }
+        rules.push(rule(
+            "allow",
+            "file-read*",
+            "subpath",
+            &lane.common_git_dir,
+        )?);
     }
     for grant in &request.caller_grants {
         let (operation, kind) = match grant.access.as_str() {

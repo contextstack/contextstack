@@ -6,11 +6,10 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
-const CASES: &[&str] = &["claude-code", "codex", "cursor-agent", "repo-lane"];
+mod support;
+use support::bin_path;
 
-fn bin_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_cs-sandbox"))
-}
+const CASES: &[&str] = &["claude-code", "codex", "cursor-agent", "repo-lane"];
 
 fn workspace_root() -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent();

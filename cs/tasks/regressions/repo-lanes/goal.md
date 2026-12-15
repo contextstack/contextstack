@@ -15,9 +15,9 @@ check must show:
    `lane/<lane>`, runs the agent there, and on a pass commits its changes
    on the lane branch; main's head and work tree are untouched. A second
    job on the same lane reuses the worktree, its base the lane's head.
-2. On macOS the agent's sandbox can write the worktree and its own git
-   metadata (the agent can commit), and cannot write the main checkout,
-   another lane, the repo's config or main's ref.
+2. On macOS and Linux the agent and check can edit working files and read
+   history. They cannot write the Git common directory, including the lane
+   index, refs, logs and objects, or change main or another lane.
 3. The evidence diff is the change against the base commit (committed and
    uncommitted), and capture is complete.
 4. A spec naming one of repo/lane, an unknown repo, a bad lane name, or a

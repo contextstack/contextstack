@@ -77,15 +77,19 @@ def script_digest(command):
     return hashlib.sha256(json.dumps(command["scripts"], sort_keys=True).encode()).hexdigest()
 
 
-def lane_context(run_dir, argv, env, workspace):
+def lane_context(run_dir, argv, env, workspace, lane_git=None):
     workspace = workspace.resolve()
     home = Path.home().resolve()
     command = command_context(argv, workspace)
     goal = (run_dir / "stimulus/goal.md").read_text(encoding="utf-8")[:24_000]
+    git_dir = None
+    if lane_git:
+        from _lanes import sandbox_read_roots
+        _, git_dir, _ = sandbox_read_roots(lane_git["main"], lane_git["lane"], workspace)
     diff = ""
     with tempfile.TemporaryFile() as output:
         for base in ("main", "HEAD"):
-            result = host_git(workspace, "diff", base, "--", env=env, stdout=output, timeout=3)
+            result = host_git(workspace, "diff", base, "--", git_dir=git_dir, env=env, stdout=output, timeout=3)
             if result.returncode == 0:
                 output.seek(0)
                 diff = output.read(48_000).decode(errors="replace")
@@ -197,11 +201,14 @@ def execute(record, request, prefix, env, repo_view, workspace, root):
             except subprocess.TimeoutExpired:
                 timed_out = True
                 code = 124
-                try:
-                    stop_group(process)
+            # An approved command may background a writer and exit successfully.
+            try:
+                stop_group(process)
+                if timed_out:
                     process.wait(timeout=5)
-                except (OSError, subprocess.TimeoutExpired):
-                    cleanup_failed = True
+            except (OSError, subprocess.TimeoutExpired):
+                cleanup_failed = True
+                code = code or 126
         output.seek(0)
         content = output.read(6000).decode(errors="replace")
         if output.read(1):
@@ -238,7 +245,7 @@ def request_action(root, run_dir, model, repo_view, request, *, job, workspace, 
     env = {key: os.environ[key] for key in ("HOME", "LANG",
                                           "HOMEBREW_PREFIX", "HOMEBREW_CELLAR")
            if key in os.environ}
-    env["PATH"] = ACTION_PATH
+    env.update(PATH=ACTION_PATH, GIT_OPTIONAL_LOCKS="0")
     job_tmp = run_dir.resolve() / "tmp"
     job_tmp.mkdir(mode=0o700, exist_ok=True)
     if job_tmp.resolve() != job_tmp:
@@ -251,7 +258,8 @@ def request_action(root, run_dir, model, repo_view, request, *, job, workspace, 
     action = dict(argv=argv, needs=sorted(set(needs)), reason=reason.strip(), write_paths=sorted(set(paths)),
                   requesting_model=model)
     path = f"jobs/{job}/action-approvals"
-    context = lane_context(run_dir, argv, env, workspace)
+    lane_git = json.loads(repo_view).get("lane_git") if repo_view else None
+    context = lane_context(run_dir, argv, env, workspace, lane_git)
     if context["scripts"]:
         action["script_sha256"] = script_digest(context)
     record = client.call("POST", path, body=dict(run, **action, context=context))

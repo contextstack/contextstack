@@ -27,22 +27,6 @@ binary and launchd label keep the name `director-rs`.
     target/release/cs-director node revoke laptop
     target/release/cs-director installation
 
-After moving an installation, run `cs director set-url URL` on each node or lead host. It checks the
-Director API and updates the node receiver and install record. Paired CLI, hosted-lead and client-web
-credentials move with their recorded installation ID. For older lead records, the command checks the
-session's saved wake installation, then the receiver at the old address, then the old Director if needed.
-It skips unverified leads and restarts the installed node listener. A running lead finishes its current
-turn and verifies the new Director's installation before reconnecting. Pair CLI and web clients again
-if their installation ID is missing or different.
-
-On the former Director host, run
-`~/.contextstack/current/cs/scripts/node-release activate RELEASE_ID --no-serve-director-rs`
-with the installed release ID to stop serving. The installer removes its Director service definition and
-keeps `~/.contextstack/state/director/` for rollback.
-Run `cs director retire-local-owner` there to remove its local owner credential file.
-`cs backup restore` revokes the old local owner token in the restored database and
-creates a fresh local owner credential for the replacement Director.
-
 Every command takes `--data-dir DIR` (or `DIRECTOR_DATA_DIR`). The administrative commands work on the data
 directory directly, with the service running or stopped. `serve` also takes `--listen ADDR` (repeatable;
 `DIRECTOR_LISTEN`), `--tls-cert PEM --tls-key PEM`, `--allow-origin ORIGIN` (repeatable;
@@ -70,7 +54,8 @@ code.
 ## Install it as a service
 
 A release carries it when built with `node-bundle build --director-rs`. `node-install install BUNDLE
---serve-director-rs [--director-rs-listen ADDR]...` runs it as the launchd agent `com.contextstack.director-rs` from
+--serve-director-rs [--director-rs-listen ADDR]...` enables and starts `com.contextstack.director-rs`
+through launchd on macOS or systemd on Linux. It runs from
 `~/.contextstack/current/bin`, with its data in `~/.contextstack/state/director` (0700). That is state, not the release,
 so `node-install switch` and `rollback` keep it, and `uninstall --purge` never removes it. The listen address defaults to
 `127.0.0.1:8780`. Name a Tailscale address as well to serve other nodes; only loopback and Tailscale addresses are
@@ -79,7 +64,7 @@ URL, installation ID and data dir modes, `cs doctor` checks them, and `cs start|
 
 Registering a node takes two steps, and the token never goes on a command line:
 
-    umask 077; ~/.contextstack/current/bin/cs-director (symlink  on older layouts) node register laptop \
+    umask 077; ~/.contextstack/current/bin/cs-director node register laptop \
         --data-dir ~/.contextstack/state/director > laptop.json                  # on the Director host
     node-install install BUNDLE --node laptop --director http://HOST:8780 --director-token-from laptop.json   # on the node
     rm laptop.json
@@ -90,6 +75,127 @@ Laravel director's state directory; director-rs never uses it by default.)
 
 `--director-token-from` reads that JSON line, or a bare token (`-` reads stdin). It checks the node name. It writes the
 token to `config/node.env` (0600) and the installation ID to `config/policy/spool.json`.
+
+If the install record names an installation, activation and `cs start director` require that ID in
+the local database. For a **separate new Director** on a former remote node, first preserve any old
+data elsewhere. With the service stopped and an empty private data directory, run the registration
+command above using this node's existing name. Read the new ID with
+`~/.contextstack/current/bin/cs-director installation`. Activate as below with
+`--installation NEW_ID --director http://127.0.0.1:8780`. Once it answers, repeat the activation
+with `--director-token-from laptop.json` to replace the old node token, then delete the private file.
+A fresh install with no recorded ID needs no override.
+
+## Move the Director to another machine
+
+**Never run both copies.** `cs stop director` stops the service and disables automatic startup
+across logins and reboots. Installs and upgrades preserve that choice. A running Director
+restarts on the new release. A stopped Director stays disabled, with the new release ready
+for `cs start director`. Activation skips the local smoke test while the Director is stopped.
+Only `cs start director` or an explicit `--serve-director-rs` activation enables and starts it.
+Leave the old Director stopped until you retire its service.
+Plan downtime for the final backup and restore. Both take longer as the number of stored objects
+grows. An incremental backup of 34,600 objects took almost nine minutes.
+
+1. **Prepare the new host.** Record the release ID and Director installation ID from `cs status`
+   on the old host. Install the same release for the new host's platform. For an unpacked, verified
+   bundle, run `sh BUNDLE/release/cs/scripts/node-install install BUNDLE --no-serve-director-rs`.
+   Skip this if that release is already installed there as a node. Avoid `cs init`, which creates
+   a local Director. Confirm the old host has working backups.
+
+   **Before writing `backup.json` on the new host**, unload any nightly backup schedule there.
+   On macOS run `launchctl disable "gui/$(id -u)/com.contextstack.backup"` followed by
+   `launchctl bootout "gui/$(id -u)/com.contextstack.backup"`. On Linux run
+   `systemctl --user disable --now com.contextstack.backup.timer`. Confirm the job is unloaded
+   or the timer inactive and wait for any backup to finish. A former Director could otherwise
+   upload a stale database at 03:00 and prune the final backup. Keep backups off until step 7.
+
+   On the new host configure
+   `~/.contextstack/config/backup.json` with the same endpoint, bucket and prefix and set `machine`
+   to the source's backup name (by default its node name or hostname). Securely provision the same
+   `backup-encryption-key`, `backup-s3-access-key` and `backup-s3-secret-key` under
+   `~/.contextstack/credentials/` with mode 0600.
+2. **Drain work.** Pause submissions and schedules. Check the Director's job list and run `cs jobs`
+   on each node. Wait until no jobs are running or queued.
+3. **Stop the old Director** with `cs stop director`. Continue only if the command succeeds
+   and `cs status` shows the Director service as `stopped and disabled`. Keep both hosts on
+   the same release for the move.
+4. **Take the final backup on the old host.** Wait for any backup to finish. Suspend the
+   nightly job as in step 1 so it cannot race the final upload at 03:00.
+
+   Run `cs backup run`. Save the S3 URI it prints and immediately move the old host's
+   `~/.contextstack/config/backup.json` aside under a unique name. Leave it aside even if
+   retirement fails. This also blocks manual uploads to the shared prefix, where a stale
+   archive could replace the day's good backup.
+5. **Restore on the new host.** Substitute that URI for `BACKUP_URI`. Wait for verification to
+   succeed. Move any restored `evals/` into your evals directory as needed. If the live directory
+   exists, move it aside under a unique name first. The destination of the final move must be absent.
+
+       cs backup restore BACKUP_URI --to ~/.contextstack/state/director-restored
+       mv ~/.contextstack/state/director-restored ~/.contextstack/state/director
+
+   Restore rotates the local owner credential. Keep the restored database, objects and new
+   credential together.
+6. **Start on the new host.** Replace `ID` with the release ID and `NEW_IP` with its Tailscale IP.
+   The explicit `--serve-director-rs` below re-enables a previously disabled service on
+   both macOS and Linux.
+   For an existing node of this Director, keep its registration. For a fresh host, first register
+   a unique node name against the restored database as above, then append
+   `--node laptop --director-token-from laptop.json` to this command and delete the file on success.
+
+       ~/.contextstack/current/cs/.venv/bin/python3 -I ~/.contextstack/current/cs/scripts/node-release activate ID \
+         --serve-director-rs --director-rs-listen 127.0.0.1:8780 --director-rs-listen NEW_IP:8780 \
+         --director http://127.0.0.1:8780 --no-smoke
+
+7. **Verify identity.** Run `cs status` there. The Director must answer and show the original
+   installation ID. If either check fails, stop it and investigate before redirecting any clients.
+   Run `cs doctor` before pairing clients or sending invitations. The restored database
+   keeps the advertised URL, which takes precedence for both kinds of links. Doctor warns
+   if that URL still has its restored value and differs from every local listener.
+   If the address is stale, the owner can update or clear **Director address for other devices**
+   on the web client's Connect page (`PUT /api/v1/client/advertised-url` with an HTTP or HTTPS
+   origin in `url`, or `{"url":null}` to clear it). If you verify that the address still works
+   through a reverse proxy or Tailscale, run `cs director confirm-advertised-url` on the new
+   host to keep it and dismiss the warning.
+   Once verified, on macOS undo any backup disable from step 1 with
+   `launchctl enable "gui/$(id -u)/com.contextstack.backup"`. Run `cs backup init` on the
+   new host to resume nightly backups.
+8. **Repoint every node and lead host**, including the former host. Run
+   `cs director set-url http://NEW_IP:8780` on each. On the new host use
+   `cs director set-url http://127.0.0.1:8780` to retain local owner access. The command checks
+   the installation before moving paired credentials. For older leads it checks the saved wake
+   installation, the old receiver, then the old Director if needed. Review skipped leads. A running
+   lead finishes its turn and verifies the installation before reconnecting. Retry the command
+   until all service restarts succeed. The next node tick reads the updated files.
+9. **Pair again where prompted.** Run `cs pair laptop-cli` on the new host for each command line,
+   then `cs pair --accept CODE --director http://NEW_IP:8780` on that client. Reconnect any
+   unpaired web clients too.
+10. **Retire the old service**, then remove its local owner credential. On the old host run the
+    second command only after the first succeeds. Retirement removes the old nightly backup
+    schedule and keeps the database. If smoke fails, rollback restores the service definition
+    with automatic startup still disabled.
+    Keep it stopped while fixing connectivity and retrying retirement.
+
+        ~/.contextstack/current/cs/.venv/bin/python3 -I ~/.contextstack/current/cs/scripts/node-release activate ID --no-serve-director-rs
+        cs director retire-local-owner
+
+11. **Verify work.** Have a lead run one small task on each node using `start_task` with that
+    node's name. Confirm each finishes on the new Director before resuming normal work.
+    Remote `cs smoke` checks services only.
+
+**Going back.** Stop submissions and drain jobs. If the new Director started, run
+`cs stop director` there and confirm `stopped and disabled` with `cs status` before
+repeating the move in reverse. First unload any backup schedule on the original host as in step 1.
+Suspend the new host's nightly job, take a fresh final backup and move its backup configuration
+aside as in step 4. Put the original host's saved `backup.json` back before restoring there.
+On the original host, run step 6 with its IP and the restored data, even if the previous
+service definition is still present. Re-enable backups with `cs backup init` only after
+step 7's identity check. Never resume from a stale copy.
+
+If the new Director never started and the original data and credential are intact, put
+`backup.json` back on the old host and run `cs start director` there. If its service was retired,
+use step 6 with the old IP and the latest restored data instead. Verify the ID and resume
+backups on the old host as in step 7. Repoint clients, pair as needed and retire the outgoing
+service before resuming work.
 
 ## Where it keeps data
 

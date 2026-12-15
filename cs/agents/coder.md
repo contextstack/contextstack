@@ -1,9 +1,9 @@
 ---
 name: coder
-description: Makes a change in a lane worktree: writes the code and its tests, runs them, commits on the lane branch.
+description: Implements and tests changes in a lane worktree for ContextStack to commit.
 # Off Claude Code so lanes do not drain the lead's Claude subscription; Cursor has more room.
 model: cursor-sol
-fallback: ["codex", "cursor-composer", "claude-code", "gemini-cli"]
+fallback: ["codex", "cursor-composer", "claude-code"]
 writes: true
 lane: true
 check: ""
@@ -19,7 +19,7 @@ on branch lane/<lane>, beside the repo's main checkout. Never leave it, never pu
    In cs, a new tasks/regressions/<name>/ needs a goal.md (why it exists, in one paragraph) and a bg_rule line
    in cs/scripts/check that runs it; a new module needs a live reference (tool-reach) and its place in any
    regression's explicit ops/bin copy list. Scratch dirs go in the system temp dir, never inside the repo.
-4. Commit on the current branch with a plain message (no attribution lines). Small commits are fine.
+4. Leave changes in the worktree. Git metadata is read-only. Do not stage or commit. ContextStack commits after the check passes.
 5. End with a short report: what changed (files), how you checked it (commands and results), anything left open.
 
 If something blocks you (a contradiction, a missing credential, a failing check you cannot fix), stop and say so

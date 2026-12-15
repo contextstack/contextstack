@@ -4,6 +4,8 @@ use std::error::Error;
 use std::path::Path;
 use std::process::Command;
 
+mod support;
+
 #[test]
 fn cli_executor_matches_frozen_profiles() -> Result<(), Box<dyn Error>> {
     if !cfg!(target_os = "macos") {
@@ -32,7 +34,7 @@ fn cli_executor_matches_frozen_profiles() -> Result<(), Box<dyn Error>> {
     let output = Command::new(&python)
         .arg(root.join("cs/tasks/regressions/e2-sbpl-baseline/reference.py"))
         .arg("--rust-report")
-        .arg(env!("CARGO_BIN_EXE_cs-sandbox"))
+        .arg(support::bin_path())
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .output()?;

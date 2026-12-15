@@ -33,6 +33,7 @@ Regression tasks live in `tasks/regressions/` and name the ledger row that spawn
 ## Hook (`hooks/bin/<name>`)
 
 Executable, cwd = workspace, env `CS_CHECK`, killed after `check_window`. Two kinds, each a spec list; a name not in `hooks/bin` refuses the run at load (`<kind> "<name>": not in hooks/bin`). No sidecar required.
+On repo runs, all hooks except `step-confirm` run in the tool sandbox.
 - `post_turn` — after each turn, every listed hook runs, no stdin. Nonzero injects stdout as a user message and refuses stop=done.
 - `pre_tool` — before each tool call (listed in the palette or not), in spec order, stdin `{name, args}`, env `CS_TOOL=<name>`; the first nonzero exit decides. Exit 1 (any nonzero but 2) vetoes the call: the tool does not run, the model gets the error observation `pre_tool <hook> refused: <stdout>`, the call counts against `tool_calls`, the loop continues. Exit 2 aborts the run: stop=aborted, the check still runs, the row lands. `step-confirm` is the shipped human-in-the-loop hook: prompts `→ <name> <args>` on `/dev/tty` (`CS_STEP_TTY` overrides; a regular file is consumed one line per call), Enter runs, `q` aborts; no terminal = exit 2, so a dispatched spec aborts rather than running blind.
 

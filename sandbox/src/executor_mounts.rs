@@ -312,6 +312,20 @@ fn reject_unpinned_denies(projection: &Projection, rules: &[Rule]) -> Result<(),
     Ok(())
 }
 
+fn reject_git_writes(request: &ExecutorRequest, projection: &Projection) -> Result<(), Failure> {
+    if let Some(lane) = &request.lane {
+        let common = crate::sbpl::resolve(&lane.common_git_dir)?;
+        for mount in projection.mounts.values() {
+            if let Mount::Rw(path) | Mount::Scratch(path) = mount
+                && path.starts_with(&common)
+            {
+                return Err(unenforceable("writable mount inside lane Git directory"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn workspace_mount(path: &Path, rw: bool) -> Mount {
     if rw {
         Mount::Rw(path.to_path_buf())
@@ -527,6 +541,7 @@ fn plan_with_roots(request: &ExecutorRequest, runtime: &[&str]) -> Result<(Plan,
         projection.mounts.insert(path.clone(), Mount::Scratch(path));
     }
     reject_unpinned_denies(&projection, &rules)?;
+    reject_git_writes(request, &projection)?;
     let mut mounts: Vec<_> = projection.mounts.into_values().collect();
     // Keep the parent-first bind order and install aliases after their targets.
     mounts.sort_by_key(|mount| matches!(mount, Mount::Link { .. }));
@@ -622,6 +637,53 @@ mod tests {
     }
 
     #[test]
+    fn common_git_stays_read_only_inside_writable_roots() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        let workspace = home.join("workspace");
+        let common = workspace.join("repo.git");
+        let objects = common.join("objects");
+        let alias = home.join("alias");
+        let scratch = home.join("tmp");
+        fs::create_dir_all(&objects)?;
+        fs::create_dir_all(common.join("worktrees/worker"))?;
+        fs::create_dir(&scratch)?;
+        std::os::unix::fs::symlink(&common, &alias)?;
+        for variant in ["native", "adapter", "muse"] {
+            let request = serde_json::from_value(serde_json::json!({
+                "version":1, "variant":variant, "workspace":workspace, "home":home,
+                "tmpdir":scratch, "lane":{"common_git_dir": common},
+                "caller_grants":[{"path": alias.join("objects"), "access":"read_write"}],
+                "run_protection":{"refresh_write_paths":[objects]},
+            }))?;
+            let profile = linux_policy_profile(&request).map_err(|e| e.message().to_owned())?;
+            let deny = format!(
+                "(deny file-write* file-link (subpath \"{}\"))",
+                common.display()
+            );
+            assert_eq!(profile.lines().last(), Some(deny.as_str()));
+            let (plan, _) = plan_with_roots(&request, &[]).map_err(|e| e.message().to_owned())?;
+            assert!(
+                plan.mounts
+                    .iter()
+                    .any(|m| matches!(m, Mount::Rw(p) if p == &workspace))
+            );
+            assert!(
+                plan.mounts
+                    .iter()
+                    .any(|m| matches!(m, Mount::Ro(p) if p == &common))
+            );
+            assert!(
+                !plan.mounts.iter().any(
+                    |m| matches!(m, Mount::Rw(p) | Mount::Scratch(p) if p.starts_with(&common))
+                )
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn browser_action_credentials_stay_out_of_executor_mounts()
     -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
@@ -642,7 +704,10 @@ mod tests {
         // A read root of HOME itself is refused outright; an enclosing root below HOME must
         // still leave the two credential paths inaccessible.
         let enclosing = home.join(".contextstack");
-        for lane in [serde_json::Value::Null, serde_json::json!({})] {
+        for lane in [
+            serde_json::Value::Null,
+            serde_json::json!({"common_git_dir": home.join("git")}),
+        ] {
             let request: ExecutorRequest = serde_json::from_value(serde_json::json!({
                 "version": 1, "variant": "native", "workspace": workspace, "home": home,
                 "tmpdir": run, "read_roots": [enclosing], "lane": lane,

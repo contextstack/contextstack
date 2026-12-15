@@ -337,7 +337,11 @@ def _create(args, cs_mod, root):
         director = (cs_mod.director_data() or {}).get("url")
     if not director:
         raise LeadError("no Director URL; install with cs init")
-    owner = configured_owner(root, director, args.credential_file)
+    from functools import cache
+    from cs_pair import _origin, confirmed_installation, endpoint_installation
+
+    installation_for = cache(endpoint_installation)
+    owner = configured_owner(root, director, args.credential_file, installation_for=installation_for)
     meta_path = root / "config/hosted-lead.json"
     record = cs_mod.read_json(meta_path, {}) or {}
     if record and record.get("director") != director:
@@ -368,10 +372,13 @@ def _create(args, cs_mod, root):
     if not NAME.fullmatch(cred_name):
         raise LeadError("credential name %r is invalid" % cred_name)
     if not record:
-        from cs_director import probe
-
+        origin = _origin(director, "--director")
+        try:
+            installation = confirmed_installation(origin, owner.token(), installation_for(origin))
+        except ValueError as error:
+            raise LeadError(str(error)) from None
         record = {"director": director, "node": resolve_node(cs_mod, args.node, owner), "model": model,
-                  "installation": probe(director).get("installation"),
+                  "installation": installation,
                   "title": (getattr(args, "title", None) or "Hosted lead").strip() or "Hosted lead",
                   "create_key": "lead-create-" + uuid.uuid4().hex}
         if not keep_primary:

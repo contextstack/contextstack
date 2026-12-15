@@ -122,6 +122,9 @@ def main():
     end = next(i for i in range(start, len(main_fn.body)) if isinstance(main_fn.body[i], ast.If)
                and isinstance(main_fn.body[i].test, ast.Name) and main_fn.body[i].test.id == "login_tampered")
     classify = compile(ast.Module(body=main_fn.body[start:end], type_ignores=[]), "_executor.py", "exec")
+    # The block calls this module-level helper; run its real definition in the same context.
+    helper = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "cli_failure_stop")
+    helper_code = compile(ast.Module(body=[helper], type_ignores=[]), "_executor.py", "exec")
     completed = json.dumps({"stopReason": "end_turn", "text": grok_decoy,
                             "num_turns": 1, "sessionId": "fixture", "requestId": "fixture"})
     with scratch_dir() as raw:
@@ -140,6 +143,8 @@ def main():
                            LOGIN_REFRESH_CLIS=("pi", "codex", "grok"), LOGIN_EXPIRED=re.compile(r"never-match-fixture"),
                            detect_limit=detect_limit, enrich_allowance=enrich_allowance,
                            record_limit=record_limit, state_dir=lambda _: state, CODE_ROOT=OPS.parents[1])
+            context["re"] = re
+            exec(helper_code, context)
             exec(classify, context)
             expect(context["native_stop"] == expected, "grok executor: " + expected)
             run = state / "runs" / "fixture"

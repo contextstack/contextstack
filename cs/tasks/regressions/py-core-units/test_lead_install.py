@@ -194,6 +194,27 @@ class HostedRelease(unittest.TestCase):
         units = [next(arg for arg in call.args[0] if arg.startswith("--unit=")) for call in run.call_args_list]
         self.assertEqual(len(set(units)), 2)
 
+    def test_build_respects_export_ignore(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        with patch.dict(os.environ, env, clear=True):
+            def git(*args):
+                return install.git(repo, "-c", "user.name=test", "-c", "user.email=test@example.org", *args).strip()
+            git("init", "-q")
+            driver = repo / "cs/scripts/node-bundle"
+            driver.parent.mkdir(parents=True)
+            driver.write_text("import pathlib, sys\nassert not pathlib.Path('README.md').exists()\n"
+                              "pathlib.Path(sys.argv[-1]).touch()\n")
+            (repo / "README.md").touch()
+            (repo / ".gitattributes").write_text("README.md export-ignore\n")
+            git("add", ".")
+            commit = git("commit-tree", git("write-tree"), "-m", "fixture")
+            target = self.root / "bundle-output"
+            install.build(dict(self.pin, repo=str(repo), commit=commit, serve_client_web=False), target)
+            self.assertTrue(target.exists())
+
     def test_build_bounds_archive_and_reports_stderr(self):
         pin = {**self.pin, "commit": self.commit, "repo": str(self.root), "serve_client_web": False}
         proc = Mock()
@@ -203,7 +224,8 @@ class HostedRelease(unittest.TestCase):
             stderr.write(b"fixture build error")
             return release_script.nullcontext(proc)
 
-        with patch.object(install.subprocess, "run") as run, patch.object(install.tarfile, "open"), \
+        with patch.object(install.subprocess, "run") as run, \
+                patch.object(install.tarfile, "open"), \
                 patch.object(install.subprocess, "Popen", side_effect=child), patch.object(install, "stop_group") as stop:
             with self.assertRaisesRegex(ValueError, "timed out.*fixture build error"):
                 install.build(pin, self.root / "bundle-output")

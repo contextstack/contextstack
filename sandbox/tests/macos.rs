@@ -113,6 +113,54 @@ fn only_report(dir: &Path) -> Result<serde_json::Value, String> {
 }
 
 #[test]
+fn path_python_can_read_only_its_installation_without_a_checkout_venv() -> Result<(), String> {
+    let fx = fixture("[\"none\"]")?;
+    let base = fx.outside.join("cpython-3.13");
+    let bin = base.join("bin");
+    std::fs::create_dir_all(&bin).map_err(io)?;
+    std::fs::create_dir_all(base.join("lib/python3.13")).map_err(io)?;
+    std::fs::write(base.join("lib/python3.13/os.py"), "loaded\n").map_err(io)?;
+    // A stand-in interpreter keeps the fixture independent of any host Python.
+    std::fs::copy("/bin/sh", bin.join("python3.13")).map_err(io)?;
+    // macOS kills a copied platform binary outside the system volume (SIGKILL); an ad-hoc signature runs.
+    let signed = Command::new("codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(bin.join("python3.13"))
+        .output()
+        .map_err(io)?;
+    assert!(signed.status.success(), "{signed:?}");
+    std::os::unix::fs::symlink("python3.13", bin.join("python3")).map_err(io)?;
+    let policy = std::fs::read_to_string(&fx.policy).map_err(io)?;
+    std::fs::write(
+        &fx.policy,
+        policy.replace("\"/usr\"", "\"/usr\", \"$TOOL_PYTHON\""),
+    )
+    .map_err(io)?;
+    let tool = fx.tool_with_descriptor("", "{}")?;
+    std::fs::write(
+        &tool,
+        r#"#!/usr/bin/env python3
+cat "$1/lib/python3.13/os.py" || exit 1
+if cat "$1/../secret.txt" 2>/dev/null; then exit 2; fi
+if touch "$1/lib/write" 2>/dev/null; then exit 3; fi
+"#,
+    )
+    .map_err(io)?;
+    let output = fx
+        .command()
+        .env("CS_CODE_ROOT", &fx.workspace)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .arg("--")
+        .arg(tool)
+        .arg(base)
+        .output()
+        .map_err(io)?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(text(&output.stdout), "loaded\n");
+    Ok(())
+}
+
+#[test]
 fn echo_passes_through_and_the_wrapper_is_silent() -> Result<(), String> {
     let fx = fixture("[\"none\"]")?;
     let output = fx.run(&["/bin/echo", "hi", "there"])?;

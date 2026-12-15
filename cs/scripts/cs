@@ -17,6 +17,7 @@ DOC = """cs: see and control this machine's ContextStack install.
   cs jobs [--json]                           jobs this machine is running or queueing
   cs release list|switch ID|rollback         list, activate, or roll back a release
   cs doctor [--json] [--repin [TEMPLATE|all]]  problems and how to fix them; --repin re-records CLI binary pins
+  cs director confirm-advertised-url        keep the verified pairing address after a restore
   cs director set-url URL                    validate and change the configured Director address
   cs director retire-local-owner            remove the old host's Director owner credential file
   cs repo add PATH [--name NAME] [--branch BRANCH] [--gate CMD]
@@ -442,16 +443,20 @@ def status_data(backend=None):
 
 
 # ---- the Rust Director ----------------------------------------------------------------------------------------------
+def director_options(data):
+    args = [str(a) for a in data.get("ProgramArguments") or []]
+    opt = lambda flag: [args[i + 1] for i, a in enumerate(args[:-1]) if a == flag]
+    directory = Path((opt("--data-dir") or [ROOT / "state/director"])[0])
+    return directory, opt("--listen") or ["127.0.0.1:8780"]
+
+
 def director_data():
     """None without its plist; else its URL (the first --listen), whether it answers (no credential is sent: 401 is
     an answer), its installation ID (read-only from its database), its data dir and that dir's modes."""
     _, data = service_config(DIRECTOR)
     if data is None:
         return None
-    args = [str(a) for a in data.get("ProgramArguments") or []]
-    opt = lambda flag: [args[i + 1] for i, a in enumerate(args[:-1]) if a == flag]
-    data_dir = Path((opt("--data-dir") or [str(ROOT / "state/director")])[0])
-    listen = opt("--listen") or ["127.0.0.1:8780"]
+    data_dir, listen = director_options(data)
     url = "http://" + listen[0]
     code = curl(url + "/api/v1/client/me")[0]
     modes = {}
@@ -459,29 +464,12 @@ def director_data():
         p = data_dir / name if name else data_dir
         if os.path.lexists(p):
             modes[name or "data_dir"] = "%o" % (p.lstat().st_mode & 0o777)  # stat only: never read
-    return {"url": url, "listen": listen, "answers": code != 0, "http": code, "installation": installation_id(data_dir),
-            "data_dir": str(data_dir), "modes": modes}
-
-
-def installation_id(data_dir):
-    """The installation ID from the Director's database, opened read-only; None before its first start."""
-    db = data_dir / "director.sqlite"
-    if not db.is_file():
-        return None
     try:
-        import sqlite3
-        import urllib.parse
-        # No -wal: the database is whole on disk (the service is stopped), and immutable reads it without creating
-        # -wal/-shm there. With one, the service (or its last crash) left them, and a read-only connection uses them.
-        live = os.path.exists(str(db) + "-wal")
-        conn = sqlite3.connect("file:%s?%s" % (urllib.parse.quote(str(db)), "mode=ro" if live else "immutable=1"), uri=True, timeout=2)
-        try:
-            row = conn.execute("SELECT value FROM meta WHERE key = 'installation'").fetchone()
-        finally:
-            conn.close()
-        return str(row[0]) if row else None
-    except Exception:  # an unreadable database is reported as no ID; doctor names the modes
-        return None
+        installation = director_module().installation_id(data_dir)
+    except OSError as error:
+        raise Stop(str(error)) from None
+    return {"url": url, "listen": listen, "answers": code != 0, "http": code,
+            "installation": installation, "data_dir": str(data_dir), "modes": modes}
 
 
 # ---- client-web ---------------------------------------------------------------------------------------------------
@@ -838,8 +826,27 @@ def file_logs(args):
 # ---- start / stop / restart ---------------------------------------------------------------------------------------
 def cmd_service(args):
     need_install()
+    if args.service != "director":
+        if args.action == "start" and args.accept_rollback:
+            raise Stop("--accept-rollback applies only to cs start director")
+        return control_service(args)
+    release = node_release()
+    try:
+        with release.install_lock("cs %s director" % args.action):
+            record = release.load_record()
+            if args.action == "restart" and release.director_stop_requested(record, service_backend()):
+                raise Stop("Director is stopped and disabled. Run cs start director to enable it.")
+            result = control_service(args, record)
+            if result == 0:
+                release.save_record({**record, "director_stopped": args.action == "stop"})
+            return result
+    except (OSError, ValueError, release.Refused) as error:
+        raise Stop(f"cs {args.action} director: {error}") from None
+
+
+def control_service(args, record=None):
     backend = check_services()
-    if PLATFORM == "macos":
+    if PLATFORM == "macos" and record is None:
         node_release()  # preserve the broken-release check
     rc = 0
     for label in SERVICES[args.service]:
@@ -848,12 +855,33 @@ def cmd_service(args):
             print("%s: %s at %s (nothing to %s)" % (label, backend.missing, path, args.action))
             rc = 1
             continue
+        if label == DIRECTOR:
+            directory, _ = director_options(data)
+            director = director_module()
+        if label == DIRECTOR and args.action != "stop":
+            error = director.installation_error(directory, record.get("installation"))
+            if error:
+                raise Stop(error)
+            warning = director.rollback_warning(directory, record)
+            if warning:
+                if args.action != "start" or not args.accept_rollback:
+                    raise Stop(f"Refusing rollback: {warning} To accept, run cs start director --accept-rollback.")
+                print("Warning: rollback accepted. " + warning, file=sys.stderr)
         try:
             said = backend.control(args.action, label, path)
         except service_module().Refused as error:
             print("%s: %s" % (label, error))
             rc = 1
             continue
+        if label == DIRECTOR:
+            if args.action == "stop":
+                # A repeated stop after a swap must not lower the saved revision.
+                if not record.get("director_stop_position"):
+                    position = director.database_position(directory)
+                    if position:
+                        record["director_stop_position"] = position
+            else:
+                record.pop("director_stop_position", None)
         v = agent(label, backend)
         print("%s: %s; now %s%s" % (label, said, "up" if v["up"] else "down", " (%s)" % v["reason"] if v["reason"] else ""))
     return rc
@@ -874,6 +902,19 @@ def cmd_models(args):
     for r in rows:
         print("%-*s  %-14s  %s" % (width, r["name"], r["provider"], "yes" if r["available"] else "no"))
     return 0
+
+
+def gemini_retirement():
+    """(retired, alternative, reason) from ops/bin/_job_reason, or None in a layout without ops/bin."""
+    ops = str(KIT / "ops/bin")
+    sys.path.insert(0, ops)
+    try:
+        from _job_reason import GEMINI_ALTERNATIVE, GEMINI_RETIRED, GEMINI_RETIREMENT_REASON
+    except ImportError:
+        return None
+    finally:
+        sys.path.remove(ops)
+    return GEMINI_RETIRED, GEMINI_ALTERNATIVE, GEMINI_RETIREMENT_REASON
 
 
 def jobs_data():
@@ -1071,8 +1112,12 @@ def model_problems():
             detail = "%s couldn't reach its model (last at %s)." % (label, time.strftime("%H:%M", time.localtime(stamp)))
             fix = "Its quota may be used up: check your %s plan, or use another model." % init.LABELS.get(agent, model)
         elif stop == "auth_expired":
-            detail = "%s is signed out." % label
-            fix = "Run %s." % init.sign_in_command(agent or model)
+            retired = gemini_retirement() if agent == "gemini" else None
+            if retired and row.get("reason") == retired[2]:
+                detail, fix = retired[0], retired[1]
+            else:
+                detail = "%s is signed out." % label
+                fix = "Run %s." % init.sign_in_command(agent or model)
         elif stop in ("provider_limit", "rate_limit"):
             allowance = row.get("allowance")
             reset = allowance.get("resets_at") if isinstance(allowance, dict) else None
@@ -1155,6 +1200,42 @@ def land_check_findings():
         yield info("sandboxed land check", detail if ready else "not ready: " + detail)
 
 
+def restored_url_marker(service):
+    from cs_pair import RESTORED_URL
+
+    directory = director_options(service)[0] if service else state_root() / "director"
+    return directory / RESTORED_URL
+
+
+def advertised_url_warning(record):
+    """Check local listeners without sending an owner credential to any address."""
+    import sqlite3
+    from contextlib import closing
+    from cs_pair import ADVERTISED_URL_GUIDANCE, _origin, advertised_url, listen_urls
+
+    _, service = service_config(DIRECTOR)
+    if not service and not record.get("serve_director_rs"):
+        return None
+    marker = restored_url_marker(service)
+    if not marker.is_file():
+        return None
+    db = marker.parent / "director.sqlite"
+    try:
+        with closing(director_module().open_readonly(db)) as conn:
+            address = advertised_url(conn)
+        if not address or address != marker.read_text(encoding="utf-8"):
+            return None
+        advertised = _origin(address, "advertised URL")
+        served = [_origin(url, "--listen") for url in listen_urls({} if service else record, service)]
+    except (OSError, sqlite3.Error, ValueError):
+        # A new or older Director may not have organization settings yet.
+        return None
+    if advertised not in served:
+        return {"check": "Director advertised URL", "ok": False, "warn": True,
+                "detail": f"Pairing and invitation links use {advertised}. This Director listens on {', '.join(served)}.",
+                "fix": ADVERTISED_URL_GUIDANCE}
+
+
 def doctor():
     """[(check, ok, detail, fix)] for every failure seen so far."""
     out = model_problems()
@@ -1166,6 +1247,9 @@ def doctor():
             director_module().summary(connection),
             "Check the Director service and network route to " + connection["url"])
     record = read_json(CONFIG / "install.json", {}) or {}
+    warning = advertised_url_warning(record)
+    if warning:
+        out.append(warning)
     url = record.get("director") or (connection or {}).get("url")
     if url:
         mismatch = director_module().credential_mismatch(CONFIG, url)
@@ -1561,7 +1645,12 @@ def main(argv=None):
     lg.add_argument("-n", type=int, default=40)
     lg.add_argument("-f", dest="follow", action="store_true")
     for action in ("start", "stop", "restart"):
-        sub.add_parser(action).add_argument("service", choices=sorted(SERVICES))
+        service = sub.add_parser(action, allow_abbrev=False)
+        service.add_argument("service", choices=sorted(SERVICES))
+        if action == "start":
+            service.add_argument("--accept-rollback", action="store_true",
+                                 help="start an older Director database, losing later changes and "
+                                      "reactivating devices revoked since the snapshot")
     up = sub.add_parser("update", help="check or install a release; no automatic updates")
     up.add_argument("--channel", choices=("stable", "latest", "pre"), default=None)
     up.add_argument("--allow-downgrade", action="store_true", help="permit installing an older release")
@@ -1650,6 +1739,7 @@ def main(argv=None):
     director = sub.add_parser("director", help="manage the configured Director address")
     director_actions = director.add_subparsers(dest="director_action", required=True)
     director_actions.add_parser("set-url").add_argument("url", metavar="URL")
+    director_actions.add_parser("confirm-advertised-url", help="confirm the advertised URL still routes to this Director")
     director_actions.add_parser("retire-local-owner", help="remove the old host's owner credential file after a move")
     device_actions = device.add_subparsers(dest="action", required=True)
     device_actions.add_parser("list")
@@ -1678,6 +1768,8 @@ def main(argv=None):
 
             try:
                 context = argparse.Namespace(**globals())
+                if args.director_action == "confirm-advertised-url":
+                    return module.confirm_advertised_url(context)
                 if args.director_action == "retire-local-owner":
                     return module.retire_local_owner(context)
                 return module.set_url(context, args.url)

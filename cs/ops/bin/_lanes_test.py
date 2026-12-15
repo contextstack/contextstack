@@ -12,7 +12,7 @@ import _lanes as lanes
 
 class LaneCasTest(unittest.TestCase):
     def test_rejects_non_oid_git_output_before_update(self):
-        for answers in (("main",), ("a" * 40, "b" * 40, "not-an-oid")):
+        for answers in (("main",), ("a" * 40, "b" * 40, "c" * 40, "not-an-oid")):
             with self.subTest(answers=answers), patch.object(lanes, "lane_out", side_effect=answers) as out, patch.object(
                 lanes, "_lane_commit_idents", return_value=[]
             ):
@@ -29,13 +29,14 @@ class LaneCasTest(unittest.TestCase):
             with self.subTest(race=race), tempfile.TemporaryDirectory() as raw, patch.dict(
                 os.environ, env, clear=True
             ):
+                os.environ["HOME"] = raw
                 main = Path(raw) / "main"
                 main.mkdir()
                 def git(*args):
                     return subprocess.run(["git", "-C", str(main), "-c", "core.hooksPath=/dev/null", *args],
                                           env=env, capture_output=True, text=True, check=True).stdout.strip()
                 git("init", "-q", "-b", "main")
-                git("commit", "-q", "--allow-empty", "-m", "seed")
+                git("update-ref", "HEAD", git("commit-tree", git("write-tree"), "-m", "seed"))
                 before = git("rev-parse", "refs/heads/main")
                 cfg = {**lanes.DEFAULTS, "name": "test", "path": main}
                 info = lanes.ensure_lane(cfg, "safe")
@@ -82,6 +83,7 @@ class TrackedSecretLaneTest(unittest.TestCase):
             with self.subTest(name=name, allowlisted=allowlisted), tempfile.TemporaryDirectory(
                 prefix="lane-tracked-secret-"
             ) as raw, patch.dict(os.environ, env, clear=True):
+                os.environ["HOME"] = raw
                 main = Path(raw) / "main"
                 main.mkdir()
                 def git(*args):
@@ -93,7 +95,7 @@ class TrackedSecretLaneTest(unittest.TestCase):
                                       input="DECOY ONLY\n", env=env, capture_output=True,
                                       text=True, check=True).stdout.strip()
                 git("update-index", "--add", "--cacheinfo", "100644", blob, name)
-                git("commit", "-q", "-m", "decoy fixture")
+                git("update-ref", "HEAD", git("commit-tree", git("write-tree"), "-m", "decoy fixture"))
                 # A staged removal must not conceal a secret still present in HEAD.
                 git("update-index", "--force-remove", "--", name)
                 repos = Path(raw) / "repos.json"

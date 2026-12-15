@@ -25,6 +25,11 @@ never real `~/.contextstack` or `~/.config/systemd`):
 7. `cs init` activates the units with a headless service PATH. Init and
    doctor check sandbox prerequisites with a fake bwrap, report Landlock
    availability, and enforce the Linux file credential modes.
+8. On both service managers, an upgrade preserves a stop. After a manual
+   database swap, start and explicit activation refuse an older revision of
+   the same installation, including changes committed to the WAL at stop.
+   Explicit acceptance, equal or newer revisions and a different installation
+   allow startup.
 
 Runs on macOS: pure rendering plus a fake systemctl.
 `env -u CS_STATE_ROOT -u CSGATEWAY_ENDPOINT`.

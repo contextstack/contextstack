@@ -8,9 +8,9 @@ This page walks you from zero to your first chat on an Apple Silicon Mac. For ca
 - **Coding agent:** Install at least one CLI and sign in before or during setup. `cs init` looks for:
   - **Claude Code** (`claude`) — sign in with `claude`, then `/login`
   - **Codex** (`codex`) — `codex login`
-  - **Gemini** (`gemini`) — run `gemini`, then sign in
+  - **Gemini CLI** (`gemini`) — Individual accounts require Antigravity (`agy`), but Google Cloud project users can select Gemini CLI explicitly with `cs init --agent gemini`.
   - **Cursor** (`cursor-agent`) — `cursor-agent login`
-  - **OpenCode**, **Pi**, **Goose**, and **Grok** are reported too; the first job uses Claude, Codex, Gemini, Cursor, Pi, Goose, or Grok when signed in
+  - **OpenCode**, **Pi**, **Goose**, and **Grok** are reported too; the first job uses Claude, Codex, Cursor, Antigravity, Pi, Goose, or Grok when signed in
 - **Disk:** At least about **2 GB** free where `~/.contextstack` will live (the installer checks this).
 - **Tools:** `curl` and `shasum` (or `sha256sum`) on your PATH.
 
@@ -22,7 +22,7 @@ Install the latest stable release:
 curl -fsSL https://github.com/contextstack/contextstack/releases/latest/download/install.sh | sh
 ```
 
-To install a pre-release, including a 0.3.0 release candidate, use the `latest` channel:
+To install a pre-release such as a release candidate, use the `latest` channel:
 
 ```sh
 curl -fsSL https://github.com/contextstack/contextstack/releases/download/channel-latest/install.sh | sh -s -- --channel latest
@@ -41,7 +41,7 @@ If you need a coding agent, the installer prints the next step and exits success
 Run `cs init` yourself if you installed without the full pipe, or to retry after a partial run. Each stage prints its name and how long it took:
 
 1. **Disk encryption** — if FileVault is off, one warning line and how to turn it on (API keys and tokens are plain files under `~/.contextstack`; `--verbose` explains).
-2. **Agents** — lists each CLI as found, signed in, or not; in a terminal it can offer to start login for Claude, Codex, Cursor, or Gemini. Otherwise it prints `To sign in later, run: …` using each tool’s real command.
+2. **Agents** — lists each CLI as found, signed in, or not; in a terminal it can offer to start login for Claude, Codex, Cursor, Antigravity, or an explicitly selected Gemini CLI. Otherwise it prints `To sign in later, run: …` using each tool’s real command.
 3. **Services** — registers this Mac as a machine of your Director, and starts the local Director, gateway and machine services.
 4. **First job** — sends a one-line hello through the first signed-in agent the gateway can run; on success it saves that agent as your default.
 5. **Welcome** — creates a “Welcome to ContextStack” conversation and tells you to open the desktop app.
@@ -75,8 +75,20 @@ on the host in order from the new worktree before any agent or check starts. Eac
 to complete. Output is recorded in `lane-setup.log`.
 Gitignored setup files stay out of lane commits and are allowed when landing.
 
+Lane agents and checks can read Git history and edit working files. ContextStack stages and commits
+a passing writer’s changes on the host. Failed or timed-out runs leave edits in the worktree for retry.
+Resolve any staged-only work from older runs before reusing a lane.
+
+The repository’s Git directory is read-only in the sandbox. Staging, committing, switching branches,
+fetching into this repository, installing hooks, and updating submodules or Git configuration can fail.
+Builds can use private caches and create independent test repositories in the worktree or scratch directory.
+
 Adding `lane_setup` does not affect existing lanes. When recreating a lane's worktree, ContextStack
-skips setup if the branch isn't at main's current commit. Review the code before running the commands by hand.
+skips setup if the branch isn't at main's current commit. Each run note flags the skip until setup
+succeeds, you remove the lane or its setup configuration, or you clear the warning by hand.
+After reviewing the code and running the commands in the lane, delete its `setup-skipped` file to clear
+the warning: `DIR/.bare/cs-lanes/<lane>/setup-skipped` for a project made with `cs repo add --clone`, or
+`.git/cs-lanes/<lane>/setup-skipped` in an ordinary main checkout.
 
 **Setup commands run as you on the host, outside the sandbox.** The environment is cleaned and
 excludes your SSH agent and user Git configuration. Commands can still read files in your home
@@ -117,6 +129,9 @@ It prints the code, the Director address and a `contextstack://pair` link. In th
 Another device must be able to reach the address. The Director listens only on `127.0.0.1` by default; to serve other devices, give it a Tailscale address as well ([Director install](../../director/README.md#install-it-as-a-service)), or set an advertised URL in the desktop app's Settings. `cs pair NAME --url ADDRESS` names the address for one code.
 
 ### When the Director is on another machine
+
+To keep your installation and its history when changing hosts, follow
+[Move the Director to another machine](../../director/README.md#move-the-director-to-another-machine).
 
 `cs pair` asks the Director this machine is configured for. To give this command line its own credential, run `cs pair laptop-cli` on the Director host, then on this machine:
 

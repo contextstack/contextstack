@@ -15,4 +15,10 @@ the check must show:
 3. A later run uploads only new objects, and repairs a missing one.
 4. `cs backup status` reports when the newest backup was taken and what it holds.
 5. Restore refuses the live data folder, and leaves nothing behind for a damaged
-   or missing object, a foreign-key violation or a newer schema.
+   or missing object listed in the manifest, a foreign-key violation or a newer schema.
+6. A database reference absent from the manifest requires `--allow-missing-objects`
+   to restore. The recovery directory records the missing hashes. Archives without
+   a manifest restore with a note about unverified object completeness.
+7. Before swap-in, check the staged revision against the live database, including
+   changes in its WAL. Older snapshots require explicit rollback acceptance and
+   a device revocation warning. Equal or newer snapshots and fresh hosts pass.

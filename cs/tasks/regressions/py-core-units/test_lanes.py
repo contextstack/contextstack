@@ -16,6 +16,98 @@ from scratch import scratch_dir
 import _lanes as lanes
 
 
+class SetupNoteTests(unittest.TestCase):
+    def assert_run_notes(self, info, skipped):
+        import _api_run
+        import _run_record
+
+        run = _api_run.runs_dir(self.root) / info['reservation']
+        run.mkdir(parents=True)
+        row = dict(transcript=_api_run.transcript_id(run.name), note='existing diagnostic')
+        # The receipt already has the warning unless a finishing check replaced its note.
+        if info['created']:
+            lanes.add_setup_note(row, info)
+        _run_record.terminal(run, info['path'], row, run.name, 'spec', 'task', 0, 60,
+                             cli_row=True, cli_lane=info)
+        terminal = run / 'terminal.json'
+        cli = json.loads(terminal.read_text())['cli_row']
+        terminal.unlink()
+
+        (run / 'execution.lock').touch()
+        harness = dict(run_id=run.name, run_dir=str(run), transcript=row['transcript'],
+                       workspace=info['path'], stimulus_dir=str(run / 'stimulus'), harness_lane=info,
+                       trial=1, spec='spec', task='task', verdict='void', stop='cancelled', stimulus_sha='')
+        receipt = dict(version=1, run_id=run.name, row=harness, trial=1, spec_id='spec', task_ref='task',
+                       native=dict(stop='cancelled'), stimulus=dict(sha256=''), trace=dict(harness_trace={}),
+                       finish=dict(mode='harness', defer=True))
+        (run / _api_run.RECEIPT).write_text(json.dumps(receipt))
+        _api_run.finish_harness(self.root, run, receipt, foreground=True)
+        result = {}
+        with patch.dict(self.step_row.__globals__, LEDGER=run / 'ledger.jsonl', estate_id=lambda _: 'fixture'):
+            self.step_row(run, json.loads(terminal.read_text()), {'verdict': 'void'}, {}, result)
+        fields = json.loads(result['row_line'])
+        self.assertTrue(cli['note'].startswith('existing diagnostic'))
+        for record in (cli, fields):
+            note = record.get('note', '')
+            self.assertEqual(note.count('Skipped lane_setup'), int(skipped))
+            if skipped:
+                self.assertIn('different commits', note)
+                self.assertIn('manually', note)
+
+    def test_skipped_setup_notes_on_creation_reuse_and_clear(self):
+        with scratch_dir() as tmp, patch.dict(os.environ, hermetic_env(), clear=True):
+            self.root = Path(tmp).resolve()
+            self.step_row = runpy.run_path(str(HERE.parents[2] / 'ops/bin/finalize-run'))['step_row']
+            main, ws = self.root / 'main', self.root / 'safe'
+            cfg = dict(lanes.DEFAULTS, name='repo', path=main, lane_setup=[['setup']])
+            marker = main / '.git/cs-lanes/safe/setup-skipped'
+
+            def git_output(repo, command, *args):
+                if command == 'worktree':
+                    ws.mkdir()
+                return 'base'
+
+            with patch.object(lanes, 'git_common_dir', return_value=main / '.git'), \
+                 patch.object(lanes, 'refuse_tracked_secrets'), patch.object(lanes, 'clone_lane_dependencies'), \
+                 patch.object(lanes, 'out', side_effect=git_output), patch.object(lanes, 'workspace_out', side_effect=git_output), \
+                 patch.object(lanes, 'git', return_value=Mock(returncode=0)), \
+                 patch.object(lanes, 'worktrees') as trees, patch.object(lanes, 'lane_out') as tip, \
+                 patch.object(lanes, 'run_lane_setup') as setup, patch('sys.stderr'):
+                for clear in ('manual', 'disabled', 'removed', 'success'):
+                    with self.subTest(clear=clear):
+                        cfg['lane_setup'] = [['setup']]
+                        trees.return_value = {}
+                        tip.return_value = 'other'
+                        first = lanes.ensure_lane(cfg, 'safe', setup_log=self.root / 'log')
+                        self.assertTrue(marker.is_file())
+                        self.assert_run_notes(first, True)
+                        trees.return_value = {str(ws): 'refs/heads/lane/safe'}
+                        self.assert_run_notes(lanes.ensure_lane(cfg, 'safe'), True)
+                        setup.assert_not_called()
+                        if clear == 'manual':
+                            marker.unlink()
+                        elif clear == 'disabled':
+                            del cfg['lane_setup']
+                        elif clear == 'removed':
+                            with self.assertRaises(lanes.LaneError):
+                                lanes._remove_landed_worktree(cfg, 'safe', ws, 'replaced')
+                            self.assertTrue(marker.exists(), 'a failed cleanup keeps the warning')
+                            registered = trees.return_value
+                            trees.side_effect = [registered, {}]
+                            lanes._remove_landed_worktree(cfg, 'safe', ws, lanes.worktree_identity(ws))
+                            trees.side_effect = None
+                            self.assertFalse(marker.exists())
+                            ws.mkdir()
+                        else:
+                            ws.rmdir()
+                            trees.return_value = {}
+                            tip.return_value = 'base'
+                        self.assert_run_notes(lanes.ensure_lane(cfg, 'safe'), False)
+                        self.assertFalse(marker.exists())
+                        ws.rmdir()
+                setup.assert_called_once()
+
+
 class LanesTests(unittest.TestCase):
     def setUp(self):
         self.temp = scratch_dir(prefix='lanes-units-')
@@ -33,7 +125,9 @@ class LanesTests(unittest.TestCase):
         self.g('config', 'user.name', 'Repo Owner')
         self.g('config', 'user.email', 'owner@example.test')
         (self.main / 'file').write_text('seed\n')
-        self.commit(self.main, 'seed')
+        self.g('add', 'file')
+        seed = self.g('commit-tree', self.g('write-tree'), '-m', 'seed')
+        self.g('update-ref', 'HEAD', seed)
         self.cfg = {**lanes.DEFAULTS, 'name': 'repo', 'path': self.main, 'land_check': 'host'}
         self.configure()
 
@@ -302,14 +396,12 @@ class LanesTests(unittest.TestCase):
         (run_dir / '.dispatch-job').write_text('job-1')
         self.assertEqual(lanes.lane_finish_exit(run_dir, lane), ('cancelled', 'director_cancel'))
 
-    def test_empty_commit_leaves_lane_tree_unchanged(self):
+    def test_reused_lane_without_new_changes_is_not_harvested(self):
         from _machine_finish import Check, task
 
-        base = self.g('rev-parse', 'HEAD')
-        lane = lanes.ensure_lane(self.cfg, 'empty')
-        ws = Path(lane['path'])
-        self.g('commit', '--allow-empty', '-m', 'empty', cwd=ws)
-        self.assertNotEqual(self.g('rev-parse', 'HEAD', cwd=ws), base)
+        ws = self.lane()
+        lane = lanes.ensure_lane(self.cfg, 'safe')
+        base = self.g('rev-parse', 'HEAD', cwd=ws)
         row = {"base_sha": base}
         def emit(verdict, stop):
             self.assertEqual(verdict, "fail")
@@ -318,8 +410,39 @@ class LanesTests(unittest.TestCase):
         with patch("_machine_finish.publish"), self.assertRaisesRegex(RuntimeError, "no_changes"):
             task(self.root, ws, row, lambda: Check(0, "", ""),
                  emit, None, None, "done", lane, False, None, [], "task", lambda: None,
-                 writes=True, writer_reply="I left an empty commit.")
-        self.assertEqual(row["reason"], "agent's last message: I left an empty commit.")
+                 writes=True, writer_reply="No edits needed.")
+        self.assertEqual(row["reason"], "agent's last message: No edits needed.")
+
+    def test_harness_commit_refusal_records_harvest_failure_once(self):
+        lane = lanes.ensure_lane(self.cfg, 'harness')
+        ws = Path(lane['path'])
+        head = self.g('rev-parse', 'HEAD', cwd=ws)
+        (ws / 'file').write_text('candidate')
+        run = self.root / 'run'
+        (run / 'evidence').mkdir(parents=True)
+        (run / 'evidence/manifest.json').write_text('{"capture_state":"incomplete"}')
+        tree = lanes.lane_worktree_tree(lane['main'], lane['lane'], ws)
+        (run / 'check.json').write_text(json.dumps(dict(verdict='pass', exit_code=0, candidate_tree=tree)))
+        terminal = run / 'terminal.json'
+        terminal.write_text(json.dumps(dict(harness_lane=lane, task='task', transcript='run/transcript.md',
+                                            stop='done', verdict='pass', turns=1, tool_calls=0, cost_usd=None)))
+        ledger = self.root / 'ledger.jsonl'
+        finalize = runpy.run_path(str(HERE.parents[2] / 'ops/bin/finalize-run'))['finalize']
+        with patch.dict(finalize.__globals__, LEDGER=ledger, estate_id=lambda _: 'fixture',
+                        outbox_dir=lambda: self.root / 'outbox', report_cells=lambda: []), \
+             patch.object(lanes, 'commit_lane', wraps=lanes.commit_lane) as commit:
+            for attempt in range(2):
+                result = finalize(run, json.loads(terminal.read_text()))
+                self.assertEqual((result['verdict'], result['stop']), ('fail', 'harvest'))
+                self.assertEqual(result['row_appended'], attempt == 0)
+            commit.assert_called_once()
+        row = json.loads(ledger.read_text())
+        self.assertEqual(row['note'], 'no complete lane candidate to commit')
+        self.assertEqual(json.loads((run / 'check.json').read_text())['verdict'], 'pass')
+        for record in (row, json.loads(terminal.read_text()), json.loads((run / 'finalized.json').read_text())):
+            self.assertEqual((record['verdict'], record['stop']), ('fail', 'harvest'))
+        self.assertEqual(self.g('rev-parse', 'HEAD', cwd=ws), head)
+        self.assertEqual((ws / 'file').read_text(), 'candidate')
 
     def test_harness_no_change_records_failed_stop_and_last_reply(self):
         lane = lanes.ensure_lane(self.cfg, 'harness')
@@ -421,6 +544,364 @@ class LanesTests(unittest.TestCase):
         with self.assertRaisesRegex(lanes.LaneError, 'detached HEAD'):
             lanes.ensure_lane(self.cfg, 'safe')
 
+    def test_lane_host_harvest_matches_private_evidence_after_retry(self):
+        from _machine_finish import Check, task
+        from _read_only_lane import snapshot, changes
+        from _executor import allowlist_env
+
+        ws = self.lane()
+        (ws / 'remove').touch()
+        (ws / 'script').write_text('echo hello\n')
+        parent = lanes.commit_lane(ws, 'existing changes', main=self.main, lane='safe')
+        lane = lanes.ensure_lane(self.cfg, 'safe')
+        self.assertEqual(lane['base'], parent)
+        before = snapshot(ws, lane)
+        env = allowlist_env([], self.root, ws)
+        self.assertEqual(env['GIT_OPTIONAL_LOCKS'], '0')
+        for args in (['status'], ['diff'], ['log'], ['show'], ['blame', 'file']):
+            subprocess.run(['git', *args], env=env, cwd=ws, check=True, capture_output=True)
+        self.assertFalse(changes(ws, lane, before))
+        (ws / 'file').write_text('edited')
+        (ws / 'new').write_text('new')
+        (ws / 'remove').unlink()
+        (ws / 'script').chmod(0o755)
+        (ws / 'link').symlink_to('file')
+        capture = runpy.run_path(str(HERE.parents[2] / 'ops/bin/publish-evidence'))['candidate_diff']
+        index = lanes.expected_lane_gitdir(self.main, 'safe') / 'index'
+        original = index.read_bytes()
+        diff, files, ok, note, tree = capture(ws, dict(kind='git', commit=parent), lane_git=lane)
+        self.assertTrue(ok, note)
+        self.assertEqual(index.read_bytes(), original)
+        self.assertEqual({f['path'] for f in files}, {'file', 'new', 'remove', 'script', 'link'})
+        evidence = dict(capture_state='complete', candidate_tree=tree)
+        (self.root / 'evidence').mkdir()
+        (self.root / 'evidence/manifest.json').write_text(json.dumps(evidence))
+
+        def emit(verdict, stop, **extra):
+            raise RuntimeError(verdict + ' ' + stop)
+
+        for stop, code, result in [('done', 1, 'fail check'), ('timeout', 0, 'fail timeout'),
+                                   ('done', 0, 'pass done')]:
+            self.assertEqual(self.g('rev-parse', 'HEAD', cwd=ws), parent)
+            self.assertEqual(index.read_bytes(), original)
+            lane = lanes.ensure_lane(self.cfg, 'safe')
+            self.assertTrue(lane['dirty_at_start'])
+            with patch('_machine_finish.publish', return_value=evidence), self.assertRaisesRegex(RuntimeError, result):
+                task(self.root, ws, dict(base_sha=parent, lane={}), lambda: Check(code, '', '', candidate_tree=tree),
+                     emit, None, None, stop, lane, False, None, [], 'task', lambda: None, writes=True)
+        self.assertEqual(self.g('rev-parse', 'HEAD^', cwd=ws), parent)
+        self.assertEqual(self.g('rev-parse', 'HEAD^{tree}', cwd=ws), tree)
+        self.assertEqual(self.g('status', '--porcelain', cwd=ws), '')
+        self.assertEqual(self.g('show', 'HEAD:file', cwd=ws), 'edited')
+        self.assertEqual(self.g('show', 'HEAD:new', cwd=ws), 'new')
+        self.assertNotIn('remove', self.g('ls-tree', 'HEAD', cwd=ws))
+        self.assertTrue(self.g('ls-tree', 'HEAD', 'script', cwd=ws).startswith('100755'))
+        self.assertTrue(self.g('ls-tree', 'HEAD', 'link', cwd=ws).startswith('120000'))
+        self.assertEqual(self.g('show', 'HEAD:link', cwd=ws), 'file')
+
+    def candidate_diff(self, lane):
+        capture = runpy.run_path(str(HERE.parents[2] / 'ops/bin/publish-evidence'))['candidate_diff']
+        return capture(Path(lane['path']), dict(kind='git', commit=lane['base']), lane)
+
+    def capture_lane(self, lane):
+        _, files, ok, note, tree = self.candidate_diff(lane)
+        self.assertTrue(ok, note)
+        (self.root / 'evidence').mkdir()
+        (self.root / 'evidence/manifest.json').write_text(json.dumps(dict(capture_state='complete', candidate_tree=tree)))
+        return tree, {f['path'] for f in files}
+
+    def test_proposed_and_global_filters(self):
+        ws = Path(lanes.ensure_lane(self.cfg, 'safe')['path'])
+        for driver in ('git-crypt', 'lfs'):
+            self.g('config', f'filter.{driver}.clean', 'touch ran-filter; cat')
+        asset = ws / 'asset'
+        asset.write_text('PLAINTEXT-KEY')
+        blob = self.g('hash-object', '--no-filters', str(asset))
+        attrs = ws / '.gitattributes'
+        attrs.write_text('asset filter=git-crypt\n')
+        with self.assertRaisesRegex(lanes.LaneError, 'asset.*git-crypt'):
+            lanes.stage_lane(self.main, 'safe', ws)
+        attrs.unlink()
+        (self.root / 'owner-attrs').write_text('asset filter=lfs\n')
+        (self.root / '.gitconfig').write_text('[core]\nattributesFile = ~/owner-attrs\n')
+        with self.assertRaisesRegex(lanes.LaneError, 'asset.*lfs'):
+            lanes.stage_lane(self.main, 'safe', ws)
+        self.assertFalse((ws / 'ran-filter').exists())
+        self.assertNotEqual(lanes.git(self.main, 'cat-file', '-e', blob).returncode, 0)
+
+    def test_changed_attributes_checked_during_manual_staging(self):
+        (self.main / '.gitattributes').write_text('file -filter\n')
+        self.g('add', '.gitattributes')
+        self.g('update-ref', 'HEAD', self.g('commit-tree', self.g('write-tree'), '-m', 'attributes'))
+        ws = Path(lanes.ensure_lane(self.cfg, 'safe')['path'])
+        self.g('config', 'filter.lfs.clean', 'touch ran-filter; cat')
+        (ws / '.gitattributes').write_text('file filter=lfs\n')
+        (ws / 'file').write_text('decoded')
+        landing = lanes._LAND_GIT.set(lanes.LandGit(self.cfg))
+        try:
+            with self.assertRaisesRegex(lanes.LaneError, 'file.*lfs'):
+                lanes.stage_lane(self.main, 'safe', ws, tracked_only=True)
+        finally:
+            lanes._LAND_GIT.reset(landing)
+        self.assertFalse((ws / 'ran-filter').exists())
+
+    def test_manual_tracked_backup(self):
+        ws = Path(lanes.ensure_lane(self.cfg, 'safe')['path'])
+        (ws / 'file').write_text('owner staged')
+        self.g('add', 'file', cwd=ws)
+        staged = self.g('write-tree', cwd=ws)
+        (ws / 'file').write_text('later edit')
+        oid = lanes.commit_tracked_lane_changes(ws, 'manual', main=self.main, lane='safe')
+        self.assertEqual(self.g('show', oid + ':file'), 'later edit')
+        self.assertEqual(self.g('show', f'refs/cs-staged/safe/{staged}:file'), 'owner staged')
+
+    def test_red_gate_refuses_to_overwrite_an_edit_to_a_merged_path(self):
+        self.lane()
+        self.configure(gate='echo owner > file; exit 1')
+        code, result = lanes.land('repo', 'safe')
+        self.assertEqual((code, result['status']), (2, 'refused'))
+        self.assertIn('git reset --merge', result['reason'])
+        self.assertEqual((self.main / 'file').read_text(), 'owner\n')
+
+    def test_red_gate_keeps_owner_edit(self):
+        ws = Path(lanes.ensure_lane(self.cfg, 'safe')['path'])
+        (ws / 'added').write_text('lane')
+        lanes.commit_lane(ws, 'add', main=self.main, lane='safe')
+        self.configure(gate='echo owner > file; exit 1')
+        code, result = lanes.land('repo', 'safe')
+        self.assertEqual((code, result['status']), (1, 'red'))
+        self.assertEqual((self.main / 'file').read_text(), 'owner\n')
+        self.assertFalse((self.main / 'added').exists())
+        self.assertFalse(result['main_unchanged'])
+        self.assertEqual(self.g('diff', '--cached', '--name-only'), '')
+
+    def test_red_gate_refuses_to_reset_owner_staging(self):
+        self.lane()
+        self.configure(gate='echo staged > file && git add file && echo later > file; exit 1')
+        code, result = lanes.land('repo', 'safe')
+        self.assertEqual((code, result['status']), (2, 'refused'))
+        self.assertIn('git diff --cached', result['reason'])
+        self.assertEqual(self.g('show', ':file'), 'staged')
+        self.assertEqual((self.main / 'file').read_text(), 'later\n')
+
+    def test_lane_filter_requires_a_driver_in_owner_config(self):
+        (self.main / '.gitattributes').write_text('file filter=other.name\n')
+        self.g('add', '.')
+        self.g('update-ref', 'HEAD', self.g('commit-tree', self.g('write-tree'), '-m', 'attributes'))
+        lane = lanes.ensure_lane(self.cfg, 'safe')
+        ws = Path(lane['path'])
+        self.g('config', 'extensions.worktreeConfig', 'true')
+        self.g('config', '--worktree', 'filter.other.name.clean', 'touch ran-filter; cat', cwd=ws)
+        self.g('config', 'filter.other.name.required', 'false')
+        (ws / 'file').write_text('edit')
+        # No driver in the owner's config: Git would not filter the owner's own commit either.
+        self.assertEqual(self.capture_lane(lane)[1], {'file'})
+        self.assertFalse((ws / 'ran-filter').exists())
+        (self.root / '.gitconfig').write_text('[filter "other.name"]\nprocess = false\n')
+        with self.assertRaisesRegex(lanes.LaneError, 'file.*other.name'):
+            lanes.lane_worktree_tree(self.main, 'safe', ws)
+        # A driver the owner defines through an include counts too.
+        (self.root / 'filters.inc').write_text('[filter "other.name"]\nprocess = false\n')
+        (self.root / '.gitconfig').write_text('[include]\npath = filters.inc\n')
+        with self.assertRaisesRegex(lanes.LaneError, 'file.*other.name'):
+            lanes.lane_worktree_tree(self.main, 'safe', ws)
+        # Even a pre-existing staged removal cannot hide the committed rule.
+        (ws / '.gitattributes').unlink()
+        self.g('add', '.gitattributes', cwd=ws)
+        with self.assertRaisesRegex(lanes.LaneError, 'file.*other.name'):
+            lanes.lane_worktree_tree(self.main, 'safe', ws)
+
+    def test_filtered_lane_preserves_blob_and_refuses_plaintext(self):
+        from _machine_finish import lane_unchanged
+
+        (self.main / '.gitattributes').write_text('asset filter=fake\n')
+        (self.main / 'asset').write_text('pointer\n')
+        self.g('add', '.')
+        self.g('update-ref', 'HEAD', self.g('commit-tree', self.g('write-tree'), '-m', 'filtered'))
+        # Only the fixture checkout smudges the pointer. Trap any subsequent driver execution.
+        self.g('config', 'filter.fake.smudge', 'sed s/pointer/decoded/')
+        ws = self.root / 'safe'
+        self.g('worktree', 'add', '-qb', 'lane/safe', str(ws))
+        self.assertEqual((ws / 'asset').read_text(), 'decoded\n')
+        # Model a settled checkout even on Git builds with second-resolution racy checks.
+        index = lanes.expected_lane_gitdir(self.main, 'safe') / 'index'
+        stamp = index.stat().st_mtime + 2
+        os.utime(index, (stamp, stamp))
+        for field in ('clean', 'smudge'):
+            self.g('config', 'filter.fake.' + field, 'touch ran-filter; cat')
+        lane = lanes.ensure_lane(self.cfg, 'safe')
+        self.assertTrue(lane_unchanged(ws, lane, lane['base']))
+        (ws / 'file').write_text('edit')
+        # Force the rewritten evidence index to be racily clean for the untouched asset.
+        lane_git = lanes.lane_git
+
+        def racy_add(main, name, path, *args, **kwargs):
+            result = lane_git(main, name, path, *args, **kwargs)
+            if args == lanes.LANE_ADD and not result.returncode:
+                mtime = (ws / 'asset').stat().st_mtime_ns
+                os.utime(kwargs['index'], ns=(mtime, mtime))
+            return result
+
+        with patch.object(lanes, 'lane_git', racy_add):
+            tree, paths = self.capture_lane(lane)
+        self.assertEqual(paths, {'file'})
+        # Catch a pre-add index rewrite even when the clock crosses a second boundary.
+        cutoff = index.stat().st_mtime_ns
+        stage = lanes.stage_lane
+
+        def check_index(*args, **kwargs):
+            self.assertEqual(index.stat().st_mtime_ns, cutoff)
+            return stage(*args, **kwargs)
+
+        with patch.object(lanes, 'stage_lane', check_index):
+            oid = lanes.commit_lane(ws, 'edit', main=self.main, lane='safe', run_dir=self.root)
+        self.assertEqual(self.g('rev-parse', oid + '^{tree}'), tree)
+        self.assertEqual(self.g('show', oid + ':asset'), 'pointer')
+        (ws / 'asset').write_text('private data')
+        with self.assertRaisesRegex(lanes.LaneError, 'filter.*asset|asset.*filter'):
+            lanes.commit_lane(ws, 'unsafe', main=self.main, lane='safe')
+        self.assertFalse((ws / 'ran-filter').exists())
+        fresh = Path(lanes.ensure_lane(self.cfg, 'fresh')['path'])
+        self.assertFalse((fresh / 'ran-filter').exists())
+        self.assertFalse((self.main / 'ran-filter').exists())
+
+    def test_reuse_clears_legacy_index_flags(self):
+        for flag in ('assume-unchanged', 'skip-worktree'):
+            with self.subTest(flag=flag):
+                ws = Path(lanes.ensure_lane(self.cfg, flag)['path'])
+                self.g('update-index', '--' + flag, 'file', cwd=ws)
+                (ws / 'file').write_text(flag)
+                self.assertTrue(lanes.ensure_lane(self.cfg, flag)['dirty_at_start'])
+                self.assertEqual(self.g('ls-files', '-v', cwd=ws), 'H file')
+
+    def sparse_lane(self):
+        (self.main / 'outside').mkdir()
+        (self.main / 'outside/file').touch()
+        self.g('add', '.')
+        self.g('update-ref', 'HEAD', self.g('commit-tree', self.g('write-tree'), '-m', 'sparse'))
+        lane = lanes.ensure_lane(self.cfg, 'safe')
+        ws = Path(lane['path'])
+        self.g('sparse-checkout', 'set', '--cone', 'inside', cwd=ws)
+        return lane, ws
+
+    def test_sparse_lane_refuses_unstaged_edits(self):
+        lane, ws = self.sparse_lane()
+        (ws / 'outside').mkdir()
+        (ws / 'outside/file').write_text('hidden')
+        _, _, ok, note, tree = self.candidate_diff(lane)
+        self.assertFalse(ok)
+        self.assertFalse(tree)
+        self.assertIn('outside/file', note)
+        with self.assertRaisesRegex(lanes.LaneError, 'outside/file'):
+            lanes.commit_lane(ws, 'edit', main=self.main, lane='safe')
+        self.assertEqual(self.g('rev-parse', 'HEAD', cwd=ws), lane['base'])
+
+    def test_sparse_lane_keeps_skip_worktree(self):
+        lane, ws = self.sparse_lane()
+        self.g('update-index', '--assume-unchanged', 'file', cwd=ws)
+        (ws / 'file').write_text('edit')
+        lane = lanes.ensure_lane(self.cfg, 'safe')
+        tree, paths = self.capture_lane(lane)
+        self.assertEqual(paths, {'file'})
+        oid = lanes.commit_lane(ws, 'edit', main=self.main, lane='safe', run_dir=self.root)
+        self.assertEqual(self.g('rev-parse', oid + '^{tree}'), tree)
+        self.assertEqual(self.g('ls-files', '-t', 'outside/file', cwd=ws), 'S outside/file')
+        self.assertEqual(self.g('status', '--porcelain', cwd=ws), '')
+
+    def test_lane_harvest_refuses_evidence_from_a_different_tree(self):
+        lane = lanes.ensure_lane(self.cfg, 'safe')
+        ws = Path(lane['path'])
+        checked = lanes.lane_worktree_tree(self.main, 'safe', ws)
+        (ws / 'file').write_text('different candidate')
+        self.capture_lane(lane)
+        with self.assertRaisesRegex(lanes.LaneError, 'differs from checked tree'):
+            lanes.commit_lane(ws, 'refused', main=self.main, lane='safe', run_dir=self.root, checked_tree=checked)
+        self.assertEqual(self.g('rev-parse', 'HEAD', cwd=ws), lane['base'])
+
+    def test_lane_harvest_detects_same_size_edit_with_restored_mtime(self):
+        lane = lanes.ensure_lane(self.cfg, 'safe')
+        ws = Path(lane['path'])
+        self.g('config', 'core.trustctime', 'false')
+        self.g('config', 'core.checkStat', 'minimal')
+        stamp = (ws / 'file').stat().st_mtime_ns
+        (ws / 'new').touch()
+        self.capture_lane(lane)
+        (ws / 'file').write_text('edit\n')
+        os.utime(ws / 'file', ns=(stamp, stamp))
+        with self.assertRaisesRegex(lanes.LaneError, 'differs from published evidence'):
+            lanes.commit_lane(ws, 'refused', main=self.main, lane='safe', run_dir=self.root)
+        self.assertEqual(self.g('rev-parse', 'HEAD', cwd=ws), lane['base'])
+
+    def test_lane_harvest_handles_legacy_staging(self):
+        lane = lanes.ensure_lane(self.cfg, 'safe')
+        ws = Path(lane['path'])
+        (ws / 'file').write_text('staged')
+        self.g('add', 'file', cwd=ws)
+        staged = self.g('write-tree', cwd=ws)
+        (ws / 'file').write_text('unstaged')
+        candidate, _ = self.capture_lane(lane)
+        oid = lanes.commit_lane(ws, 'edit', main=self.main, lane='safe', run_dir=self.root)
+        self.assertEqual(self.g('show', candidate + ':file'), 'unstaged')
+        self.assertEqual(self.g('show', oid + ':file'), 'unstaged')
+        # No branch retains the owner's staged version.
+        blob = self.g('rev-parse', staged + ':file')
+        self.assertNotIn(blob, self.g('rev-list', '--objects', '--branches'))
+        self.assertEqual(self.g('show', f'refs/cs-staged/safe/{staged}:file'), 'staged')
+
+    def test_refuse_lane_inside_bare_common_directory(self):
+        bare = self.root / 'proj.git'
+        self.g('clone', '-q', '--bare', str(self.main), str(bare))
+        main = bare / 'main'
+        self.g('worktree', 'add', '-q', str(main), 'main', cwd=bare)
+        with self.assertRaisesRegex(lanes.LaneError, 'outside the Git common directory'):
+            lanes.ensure_lane(dict(self.cfg, path=main), 'safe')
+        self.assertFalse((bare / 'safe').exists())
+
+    def legacy_lane_receipt(self):
+        import _machine_finish as finish
+        from _estate_io import native_caller
+
+        lane = lanes.ensure_lane(self.cfg, 'safe')
+        ws = Path(lane['path'])
+        run = self.root / 'run'
+        (run / 'stimulus').mkdir(parents=True)
+        (run / 'stimulus/check').touch()
+        caller, reads = native_caller({}, self.root, run, ws, run / 'tmp', lane)
+        legacy = dict(caller, lane=dict(caller['lane'], own_git_dir='old', ref_paths=['old'], other_worktrees=[]))
+        row = dict(trial=1, stimulus_sha='sha', transcript=finish.transcript_id(run.name), base_sha=lane['base'])
+        receipt = finish.execution_receipt(run, ws, row, 'spec', 'task', 'name', 0, 60, 'gate', 'done',
+            None, {}, Mock(terminal_fields=lambda: {}), lane, False, [], self.root / 'policy/sandbox.json',
+            legacy, reads, None, [], 0, {})
+        return run, ws, receipt, caller, legacy
+
+    def test_finish_records_switched_lane_branch(self):
+        import _machine_finish as finish
+
+        run, ws, receipt, _, _ = self.legacy_lane_receipt()
+        self.g('switch', '-c', 'other', cwd=ws)
+        with patch.object(finish, 'runs_dir', return_value=self.root), patch.object(finish, 'verify_frozen_stimulus'), \
+                patch.object(finish, 'result'):
+            finish.finish_receipt(self.root, run, receipt)
+        row = json.loads((run / 'terminal.json').read_text())['cli_row']
+        self.assertEqual(row['verdict'], 'void')
+        self.assertIn('refs/heads/lane/safe', row['note'])
+
+    def test_finish_rebuilds_legacy_lane_grant(self):
+        import _machine_finish as finish
+
+        run, _, receipt, caller, legacy = self.legacy_lane_receipt()
+
+        def gate(*args):
+            args[-1]([], 60, grader=None)
+            return dict(verdict='pass', steps=[])
+
+        with patch.object(finish, 'runs_dir', return_value=self.root), patch.object(finish, 'verify_frozen_stimulus'), \
+                patch.object(finish, 'gate_check', gate), patch.object(finish, 'sandboxed_check') as check, \
+                patch.object(finish, 'emit'):
+            finish.finish_receipt(self.root, run, receipt)
+        self.assertEqual(check.call_args.args[6], caller)
+        self.assertEqual(receipt['sandbox']['caller'], legacy)
+
     def test_commit_lane_pins_noop_excluded_lab_files_message_and_fallback_identity(self):
         ws = Path(lanes.ensure_lane(self.cfg, 'safe')['path'])
         self.assertIsNone(lanes.commit_lane(ws, 'noop', main=self.main, lane='safe'))
@@ -460,6 +941,8 @@ class LanesTests(unittest.TestCase):
         for name, fail in (('clean-leftovers', False), ('failed-cleanup', True)):
             with self.subTest(fail=fail):
                 ws = self.lane(name=name, content=name + '\n')
+                marker = lanes.lane_admin(self.main, name) / 'setup-skipped'
+                marker.touch()
                 for cache in names:
                     (ws / cache).mkdir()
                     (ws / cache / 'cache').write_text('build output')
@@ -487,6 +970,7 @@ class LanesTests(unittest.TestCase):
                     else:
                         code, result = lanes.land('repo', name)
                 self.assertEqual((code, result['status']), (0, 'landed'), result)
+                self.assertFalse(marker.exists())
                 self.assertEqual((self.main / 'file').read_text(), name + '\n')
                 self.assertNotIn(str(ws), lanes.worktrees(self.main))
                 self.assertEqual(sentinel.read_text(), 'owner data')
@@ -607,42 +1091,45 @@ class LanesTests(unittest.TestCase):
                     lanes.lane_out(self.main, 'safe', ws, 'status')
             finally:
                 path.write_bytes(original)
+        for path in (ws / '.git', admin / 'index', admin / 'commondir', admin / 'gitdir'):
+            saved = path.with_suffix('.saved')
+            path.rename(saved)
+            path.symlink_to(saved)
+            with self.subTest(symlink=path), self.assertRaises(lanes.LaneError):
+                lanes.lane_out(self.main, 'safe', ws, 'status')
+            path.unlink()
+            saved.rename(path)
         self.assertEqual(len(lanes.sandbox_read_roots(self.main, 'safe', ws)), 3)
         from _estate_io import native_caller
         from sandbox_profile import render_profile
         caller, roots = native_caller({}, self.root, self.root / 'run', ws, self.root / 'tmp', dict(main=self.main, lane='safe'))
+        self.assertEqual(caller["lane"]["common_git_dir"], str(self.main / ".git"))
+        if sys.platform != "darwin":
+            return
         rules = render_profile(self.root, ws, self.root / 'tmp', caller=caller, read_roots=roots)
-        self.assertIn('config.worktree', rules)
-        self.assertIn('deny file-write*', rules)
+        common = json.dumps(str(self.main / '.git'))
+        self.assertEqual(rules.splitlines()[-1], f'(deny file-write* file-link (subpath {common}))')
 
-    def test_packed_lane_prepares_only_parent_directories_before_agent_and_host_commits(self):
+    def test_packed_lane_needs_no_writable_loose_ref_for_launch(self):
         from _estate_io import native_caller
-        for entry in ('agent', 'host'):
-            with self.subTest(entry=entry):
-                ws = self.lane()
-                tip = self.g('rev-parse', 'HEAD', cwd=ws)
-                self.g('pack-refs', '--all')
-                common = lanes.git_common_dir(self.main)
-                packed = (common / 'packed-refs').read_bytes()
-                ref = common / 'refs/heads/lane/safe'
-                if ref.parent.exists():
-                    ref.parent.rmdir()
-                log = common / 'logs/refs/heads/lane/safe'
-                log.unlink()
-                log.parent.rmdir()
-                if entry == 'agent':
-                    native_caller({}, self.root, self.root / 'run', ws, self.root / 'tmp',
-                                  dict(main=self.main, lane='safe'))
-                else:
-                    lanes.lane_out(self.main, 'safe', ws, 'status', '--porcelain')
-                self.assertTrue(ref.parent.is_dir())
-                self.assertTrue(log.parent.is_dir())
-                self.assertFalse(ref.exists())
-                self.assertEqual(self.g('rev-parse', 'HEAD', cwd=ws), tip)
-                self.g('commit', '--allow-empty', '-qm', 'after packing', cwd=ws)
-                self.assertTrue(ref.is_file())
-                self.assertTrue(log.is_file())
-                self.assertEqual((common / 'packed-refs').read_bytes(), packed)
+        ws = self.lane()
+        self.g('pack-refs', '--all')
+        common = lanes.git_common_dir(self.main)
+        packed = (common / 'packed-refs').read_bytes()
+        ref = common / 'refs/heads/lane/safe'
+        if ref.parent.exists():
+            ref.parent.rmdir()
+        log = common / 'logs/refs/heads/lane/safe'
+        log.unlink()
+        log.parent.rmdir()
+        native_caller({}, self.root, self.root / 'run', ws, self.root / 'tmp', dict(main=self.main, lane='safe'))
+        self.assertFalse(ref.parent.exists())
+        self.assertFalse(log.parent.exists())
+        (ws / 'file').write_text('new')
+        lanes.commit_lane(ws, 'after packing', main=self.main, lane='safe')
+        self.assertTrue(ref.is_file())
+        self.assertTrue(log.is_file())
+        self.assertEqual((common / 'packed-refs').read_bytes(), packed)
 
     def test_packed_nested_ref_prepares_all_ref_and_reflog_parents(self):
         ws = self.root / 'nested'
@@ -666,6 +1153,7 @@ class LanesTests(unittest.TestCase):
         ws = self.lane()
         (ws / 'staged').write_text('stage')
         self.g('add', 'staged', cwd=ws)
+        staged = self.g('write-tree', cwd=ws)
         (ws / 'file').write_text('unstaged')
         (ws / 'new').write_text('untracked')
         for ctx in (None, {'main': self.main, 'lane': 'safe'}):
@@ -850,6 +1338,7 @@ class LanesTests(unittest.TestCase):
             self.assertEqual(json.loads(env["CS_HARNESS_LANE"])["path"], str(workspace))
             grants = json.loads(env["CS_HARNESS_SANDBOX"])
             self.assertEqual(grants["path"], str(gitdir))
+            self.assertIn(str(self.main / ".git"), grants["deny_write"])
             self.assertIn(str(self.main / ".git/objects"), grants["read_roots"])
             toolchain = json.loads(env["CS_HARNESS_TOOLCHAIN_ENV"])
             self.assertEqual(env["PATH"], toolchain["PATH"])

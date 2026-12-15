@@ -81,42 +81,19 @@
       "lane": {
         "common_git_dir": "/typed home+[test]/repo \"git\"",
         "own_worktree": "/typed home+[test]/own",
-        "own_git_dir": "/typed home+[test]/repo \"git\"/worktrees/own",
         "other_worktrees": [
           "/typed home+[test]/z",
           "/typed home+[test]/own",
           "/typed home+[test]/a"
-        ],
-        "ref_paths": [
-          "/typed home+[test]/repo \"git\"/refs/heads/lane/own",
-          "/typed home+[test]/repo \"git\"/logs/refs/heads/lane/own"
         ]
       }
     },
     "expected": [
-      "(deny file-write* (subpath \"/typed home+[test]/repo \\\"git\\\"\"))",
       "(deny file-write* (subpath \"/typed home+[test]/a\"))",
       "(deny file-write* (subpath \"/typed home+[test]/z\"))",
       "(allow file-write* (subpath \"/typed home+[test]/own\"))",
-      "(allow file-write* (subpath \"/typed home+[test]/repo \\\"git\\\"/worktrees/own\"))",
-      "(allow file-write* (subpath \"/typed home+[test]/repo \\\"git\\\"/objects\"))",
-      "(allow file-write* (literal \"/typed home+[test]/repo \\\"git\\\"/refs/heads/lane/own\"))",
-      "(allow file-write* (literal \"/typed home+[test]/repo \\\"git\\\"/refs/heads/lane/own.lock\"))",
-      "(allow file-write* (literal \"/typed home+[test]/repo \\\"git\\\"/logs/refs/heads/lane/own\"))",
-      "(allow file-write* (literal \"/typed home+[test]/repo \\\"git\\\"/logs/refs/heads/lane/own.lock\"))",
       "(allow file-read* (subpath \"/typed home+[test]/own\"))",
-      "(allow file-read* (subpath \"/typed home+[test]/repo \\\"git\\\"/worktrees/own\"))",
-      "(allow file-read* (subpath \"/typed home+[test]/repo \\\"git\\\"\"))",
-      "(deny file-write* (literal \"/typed home+[test]/repo \\\"git\\\"/worktrees/own/config\"))",
-      "(deny file-write* (literal \"/typed home+[test]/repo \\\"git\\\"/worktrees/own/config.lock\"))",
-      "(deny file-write* (literal \"/typed home+[test]/repo \\\"git\\\"/worktrees/own/config.worktree\"))",
-      "(deny file-write* (literal \"/typed home+[test]/repo \\\"git\\\"/worktrees/own/config.worktree.lock\"))",
-      "(deny file-write* (literal \"/typed home+[test]/repo \\\"git\\\"/worktrees/own/commondir\"))",
-      "(deny file-write* (literal \"/typed home+[test]/repo \\\"git\\\"/worktrees/own/commondir.lock\"))",
-      "(deny file-write* (literal \"/typed home+[test]/repo \\\"git\\\"/worktrees/own/gitdir\"))",
-      "(deny file-write* (literal \"/typed home+[test]/repo \\\"git\\\"/worktrees/own/gitdir.lock\"))",
-      "(deny file-write* (subpath \"/typed home+[test]/repo \\\"git\\\"/worktrees/own/info\"))",
-      "(deny file-write* (subpath \"/typed home+[test]/repo \\\"git\\\"/worktrees/own/hooks\"))"
+      "(allow file-read* (subpath \"/typed home+[test]/repo \\\"git\\\"\"))"
     ],
     "name": "lane with absent ref files and quoted git paths",
     "oracle": "_lanes.sandbox_rules"

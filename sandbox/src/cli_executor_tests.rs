@@ -22,7 +22,10 @@ fn native_pi_lane_can_stat_secret_env_files_without_accessing_contents() -> Resu
     fs::create_dir(&req.workspace).map_err(io)?;
     fs::create_dir(&req.tmpdir).map_err(io)?;
     req.executable = Some(home.join("bin/pi"));
-    req.lane = Some(Lane::default());
+    req.lane = Some(Lane {
+        common_git_dir: home.join("git"),
+        ..Lane::default()
+    });
     let profile = seatbelt_profile(&req).map_err(|error| error.message().to_owned())?;
     let names = [
         ".env",

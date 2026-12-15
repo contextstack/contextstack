@@ -323,34 +323,58 @@ pub fn expand(raw: &str, code_root: &Path, home: &Path) -> Result<String, Failur
 /// The read-only token for the tool interpreter's own installation. Read lists only.
 pub const TOOL_PYTHON: &str = "$TOOL_PYTHON";
 
-/// `$TOOL_PYTHON`: the base installation (`sys.base_prefix`) of the code root's venv, found as Python
-/// finds it: `$CODE_ROOT/.venv/pyvenv.cfg`'s `home` (the base interpreter's `bin/`), canonical, less
-/// that `bin`. Tools run `#!/usr/bin/env python3` through `.venv/bin`, a link to that interpreter,
-/// which loads its stdlib and `lib/libpython*` from there. In a checkout that is uv's managed
-/// Python; in an installed release it is `releases/<id>/python/cpython-…`, outside the code root.
-/// None (the entry is dropped) when there is no venv or `home`, or when it would be `/`.
-pub fn tool_python(code_root: &Path) -> Option<PathBuf> {
-    let cfg = std::fs::read_to_string(code_root.join(".venv/pyvenv.cfg")).ok()?;
-    let home = cfg.lines().find_map(|line| {
-        let (key, value) = line.split_once('=')?;
-        (key.trim() == "home").then(|| value.trim().to_owned())
-    })?;
-    let home = PathBuf::from(home).canonicalize().ok()?;
-    let base = if home.file_name().is_some_and(|name| name == "bin") {
-        home.parent()?.to_path_buf()
-    } else {
-        home
-    };
-    base.parent().is_some().then_some(base)
+/// Follow `#!/usr/bin/env python3` in the tool's working directory. In particular,
+/// the node's PATH can point through current/cs/.venv into an installed release
+/// even when the policy belongs to a checkout with a different (or no) venv.
+fn path_python(workspace: &Path, search: &std::ffi::OsStr) -> Option<PathBuf> {
+    env::split_paths(search)
+        .map(|dir| workspace.join(dir).join("python3"))
+        .find(|path| {
+            path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+        })
 }
 
-fn tool_python_unresolved_reason(code_root: &Path) -> String {
-    let cfg = code_root.join(".venv/pyvenv.cfg");
-    if cfg.is_file() {
-        format!("{TOOL_PYTHON} does not resolve from {}", cfg.display())
+fn python_prefix(bin: &Path) -> Option<&Path> {
+    (bin.file_name()? == "bin").then_some(bin.parent()?)
+}
+
+/// Resolve symlinked interpreters without executing anything from PATH. For a
+/// copied venv executable only, consult that executable's own pyvenv.cfg.
+fn tool_python(executable: &Path, home: &Path) -> Option<PathBuf> {
+    let python = executable.canonicalize().ok()?;
+    let prefix = python_prefix(python.parent()?)?;
+    let cfg = prefix.join("pyvenv.cfg");
+    let base = if cfg.is_file() {
+        let contents = std::fs::read_to_string(cfg).ok()?;
+        let value = contents.lines().find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == "home").then(|| value.trim())
+        })?;
+        let bin = Path::new(value);
+        if !bin.is_absolute() {
+            return None;
+        }
+        python_prefix(&bin.canonicalize().ok()?)?.to_owned()
     } else {
-        format!("{TOOL_PYTHON} does not resolve: no {}", cfg.display())
+        prefix.to_owned()
+    };
+    // A shim in ~/bin must never turn into a read of the whole home. Require
+    // CPython's stdlib landmark before granting a prefix derived from PATH.
+    let home = home.canonicalize().unwrap_or_else(|_| home.to_owned());
+    if home.starts_with(&base) || base.file_name()? == "releases" {
+        return None;
     }
+    let installed = std::fs::read_dir(base.join("lib"))
+        .ok()?
+        .flatten()
+        .any(|entry| {
+            entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(b"python3.")
+                && entry.path().join("os.py").is_file()
+        });
+    installed.then_some(base)
 }
 
 fn read_narrowing(raw: &str, reason: String) -> Narrowing {
@@ -455,20 +479,23 @@ fn expand_read(
     raw: &str,
     code_root: &Path,
     home: &Path,
+    resolve_python: &dyn Fn() -> Option<PathBuf>,
     resolve_developer_dir: &dyn Fn() -> Option<PathBuf>,
 ) -> Result<Option<PathBuf>, Failure> {
     if raw == DEVELOPER_DIR {
         return Ok(resolve_developer_dir());
     }
-    let raw = if raw.contains(TOOL_PYTHON) {
-        match tool_python(code_root) {
-            Some(base) => raw.replace(TOOL_PYTHON, &base.to_string_lossy()),
-            None => return Ok(None),
-        }
-    } else {
-        raw.to_owned()
-    };
-    Ok(Some(PathBuf::from(expand(&raw, code_root, home)?)))
+    if raw == TOOL_PYTHON {
+        return Ok(resolve_python());
+    }
+    let mut expanded = expand(raw, code_root, home)?;
+    if raw.contains(TOOL_PYTHON) {
+        let Some(base) = resolve_python() else {
+            return Ok(None);
+        };
+        expanded = expanded.replace(TOOL_PYTHON, &base.to_string_lossy());
+    }
+    Ok(Some(PathBuf::from(expanded)))
 }
 
 /// The tool's descriptor. The file pair's sidecar `<tool>.json` when it exists; else, for a
@@ -606,19 +633,21 @@ fn runtime_paths(
     code_root: &Path,
     home: &Path,
     narrowed: &mut Vec<Narrowing>,
+    resolve_python: &dyn Fn() -> Option<PathBuf>,
     resolve_developer_dir: &dyn Fn() -> Option<PathBuf>,
 ) -> Result<(BTreeSet<PathBuf>, Option<PathBuf>), Failure> {
     let mut paths = BTreeSet::new();
     let mut developer_dir = None;
     for raw in host.read_lists(env::consts::OS, profile)? {
-        if raw.contains(TOOL_PYTHON) && tool_python(code_root).is_none() {
-            narrowed.push(read_narrowing(
-                raw,
-                tool_python_unresolved_reason(code_root),
-            ));
-            continue;
-        }
-        let Some(expanded) = expand_read(raw, code_root, home, resolve_developer_dir)? else {
+        let Some(expanded) =
+            expand_read(raw, code_root, home, resolve_python, resolve_developer_dir)?
+        else {
+            if raw.contains(TOOL_PYTHON) {
+                narrowed.push(read_narrowing(
+                    raw,
+                    format!("{TOOL_PYTHON} does not resolve from python3 on PATH"),
+                ));
+            }
             continue;
         };
         if raw == DEVELOPER_DIR {
@@ -641,19 +670,36 @@ fn runtime_paths(
 /// of these; bwrap's empty root must recreate them, or `#!/bin/sh` and the ELF interpreter
 /// `/lib64/ld-linux-x86-64.so.2` would not exist inside the sandbox.
 pub fn runtime_links(
+    workspace: &Path,
+    search: Option<&std::ffi::OsStr>,
     host: &HostPolicy,
     profile: Option<Profile>,
     code_root: &Path,
     home: &Path,
 ) -> Result<Vec<(PathBuf, PathBuf)>, Failure> {
     let mut links = BTreeSet::new();
+    let python = std::cell::LazyCell::new(|| path_python(workspace, search?));
     for raw in host.read_lists(env::consts::OS, profile)? {
-        let Some(expanded) = expand_read(raw, code_root, home, &|| {
-            host_developer_dir(env::var_os("DEVELOPER_DIR"))
-        })?
+        let Some(expanded) = expand_read(
+            raw,
+            code_root,
+            home,
+            &|| tool_python(python.as_deref()?, home),
+            &|| host_developer_dir(env::var_os("DEVELOPER_DIR")),
+        )?
         else {
             continue;
         };
+        // Recreate an external venv/shim alias in bwrap's empty root. The
+        // mount planner only adds links to already visible targets.
+        if raw == TOOL_PYTHON
+            && let Some(alias) = python.as_ref()
+            && !alias.components().any(|c| c == Component::ParentDir)
+            && let Ok(target) = alias.canonicalize()
+            && *alias != target
+        {
+            links.insert((alias.clone(), target));
+        }
         let mut prefix = PathBuf::new();
         for component in expanded.components() {
             prefix.push(component);
@@ -694,10 +740,16 @@ pub fn intersect(
         }
         other => other,
     };
-    let (mut read, developer_dir) =
-        runtime_paths(host, profile, code_root, home, &mut narrowed, &|| {
-            host_developer_dir(var("DEVELOPER_DIR"))
-        })?;
+    let resolve_python = || tool_python(&path_python(workspace, &var("PATH")?)?, home);
+    let (mut read, developer_dir) = runtime_paths(
+        host,
+        profile,
+        code_root,
+        home,
+        &mut narrowed,
+        &resolve_python,
+        &|| host_developer_dir(var("DEVELOPER_DIR")),
+    )?;
     read.insert(workspace.to_path_buf());
     read.insert(tmp.to_path_buf());
     for relative in &request.read {
@@ -1031,6 +1083,7 @@ mod tests {
             Path::new("/code"),
             Path::new("/home"),
             &mut Vec::new(),
+            &|| None,
             &|| {
                 developer_dir(configured.clone(), &clt, || {
                     panic!("xcode-select should not run")
@@ -1075,101 +1128,114 @@ mod tests {
             format!("{}/lib64/ld.so", root.display()),
             format!("{}/usr", root.display()),
         ]);
-        let links = runtime_links(&policy, None, Path::new("/c"), Path::new("/h"))
-            .map_err(|failure| failure.message().to_owned())?;
+        let links = runtime_links(
+            Path::new("/ws"),
+            None,
+            &policy,
+            None,
+            Path::new("/c"),
+            Path::new("/h"),
+        )
+        .map_err(|failure| failure.message().to_owned())?;
         assert_eq!(links, vec![(root.join("lib64"), root.join("usr/lib"))]);
         Ok(())
     }
 
-    /// A code root whose `.venv/pyvenv.cfg` names `home` (None: no venv), and a base install outside it.
-    fn venv_root(home: Option<&str>) -> Result<(tempfile::TempDir, PathBuf, PathBuf), String> {
-        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = canonical(&dir)?;
-        let base = root.join("python/cpython-3.13.9-test");
-        std::fs::create_dir_all(base.join("bin")).map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(base.join("lib")).map_err(|e| e.to_string())?;
-        let code = root.join("cs");
-        std::fs::create_dir_all(code.join(".venv/bin")).map_err(|e| e.to_string())?;
-        if let Some(home) = home {
-            let home = home.replace("<BASE>", &base.to_string_lossy());
-            let cfg = format!("home = {home}\nimplementation = CPython\nversion_info = 3.13.9\n");
-            std::fs::write(code.join(".venv/pyvenv.cfg"), cfg).map_err(|e| e.to_string())?;
-        }
-        Ok((dir, code, base))
+    fn python_install(prefix: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        std::fs::create_dir_all(prefix.join("bin"))?;
+        std::fs::create_dir_all(prefix.join("lib/python3.13"))?;
+        std::fs::write(prefix.join("lib/python3.13/os.py"), "")?;
+        let python = prefix.join("bin/python3.13");
+        std::fs::write(&python, "")?;
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755))?;
+        symlink("python3.13", prefix.join("bin/python3"))
     }
 
     #[test]
-    fn tool_python_is_the_venv_base_install_and_only_that() -> Result<(), String> {
-        let (_dir, code, base) = venv_root(Some("<BASE>/bin"))?;
-        assert_eq!(tool_python(&code), Some(base.clone()));
-        let mut policy = host(&[]);
-        policy.runtime_read = RuntimeRead::All(vec!["/usr".to_owned(), TOOL_PYTHON.to_owned()]);
-        let mut narrowed = Vec::new();
-        let (paths, _) = runtime_paths(
-            &policy,
-            None,
-            &code,
-            Path::new("/h"),
-            &mut narrowed,
-            &|| None,
-        )
-        .map_err(|failure| failure.message().to_owned())?;
-        let canonical_usr = Path::new("/usr")
-            .canonicalize()
-            .map_err(|e| e.to_string())?;
-        assert_eq!(paths, BTreeSet::from([canonical_usr, base.clone()]));
-        assert!(!paths.iter().any(|p| p == base.parent().unwrap_or(&base)));
-        // home through a symlink: the canonical install, as Seatbelt and bwrap see it.
-        let (_dir2, code2, base2) = venv_root(Some("<BASE>/bin"))?;
-        let alias = code2.parent().map(|p| p.join("alias")).ok_or("no parent")?;
-        std::os::unix::fs::symlink(&base2, &alias).map_err(|e| e.to_string())?;
-        let cfg = format!("home = {}/bin\n", alias.display());
-        std::fs::write(code2.join(".venv/pyvenv.cfg"), cfg).map_err(|e| e.to_string())?;
-        assert_eq!(tool_python(&code2), Some(base2));
+    fn tool_python_follows_path_with_or_without_a_checkout_venv()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let code = root.join("cs");
+        let base = root.join("releases/id/python/cpython-3.13");
+        let other = root.join("uv/cpython-3.13");
+        let ws = root.join("ws");
+        let tmp = root.join("tmp");
+        python_install(&base)?;
+        python_install(&other)?;
+        std::fs::create_dir_all(ws.join("shim"))?;
+        std::fs::write(ws.join("shim/python3"), "not executable")?;
+        std::os::unix::fs::symlink(base.join("bin/python3"), ws.join("python3"))?;
+        let mut policy = host(&[Net::None]);
+        policy.runtime_read = RuntimeRead::All(vec![TOOL_PYTHON.to_owned()]);
+        let check = |path: OsString, expected: &Path| -> Result<(), String> {
+            let (effective, narrowed) = intersect(
+                &policy,
+                &Request::default(),
+                &ws,
+                &tmp,
+                &code,
+                &root,
+                &|name| (name == "PATH").then(|| path.clone()),
+            )
+            .map_err(|f| f.message().to_owned())?;
+            assert!(narrowed.is_empty(), "{narrowed:?}");
+            let mut reads = vec![ws.clone(), tmp.clone(), expected.to_owned()];
+            reads.sort();
+            assert_eq!(effective.read, reads);
+            assert!(!effective.write.contains(&expected.to_owned()));
+            Ok(())
+        };
+        let path = env::join_paths([Path::new("shim"), Path::new("."), &other.join("bin")])?;
+        check(path.clone(), &base)?;
+        let links = runtime_links(&ws, Some(&path), &policy, None, &code, &root)
+            .map_err(|f| f.message().to_owned())?;
+        assert_eq!(
+            links,
+            vec![(ws.join("python3"), base.join("bin/python3.13"))]
+        );
+        let venv = code.join(".venv");
+        std::fs::create_dir_all(venv.join("bin"))?;
+        std::fs::copy(other.join("bin/python3"), venv.join("bin/python3"))?;
+        std::fs::write(
+            venv.join("pyvenv.cfg"),
+            format!("home = {}/bin", other.display()),
+        )?;
+        check(path, &base)?;
+        check(venv.join("bin").into_os_string(), &other)?;
         Ok(())
     }
 
     #[test]
-    fn tool_python_unresolved_drops_the_entry() -> Result<(), String> {
-        let mut policy = host(&[]);
-        policy.runtime_read = RuntimeRead::All(vec!["/usr".to_owned(), TOOL_PYTHON.to_owned()]);
-        let usr = Path::new("/usr")
-            .canonicalize()
-            .map_err(|e| e.to_string())?;
-        for home in [None, Some("<BASE>/absent/bin")] {
-            let (_dir, code, _) = venv_root(home)?;
-            assert_eq!(tool_python(&code), None, "{home:?}");
-            let mut narrowed = Vec::new();
-            let (paths, _) = runtime_paths(
+    fn tool_python_rejects_broad_or_missing_prefixes() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let home = root.join("home");
+        python_install(&home)?;
+        python_install(&root.join("releases"))?;
+        let mut policy = host(&[Net::None]);
+        policy.runtime_read = RuntimeRead::All(vec![TOOL_PYTHON.to_owned()]);
+        let shim = root.join("shim");
+        python_install(&shim)?;
+        std::fs::remove_file(shim.join("lib/python3.13/os.py"))?;
+        for prefix in [&home, &root.join("releases"), &root.join("missing"), &shim] {
+            let bin = prefix.join("bin");
+            let (effective, narrowed) = intersect(
                 &policy,
-                None,
-                &code,
-                Path::new("/h"),
-                &mut narrowed,
-                &|| None,
+                &Request::default(),
+                &root.join("ws"),
+                &root.join("tmp"),
+                &root,
+                &home,
+                &|name| (name == "PATH").then(|| bin.clone().into_os_string()),
             )
-            .map_err(|failure| failure.message().to_owned())?;
-            assert_eq!(paths, BTreeSet::from([usr.clone()]), "{home:?}");
-            assert_eq!(narrowed.len(), 1, "{home:?}");
-            assert_eq!(narrowed[0].capability, "read");
+            .map_err(|f| f.message().to_owned())?;
+            assert!(!effective.read.contains(prefix));
+            assert_eq!(narrowed.len(), 1);
             assert_eq!(narrowed[0].requested, TOOL_PYTHON);
             assert_eq!(narrowed[0].granted, "none");
-            assert!(narrowed[0].reason.contains(TOOL_PYTHON));
-            let links = runtime_links(&policy, None, &code, Path::new("/h"))
-                .map_err(|failure| failure.message().to_owned())?;
-            assert!(
-                links
-                    .iter()
-                    .all(|(link, _)| !link.ends_with("$TOOL_PYTHON")),
-                "{links:?}"
-            );
         }
-        // A home whose base would be `/` grants nothing rather than the whole filesystem.
-        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
-        std::fs::create_dir_all(dir.path().join(".venv")).map_err(|e| e.to_string())?;
-        std::fs::write(dir.path().join(".venv/pyvenv.cfg"), "home = /\n")
-            .map_err(|e| e.to_string())?;
-        assert_eq!(tool_python(dir.path()), None);
         Ok(())
     }
 

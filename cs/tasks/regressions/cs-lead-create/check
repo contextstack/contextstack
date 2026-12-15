@@ -19,11 +19,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts'))
 import cs_lead
 
 check_model = cs_lead.check_model
+# The fixture Director has one installation; lead creation asks for it like any credential check.
+patch('cs_pair.endpoint_installation', return_value='inst_fixture').start()
 
 
 class FakeOwner:
     def __init__(self, url, credential=None, *, token=None):
         self.credential = credential
+        self._token = token
+
+    def token(self):
+        return self._token
 
     def upload_files(self, files):
         return [{'path': k, 'sha256': cs_lead.sha256(v), 'mode': 420} for k, v in sorted(files.items())]
@@ -89,7 +95,19 @@ with scratch_dir(prefix='cs-lead-create-') as tmp:
     models = [{'name': 'claude-code-sonnet', 'available': True, 'cost_class': 'subscription'}]
     conversations, credentials, turns, calls, fail = {}, [], {}, [], [None]
     with patch.object(cs_lead, 'OwnerClient', FakeOwner), patch.object(cs_lead, 'check_model') as probe, \
-         patch('sys.stdin.isatty', return_value=True):
+         patch.object(cs_lead, 'sessions_dir', return_value=root / 'state/fixture-sessions'), \
+         patch('cs_pair.director_opener') as opener, patch('sys.stdin.isatty', return_value=True):
+        response = opener.return_value.open.return_value.__enter__.return_value
+        response.configure_mock(status=200, headers={'ContextStack-Installation': 'inst_fixture'})
+        # A raw owner token has no stored pairing to verify on the way to lead creation.
+        (root / 'raw').write_text('owner')
+        with patch.dict(response.headers, {'ContextStack-Installation': 'other'}):
+            try:
+                run(root, credential_file=str(root / 'raw'), model='codex')
+                raise AssertionError('must not save an unconfirmed hosted lead installation')
+            except cs_lead.LeadError as error:
+                assert 'installation' in str(error)
+        assert not (root / 'config/hosted-lead.json').exists()
         for available, expected in [
             (['claude-code-opus', 'claude-code-sonnet'], 'claude-code-sonnet'),
             (['codex', 'claude-code-sonnet-planner', 'claude-code-opus-judge',
@@ -98,10 +116,12 @@ with scratch_dir(prefix='cs-lead-create-') as tmp:
             models[:] = [{'name': name, 'available': name in available, 'cost_class': 'subscription'}
                          for name in set(available + ['claude-code-sonnet'])]
             output = run(root, new=True)
+            assert json.loads((root / 'config/hosted-lead.json').read_text())['installation'] == 'inst_fixture'
             assert probe.call_args.args[1] == expected
             assert 'lead: using %s (signed in)' % cs_lead.LEAD_MODELS[expected] in output
             cid = list(conversations.values())[-1]['conversation_id']
-            assert json.loads((root / 'state/lead-sessions' / cid / 'meta.json').read_text())['model'] == expected
+            meta = json.loads((root / 'state/fixture-sessions' / cid / 'meta.json').read_text())
+            assert meta['model'] == expected and meta['installation'] == 'inst_fixture'
         models[:] = [{'name': 'codex', 'available': True, 'cost_class': 'subscription'}]
         # Use the real check_model so the existing interactive login offer is exercised.
         import cs_init

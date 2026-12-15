@@ -31,8 +31,7 @@ def as_script(check):
         return NO_CHECK
     return check if check.startswith("#!") else "#!/bin/sh\n" + check + ("" if check.endswith("\n") else "\n")
 SYSTEM = ("You are a worker on one lane of a larger piece of work. Do the goal in the current directory, completely,"
-          " and verify it yourself. If the directory is a git repository, commit your work on the current branch with"
-          " a plain message; never push. End with a short report: what changed, how you checked it, anything left.\n")
+          " and verify it yourself. Leave changes in the worktree. Do not stage, commit or push. ContextStack commits after a passing lane check. End with a short report: what changed, how you checked it, anything left.\n")
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")  # a lane name, as the executor's lane mode accepts it
 BUDGET = {"turns": 300, "tool_calls": 0, "usd": 0, "seconds": 3600}  # 0: the runner's unlimited convention
 
@@ -82,13 +81,30 @@ class Director:
 
     @classmethod
     def configured(cls, root, url, credential_file=None, **paths):
-        from cs_pair import _origin, client_token
+        from cs_pair import DirectorUnreachable, _origin, client_token, endpoint_installation
 
         url = _origin(url, "--director")
-        def read_token():
-            return client_token(root, url, credential_file, **paths)
+        # Keep a probe result only after the credential check also succeeds.
+        installation = None
 
-        read_token()
+        def installation_for(origin):
+            nonlocal installation
+            if not installation:
+                installation = endpoint_installation(origin)
+            return installation
+
+        def read_token():
+            nonlocal installation
+            try:
+                return client_token(root, url, credential_file, installation_for=installation_for, **paths)
+            except (OSError, ValueError):
+                installation = None
+                raise
+
+        try:
+            read_token()
+        except DirectorUnreachable as error:
+            print(error, file=sys.stderr)  # The next tool call will retry before sending a token.
         return cls(url, read_token=read_token)
 
     def token(self):

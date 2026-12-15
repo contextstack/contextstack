@@ -119,9 +119,25 @@ def exercise(server, home):
         return value
 
     installation = director(live)
+    with closing(sqlite3.connect(live / "director.sqlite")) as db, db:
+        db.execute("INSERT INTO org_settings SELECT value, 'advertised_url', 'https://old.example' "
+                   "FROM meta WHERE key = 'default_org_id'")
     credential = (live / "local-credential").read_bytes()
     # Two shards, an empty object and one spanning several encryption records.
-    for data in (b"stored bundle\n", b"", os.urandom(3 * 1024 * 1024 + 7)):
+    evidence = b"stored bundle\n"
+    sha = put_object(live, evidence)
+    with closing(sqlite3.connect(live / "director.sqlite")) as db, db:
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute("INSERT INTO credentials(org_id,member_id,id,kind,name,token_hash,created_at) "
+                   "SELECT org_id,member_id,'device','device','phone','fixture-phone',CURRENT_TIMESTAMP "
+                   "FROM credentials WHERE kind='local' LIMIT 1")
+        db.execute("INSERT INTO nodes(org_id,name,token_hash,created_at) "
+                   "SELECT id,'fixture','fixture',CURRENT_TIMESTAMP FROM orgs LIMIT 1")
+        db.execute("INSERT INTO runs(org_id,run_id,node_id,usage,received_at) "
+                   "SELECT org_id,'run-1',id,'{}',CURRENT_TIMESTAMP FROM nodes WHERE name='fixture'")
+        db.execute("INSERT INTO run_files(org_id,run_id,path,sha256,bytes) "
+                   "SELECT org_id,run_id,'output.txt',?,? FROM runs WHERE run_id='run-1'", (sha, len(evidence)))
+    for data in (b"", os.urandom(3 * 1024 * 1024 + 7)):
         put_object(live, data)
     # An interrupted Director write leaves a temporary file; it is not an object.
     (live / "objects/ab").mkdir(mode=0o700, exist_ok=True)
@@ -140,6 +156,13 @@ def exercise(server, home):
     def remote_objects():
         return {name for name in server.objects if name.startswith(PREFIX + "objects/")}
 
+    earlier = home / "earlier/director"
+    earlier.mkdir(parents=True)
+    with closing(sqlite3.connect(live / "director.sqlite")) as db, db:
+        with closing(sqlite3.connect(earlier / "director.sqlite")) as previous_db:
+            db.backup(previous_db)
+        revision = db.execute("INSERT INTO changes(org_id,kind,record_id,at) "
+                              "SELECT id,'run','run-1',CURRENT_TIMESTAMP FROM orgs LIMIT 1").lastrowid
     cli("run")
     first = remote_objects()
     assert len(first) == 3, sorted(server.objects)
@@ -167,15 +190,54 @@ def exercise(server, home):
     restored.mkdir(parents=True)
     previous = os.umask(0o022)
     try:
-        cli("restore", "latest", "--to", restored)
+        steps = cli("restore", "latest", "--to", restored)
+        assert "cs director confirm-advertised-url" in steps
+        assert (restored / ".restored-advertised-url").read_text() == "https://old.example"
+        assert not (live / ".restored-advertised-url").exists()
+        assert "Before pairing clients" in steps and "update or clear the advertised URL" in steps
     finally:
         os.umask(previous)
+    assert f"cs backup check-restore {restored}" in steps and "move the existing" not in steps
+    marker = json.loads((restored / "restore.json").read_text())
+    assert marker["revision"] == revision and marker["installation"] == installation
+    assert "move the existing" in cli("check-restore", restored)  # equal
+    env["CS_STATE_ROOT"] = str(earlier.parent)
+    assert "move the existing" in cli("check-restore", restored)  # snapshot is newer
+    env["CS_STATE_ROOT"] = str(home / "empty")
+    assert "move the existing" in cli("check-restore", restored)
+    assert not (home / "empty").exists()
+    env["CS_STATE_ROOT"] = str(home / "other")
+    assert director(home / "other/director") != installation
+    assert "different Director installations" in cli("check-restore", restored, "--accept-rollback", success=False)
+    del env["CS_STATE_ROOT"]
+
+    # A revocation committed after staging must count even while still in the WAL.
+    with closing(sqlite3.connect(live / "director.sqlite")) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        assert db.execute("UPDATE credentials SET revoked_at=CURRENT_TIMESTAMP WHERE id='device'").rowcount == 1
+        db.execute("INSERT INTO changes(org_id,kind,record_id,at) "
+                   "SELECT id,'credential_revoked','device',CURRENT_TIMESTAMP FROM orgs LIMIT 1")
+        db.commit()
+        error = cli("check-restore", restored, success=False)
+        assert f"live revision {revision + 1}" in error and f"snapshot revision {revision}" in error, error
+        assert "cs start director --accept-rollback" in error
+        assert "devices revoked since" in error and "valid again" in error and "--accept-rollback" in error
+        assert "move the existing" not in error
+        accepted = cli("check-restore", restored, "--accept-rollback")
+        assert "cs start director --accept-rollback" in accepted
+        assert "valid again" in accepted and "move the existing" in accepted
+        assert "move the existing" not in cli("check-restore", restored, success=False)
+        (restored / "restore.json").write_text(json.dumps({**marker, "revision": revision + 1}))
+        assert "revision differs" in cli("check-restore", restored, success=False)
+        (restored / "restore.json").write_text(json.dumps(marker))
+
     schema, counts = expected
     assert tables(restored / "director.sqlite") == (schema, {**counts, "credentials": counts["credentials"] + 1})
     assert files(restored / "objects") == expected_objects
     fresh_credential = (restored / "local-credential").read_bytes()
     assert fresh_credential.startswith(b"csl_") and fresh_credential != credential
     with closing(sqlite3.connect(restored / "director.sqlite")) as connection:
+        assert connection.execute("SELECT revoked_at FROM credentials WHERE id='device'").fetchone() == (None,)
         for token, revoked in ((credential, True), (fresh_credential, False)):
             row = connection.execute("SELECT revoked_at IS NOT NULL FROM credentials WHERE token_hash = ?",
                                      (hashlib.sha256(token.strip()).hexdigest(),)).fetchone()
@@ -199,26 +261,34 @@ def exercise(server, home):
                     response = error
                 with response:
                     assert response.code == expected_status, "unexpected owner authentication status"
+            request = Request(address + "/api/v1/client/runs/run-1/files/output.txt",
+                              headers={"Authorization": "Bearer " + fresh_credential.decode().strip()})
+            with urlopen(request, timeout=5) as response:
+                assert response.read() == evidence
         finally:
             process.terminate()
             process.wait(timeout=10)
 
-    # Re-encrypt a valid archive with incorrect counts. SQLite integrity alone would accept it.
+    # Re-encrypt with incorrect counts or omitted evidence. SQLite integrity alone would accept it.
     encrypted = home / "snapshot.csenc"
     archive = home / "snapshot.tar"
     intact_snapshot = server.objects[uploaded]
     encrypted.write_bytes(intact_snapshot)
     cipher_key = recovery_key(root)
     crypto(root, "decrypt", cipher_key, encrypted, archive)
-    for missing in (False, True):
+    for fault in ("row counts differ", "missing row counts", sha, "legacy"):
         def alter(pipe):
             with tarfile.open(archive) as source, tarfile.open(fileobj=pipe, mode="w|") as target:
                 for entry in source:
                     data = source.extractfile(entry) if entry.isfile() else None
                     if entry.name == "manifest.json":
+                        if fault == "legacy":
+                            continue
                         manifest = json.load(data)
                         assert manifest["row_counts"] == expected[1]
-                        if missing:
+                        if fault == sha:
+                            del manifest["objects"][sha]
+                        elif fault == "missing row counts":
                             del manifest["row_counts"]
                         else:
                             manifest["row_counts"]["credentials"] += 1
@@ -229,10 +299,21 @@ def exercise(server, home):
 
         crypto(root, "encrypt", cipher_key, alter, encrypted)
         server.objects[uploaded] = encrypted.read_bytes()
-        destination = home / "bad-counts"
+        destination = home / "bad-manifest"
+        if fault == "legacy":
+            destination = home / "legacy"
+            note = cli("restore", "latest", "--to", destination)
+            assert "object completeness could not be verified" in note, note
+            assert "--accept-rollback" in cli("check-restore", destination, success=False)
+            assert director(destination) == installation
+            continue
         error = cli("restore", "latest", "--to", destination, success=False)
-        assert ("missing row counts" if missing else "row counts differ") in error, error
+        assert fault in error, error
         assert not destination.exists()
+        if fault == sha:
+            warning = cli("restore", "latest", "--to", destination, "--allow-missing-objects")
+            assert sha in warning and director(destination) == installation
+            assert json.loads((destination / "missing-objects.json").read_text()) == [sha]
     server.objects[uploaded] = intact_snapshot
     archive.unlink()
     encrypted.unlink()
@@ -258,6 +339,22 @@ def exercise(server, home):
     cli("run")
     cli("restore", "latest", "--to", home / "repaired")
     assert files(home / "repaired/objects") == expected_objects
+
+    # Even an earlier upload of these bytes cannot excuse missing local evidence.
+    (live / "objects" / sha[:2] / sha).unlink()
+    error = cli("run", success=False)
+    assert "1 missing" in error and sha in error and "--allow-missing-objects" in error, error
+    partial = cli("run", "--allow-missing-objects").splitlines()[0].removeprefix("s3://bucket/")
+    encrypted.write_bytes(server.objects[partial])
+    crypto(root, "decrypt", cipher_key, encrypted, archive)
+    with tarfile.open(archive) as source:
+        assert json.load(source.extractfile("manifest.json"))["missing_objects"] == [sha]
+    error = cli("restore", partial, "--to", home / "incomplete", success=False)
+    assert sha in error and not (home / "incomplete").exists()
+    warning = cli("restore", partial, "--to", home / "incomplete", "--allow-missing-objects")
+    assert "1 missing" in warning and sha in warning
+    assert json.loads(cli("status"))["contents"]["missing_objects"] == 1
+    put_object(live, evidence)
 
     (restored / "objects" / added[:2] / added).write_bytes(b"corrupt")
     server.objects = {name: data for name, data in server.objects.items() if name not in new}

@@ -11,6 +11,7 @@ import os
 import plistlib
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -60,6 +61,7 @@ def spawn_env(home, path, **more):
 # Record the synthetic token at the storage boundary, while still passing it
 # through real release activation.
 TOKEN_RUNNER = """
+import os
 import runpy
 import sys
 from pathlib import Path
@@ -67,6 +69,15 @@ from pathlib import Path
 sys.argv = sys.argv[1:]
 sys.path.insert(0, str(Path(sys.argv[0]).parent))
 import _node_layout
+
+if os.environ.get("INTERRUPT_RETIREMENT"):
+    import _node_services
+    unload = _node_services.unload_agent
+    def interrupt(label, **kwargs):
+        if label == _node_services.BACKUP_LABEL:
+            os._exit(73)
+        return unload(label, **kwargs)
+    _node_services.unload_agent = interrupt
 
 def record_token(name, token):
     assert name == "CONTEXTSTACK_NODE_TOKEN" and token == expected_token
@@ -132,11 +143,26 @@ def write_shims(tmp):
     shim.mkdir()
     commands = {
         "systemctl": """[ -z "$SYSTEMCTL_SHIM_LOG" ] || echo "systemctl $*" >> "$SYSTEMCTL_SHIM_LOG"
+if [ "$4" = com.contextstack.director-rs.service ]; then
+  case "$2 $3" in
+    'disable --now') touch "$HOME/disabled"; rm -f "$HOME/running" ;;
+    'enable --now') rm -f "$HOME/disabled"; touch "$HOME/running" ;;
+    'show '*)
+      if [ -f "$HOME/disabled" ]; then SYSTEMCTL_SHIM_UNIT=disabled; fi
+      if [ ! -f "$HOME/running" ]; then SYSTEMCTL_SHIM_STATE=inactive; fi ;;
+  esac
+elif [ "$3" = com.contextstack.director-rs.service ]; then
+  case "$2" in
+    start|restart) touch "$HOME/running" ;;
+    stop) rm -f "$HOME/running" ;;
+  esac
+fi
 case "$2 $3" in
   'show --property=Version')
     [ -z "$SYSTEMCTL_SHIM_OFFLINE" ] || { echo 'Failed to connect to bus' >&2; exit 1; }
     echo 255 ;;
-  'show --property=LoadState,ActiveState,MainPID,ExecMainStatus')
+  'show --property=LoadState,ActiveState,MainPID,ExecMainStatus'*)
+    echo "UnitFileState=${SYSTEMCTL_SHIM_UNIT:-enabled}"
     printf 'LoadState=loaded\nActiveState=%s\nMainPID=123\nExecMainStatus=0\n' "${SYSTEMCTL_SHIM_STATE:-active}" ;;
 esac
 exit 0
@@ -252,6 +278,114 @@ def parse_unit(text):
         elif key == 'WantedBy':
             wanted = value
     return exec_start, env, restart, wanted
+
+
+def director_upgrades(tmp, shim, php, platform):
+    home = tmp / ("upgrade-" + platform)
+    lay_out(home, php)
+    root = home / ".contextstack"
+    next_id = "20990112-upgrade"
+    shutil.copytree(root / "releases" / RID, root / "releases" / next_id, symlinks=True)
+    label = LABELS[3]
+    path = f"{shim}:/usr/bin:/bin"
+    if platform == "macos":
+        mac = tmp / "mac-shim"
+        load_mod("cli_fixture", Path(__file__).resolve().parents[1] / "cs-cli/check").write_shims(mac)
+        path = f"{mac / 'bin'}:{path}"
+        running, disabled = mac / "loaded" / label, mac / ("disabled-" + label)
+    else:
+        running, disabled = home / "running", home / "disabled"
+    env = {"CS_PLATFORM": platform, "NODE_INSTALL_PLATFORM": platform}
+
+    def activate(rid, *args):
+        r, out = run_nr(home, path, "activate", rid, "--skip-path-setup", *args, **env)
+        if r.returncode:
+            fail(f"{platform} activate {rid} {args}: {out.get('refused') or r.stderr[-300:]}")
+        return out
+
+    def control(action, *flags, expected=0):
+        r = subprocess.run([sys.executable, "-I", str(KIT / "scripts/cs"), action, "director", *flags],
+                           env=spawn_env(home, path, **env), capture_output=True, text=True, timeout=20)
+        if r.returncode != expected:
+            fail(f"{platform} {action} director: {r.stdout.strip()} {r.stderr.strip()}")
+        return r.stdout + r.stderr
+
+    activate(RID, "--estate", "fixture", "--serve-director-rs", "--no-smoke")
+    with sqlite3.connect(root / "state/director/director.sqlite") as db:
+        db.execute("CREATE TABLE meta(key, value)")
+    db.close()
+    control("stop")
+    record = root / "config/install.json"
+    expect(json.loads(record.read_text()).get("director_stopped") and disabled.exists() and not running.exists(),
+           f"{platform} stop persists until explicit start")
+    out = activate(next_id)
+    expect((root / "current").resolve().name == next_id and disabled.exists() and not running.exists()
+           and out.get("smoke", {}).get("skipped"), f"{platform} upgrade keeps Director stopped and disabled")
+    control("restart", expected=1)
+    control("start")
+    expect(running.exists() and not disabled.exists(), f"{platform} start after upgrade")
+    out = activate(RID, "--no-smoke")
+    expect((root / "current").resolve().name == RID and running.exists() and not disabled.exists()
+           and out["plists"][label]["launchd"] in ("bootstrapped", "restarted"),
+           f"{platform} upgrade keeps Director running")
+    control("stop")
+    # A stop on the preceding release left only the service manager's disabled state.
+    previous = json.loads(record.read_text())
+    previous.pop("director_stopped", None)
+    record.write_text(json.dumps(previous))
+    activate(next_id, "--no-smoke")
+    expect(disabled.exists() and not running.exists() and json.loads(record.read_text()).get("director_stopped"),
+           f"{platform} upgrade recognizes a stop from an older release")
+    activate(next_id, "--no-serve-director-rs", "--no-smoke")
+    activate(next_id, "--serve-director-rs", "--director-rs-listen", "127.0.0.1:1",
+             "--director", "http://127.0.0.1:1", "--no-smoke")
+    expect(running.exists() and not disabled.exists(), f"{platform} going back re-enables retired Director")
+    out = activate(RID, "--no-smoke")
+    expect(running.exists() and not disabled.exists() and out["plists"][label]["launchd"] in ("bootstrapped", "restarted"),
+           f"{platform} upgrade after re-serving keeps Director running")
+
+    # Swap only SQLite files. No restore command or recovery marker participates.
+    database = root / "state/director/director.sqlite"
+    older = home / "older.sqlite"
+    with sqlite3.connect(database) as db:
+        db.execute("INSERT INTO meta VALUES ('installation', 'inst_a')")
+        db.execute("CREATE TABLE changes(seq INTEGER PRIMARY KEY AUTOINCREMENT)")
+        db.execute("INSERT INTO changes VALUES (3)")
+    db.close()
+    shutil.copyfile(database, older)
+    with sqlite3.connect(database) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("INSERT INTO changes VALUES (8)")
+        db.commit()
+        control("stop")
+    db.close()
+    older.replace(database)
+    activate(next_id, "--no-smoke")
+    expect(disabled.exists() and not running.exists(), f"{platform} upgrade after swap stayed stopped")
+    message = control("start", expected=1)
+    expect(all(part in message for part in ("5 revisions", "devices revoked since", "valid again",
+                                            "cs start director --accept-rollback")),
+           f"{platform} start reports rollback distance and revocation risk")
+    r, out = run_nr(home, path, "activate", next_id, "--skip-path-setup", "--serve-director-rs", "--no-smoke", **env)
+    expect(r.returncode and "--accept-rollback" in str(out) and disabled.exists() and not running.exists(),
+           f"{platform} explicit activation refuses rollback")
+    control("stop")
+    control("start", expected=1)
+    control("start", "--accept-rollback")
+    expect(running.exists() and not disabled.exists(), f"{platform} accepted rollback starts")
+    control("start")  # acceptance cleared the old revision
+    for case in ("equal", "newer", "different installation"):
+        control("stop")
+        with sqlite3.connect(database) as db:
+            if case == "newer":
+                db.execute("INSERT INTO changes VALUES (9)")
+            elif case == "different installation":
+                db.execute("UPDATE meta SET value='inst_b'")
+                db.execute("DELETE FROM changes")
+        db.close()
+        control("start")
+        expect(running.exists() and not disabled.exists(), f"{platform} starts {case}")
+
 
 
 def activate_args(home, tok, php, client_web=False):
@@ -504,7 +638,10 @@ def main():
         tok, php = lay_out(home, php)
         slog, llog = tmp / "systemctl.log", tmp / "loginctl.log"
         path_shim = "%s:/usr/bin:/bin" % shim
-        flags = activate_args(home, tok, php)
+        flags = activate_args(home, tok, php) + [
+            "--director-rs-listen", "127.0.0.1:1", "--director-rs-listen", "100.64.0.2:1"]
+        for platform in ("linux", "macos"):
+            director_upgrades(tmp, shim, php, platform)
         init_and_doctor(tmp, path_shim, php)
 
         try:
@@ -552,6 +689,14 @@ def main():
         linger_call = "loginctl show-user %s --property=Linger --value" % os.getuid()
         expect(llog.read_text().splitlines() == [linger_call], "installer only reads Linger")
 
+        # The fake Director never starts to persist its installation ID.
+        with sqlite3.connect(home / ".contextstack/state/director/director.sqlite") as db:
+            db.execute("CREATE TABLE meta(key, value)")
+            db.execute("INSERT INTO meta VALUES ('installation', 'inst_linuxunits')")
+            db.execute("INSERT INTO meta VALUES ('default_org_id', 'local')")
+            db.execute("CREATE TABLE org_settings(org_id, key, value)")
+            db.execute("INSERT INTO org_settings VALUES ('local', 'advertised_url', 'https://old.example')")
+        db.close()
         slog.write_text("")
         r, out = run_nr(home, path_shim, *flags, NODE_INSTALL_PLATFORM="linux",
                         SYSTEMCTL_SHIM_LOG=str(slog))
@@ -560,18 +705,96 @@ def main():
                "same-release activation with a token restarts the listener")
         expect(TOKEN not in r.stdout and TOKEN not in r.stderr, "activation output omits the token")
 
+        def cs(*args, **more):
+            options = {"CS_PLATFORM": "linux", "NODE_INSTALL_PLATFORM": "linux",
+                       "SYSTEMCTL_SHIM_LOG": str(slog), "LOGINCTL_SHIM_LOG": str(llog), **more}
+            env = spawn_env(home, path_shim, **options)
+            return subprocess.run([sys.executable, "-I", str(KIT / "scripts/cs"), *args],
+                                  capture_output=True, text=True, env=env, timeout=15)
+
+        r = cs("doctor", "--json")
+        expect(all(f["check"] != "Director advertised URL" for f in json.loads(r.stdout)),
+               "doctor accepts a proxy address without a restore record")
+        marker = home / ".contextstack/state/director/.restored-advertised-url"
+        marker.write_text("https://old.example")
+        r = cs("doctor", "--json")
+        warning = next((f for f in json.loads(r.stdout) if f["check"] == "Director advertised URL"), {})
+        expect(warning.get("warn") and "https://old.example" in warning["detail"]
+               and "127.0.0.1" in warning["detail"] and "clear" in warning["fix"],
+               "doctor warns about a restored advertised URL pointing to the old host")
+        expect("cs director confirm-advertised-url" in warning.get("fix", ""), "doctor explains confirmation")
+        r = cs("doctor", "--confirm-advertised-url")
+        expect(r.returncode == 2 and "unrecognized arguments: --confirm-advertised-url" in r.stderr
+               and marker.exists(), "doctor rejects the removed confirmation flag")
+        r = cs("director", "confirm-advertised-url")
+        expect(r.returncode == 0 and not marker.exists() and "https://old.example" in r.stdout,
+               "owner can confirm the restored proxy address")
+        r = cs("director", "confirm-advertised-url")
+        expect(r.returncode == 0 and not r.stdout and not r.stderr, "confirmation without a marker is silent")
+        expect(all(f["check"] != "Director advertised URL" for f in json.loads(cs("doctor", "--json").stdout)),
+               "confirmed address stays quiet")
+        marker.write_text("https://old.example")
+        with sqlite3.connect(home / ".contextstack/state/director/director.sqlite") as db:
+            expect(db.execute("SELECT value FROM org_settings").fetchone() == ("https://old.example",),
+                   "doctor preserves the owner's advertised URL")
+            db.execute("UPDATE org_settings SET value = 'https://new.example.ts.net'")
+        db.close()
+        expect(all(f["check"] != "Director advertised URL" for f in json.loads(cs("doctor", "--json").stdout)),
+               "changing the restored URL to a Tailscale name clears the warning")
+        r = cs("director", "confirm-advertised-url")
+        expect(r.returncode == 0 and "https://new.example.ts.net" in r.stdout and not marker.exists(),
+               "confirmation reports the current advertised URL even if the marker is stale")
+        marker.write_text("http://100.64.0.2:1")
+        with sqlite3.connect(home / ".contextstack/state/director/director.sqlite") as db:
+            db.execute("UPDATE org_settings SET value = 'http://100.64.0.2:1'")
+        db.close()
+        r = cs("doctor", "--json")
+        expect(all(f["check"] != "Director advertised URL" for f in json.loads(r.stdout)),
+               "doctor accepts the second Director listener even when the node uses loopback")
         director_label = "com.contextstack.director-rs"
+        slog.write_text("")
+        r = cs("stop", "director")
+        expect(r.returncode == 0 and "systemctl --user disable --now %s.service" % director_label
+               in slog.read_text().splitlines(), "stop director disables and stops the unit")
+        expect("stopped and disabled" in cs("status").stdout, "status reports the persistent stop")
+        r = cs("start", "director")
+        expect(r.returncode == 0 and "systemctl --user enable --now %s.service" % director_label
+               in slog.read_text().splitlines(), "start director enables and starts the unit")
         root = home / ".contextstack"
         retained = root / "state/director/retained"
         retained.write_bytes(b"rollback data")
         args = [arg for arg in flags if arg != "--serve-director-rs"] + ["--no-serve-director-rs"]
         r, out = run_nr(home, path_shim, *args, NODE_INSTALL_PLATFORM="linux", SYSTEMCTL_SHIM_LOG=str(slog))
         expect(r.returncode == 1 and "previous Director service restored" in out.get("refused", "")
+               and "cs director set-url URL" in out["refused"]
                and (units / (director_label + ".service")).is_file()
                and json.loads((root / "config/install.json").read_text())["serve_director_rs"] is True,
                "failed remote smoke restores the original Director service on the same release: %s" % out)
+        schedule = "import sys; sys.path.insert(0, sys.argv[1]); import _node_services; _node_services.install_backup_schedule(False)"
+        r = subprocess.run([sys.executable, "-I", "-c", schedule, str(KIT / "scripts")],
+                           env=spawn_env(home, path_shim, NODE_INSTALL_PLATFORM="linux",
+                                         SYSTEMCTL_SHIM_LOG=str(slog), LOGINCTL_SHIM_LOG=str(llog)),
+                           capture_output=True, text=True, timeout=15)
+        expect(r.returncode == 0 and (units / "com.contextstack.backup.timer").is_file(),
+               "backup schedule is installed: %s" % r.stderr)
+        expect("systemctl --user enable --now com.contextstack.backup.timer" in slog.read_text().splitlines(),
+               "backup schedule enables the user timer")
+        timer = units / "com.contextstack.backup.timer"
+        service = units / "com.contextstack.backup.service"
+        r, _ = run_nr(home, path_shim, *args, "--no-smoke", NODE_INSTALL_PLATFORM="linux",
+                      SYSTEMCTL_SHIM_LOG=str(slog), INTERRUPT_RETIREMENT="1")
+        expect(json.loads((root / "config/install.json").read_text()).get("backup_cleanup_pending") is True,
+               "interrupted retirement has an explicit pending cleanup marker")
+        expect(r.returncode == 73 and timer.exists() and service.exists()
+               and json.loads((root / "config/install.json").read_text())["serve_director_rs"] is False,
+               "interrupted after recording retirement but before unloading the backup schedule")
         r, out = run_nr(home, path_shim, *args, "--no-smoke", NODE_INSTALL_PLATFORM="linux", SYSTEMCTL_SHIM_LOG=str(slog))
         expect(r.returncode == 0 and out.get("ok") is True, "disable Director on the same release: %s" % out)
+        expect("backup_cleanup_pending" not in json.loads((root / "config/install.json").read_text()),
+               "completed retirement clears the cleanup marker")
+        expect(not timer.exists() and not service.exists()
+               and "systemctl --user disable --now com.contextstack.backup.timer" in slog.read_text().splitlines(),
+               "retry finishes removing the interrupted retirement's backup schedule")
         expect("systemctl --user disable --now %s.service" % director_label in slog.read_text().splitlines()
                and not (units / (director_label + ".service")).exists(), "disable and remove the Director unit")
         r, out = run_nr(home, path_shim, "activate", RID, "--no-load", NODE_INSTALL_PLATFORM="macos")
@@ -581,12 +804,23 @@ def main():
                and json.loads((root / "config/install.json").read_text())["serve_director_rs"] is False,
                "Director data is preserved and the disabled setting is recorded")
 
-        def cs(*args, **more):
-            options = {"CS_PLATFORM": "linux", "NODE_INSTALL_PLATFORM": "linux",
-                       "SYSTEMCTL_SHIM_LOG": str(slog), "LOGINCTL_SHIM_LOG": str(llog), **more}
-            env = spawn_env(home, path_shim, **options)
-            return subprocess.run([sys.executable, "-I", str(KIT / "scripts/cs"), *args],
-                                  capture_output=True, text=True, env=env, timeout=15)
+        remote = tmp / "remote"
+        remote_token, _ = lay_out(remote, php)
+        remote_args = activate_args(remote, remote_token, php)
+        remote_args[remote_args.index("--serve-director-rs")] = "--no-serve-director-rs"
+        r, out = run_nr(remote, path_shim, *remote_args, "--no-smoke", NODE_INSTALL_PLATFORM="linux")
+        record = remote / ".contextstack/config/install.json"
+        expect(r.returncode == 0 and json.loads(record.read_text())["serve_director_rs"] is False,
+               "install a non-serving node")
+        subprocess.run([sys.executable, "-I", "-c", schedule, str(KIT / "scripts")],
+                       env=spawn_env(remote, path_shim, NODE_INSTALL_PLATFORM="linux"), check=True)
+        remote_units = remote / ".config/systemd/user"
+        releases = remote / ".contextstack/releases"
+        upgrade = "20990112-remote"
+        shutil.copytree(releases / RID, releases / upgrade, symlinks=True)
+        r, out = run_nr(remote, path_shim, "activate", upgrade, "--no-smoke", NODE_INSTALL_PLATFORM="linux")
+        expect(r.returncode == 0 and (remote_units / timer.name).exists() and (remote_units / service.name).exists(),
+               "upgrading a non-serving node preserves its independent backup schedule")
 
         gateway_unit = LABELS[0] + ".service"
         for action, state, result in (("start", "active", "started"), ("stop", "inactive", "stopped"),
@@ -618,15 +852,6 @@ def main():
                    and "Failed to connect to bus" in r.stderr and "loginctl enable-linger" in r.stderr,
                    "%s explains an unreachable manager: %s" % (args, r.stderr.strip()))
 
-        schedule = "import sys; sys.path.insert(0, sys.argv[1]); import _node_services; _node_services.install_backup_schedule(False)"
-        r = subprocess.run([sys.executable, "-I", "-c", schedule, str(KIT / "scripts")],
-                           env=spawn_env(home, path_shim, NODE_INSTALL_PLATFORM="linux",
-                                         SYSTEMCTL_SHIM_LOG=str(slog), LOGINCTL_SHIM_LOG=str(llog)),
-                           capture_output=True, text=True, timeout=15)
-        expect(r.returncode == 0 and (units / "com.contextstack.backup.timer").is_file(),
-               "backup schedule is installed: %s" % r.stderr)
-        expect("systemctl --user enable --now com.contextstack.backup.timer" in slog.read_text().splitlines(),
-               "backup schedule enables the user timer")
         linger_calls = llog.read_text().splitlines()
         expect(linger_calls and set(linger_calls) == {linger_call}, "loginctl only reads Linger")
 

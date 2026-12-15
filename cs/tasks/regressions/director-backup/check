@@ -221,7 +221,7 @@ def exercise(server, home):
         assert dump(restored / db.name) == expected
         assert (restored / "evals/nested/example").read_bytes() == EVAL
         assert not list((restored / "evals").glob("credential-*"))
-        assert {p.name for p in restored.iterdir()} == {db.name, "evals"}
+        assert {p.name for p in restored.iterdir()} == {db.name, "evals", "restore.json"}
         assert "live Director database" in cli("restore", "latest", "--to", db.parent, success=False)
         assert "live Director database" in cli("restore", "latest", "--to", db, success=False)
         assert "new or empty" in cli("restore", "latest", "--to", restored, success=False)

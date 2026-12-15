@@ -39,6 +39,7 @@ class ActionApprovalTests(unittest.TestCase):
         # execute() runs the approved command with Popen in its own process group; other
         # subprocess use (git diff for the review context) stays real.
         real_popen = subprocess.Popen
+        self.stop_group = contexts.enter_context(patch("_process_group.stop_group"))
         self.execute = Mock()
         self.execute.return_value.wait.return_value = 0
 
@@ -56,6 +57,24 @@ class ActionApprovalTests(unittest.TestCase):
         return approval.request_action(self.home, self.run, "coder", "", self.request,
                                        job="job", workspace=self.workspace,
                                        prefix=["cs-sandbox", "--policy", "policy", "--"])
+
+    def test_lane_bridge_carries_trusted_git_root_into_approved_action(self):
+        import _lane_mcp
+        common = self.home / "repo.git"
+        prefix = ["cs-sandbox", "--policy", "policy", "--"]
+        lane = dict(main=str(self.home / "main"), lane=self.workspace.name)
+        with patch.object(_lane_mcp, "HostMCPBridge") as bridge, patch("_lanes.git_common_dir", return_value=common):
+            _lane_mcp.start(self.workspace, self.run / "tmp", self.run, "coder", "job", prefix,
+                            lane)
+        view = bridge.call_args.args[0]["mcpServers"]["contextstack"]["args"][-1]
+        self.assertEqual(json.loads(view), {"path": str(common), "deny_write": [], "lane_git": lane})
+        with patch("_lanes.sandbox_read_roots", side_effect=ValueError("rewired")), self.assertRaisesRegex(ValueError, "rewired"):
+            approval.lane_context(self.run, ["git", "status"], {}, self.workspace, lane)
+        self.request["write_paths"] = [str(common / "objects")]
+        approval.execute({}, self.request, prefix, {}, view, self.workspace, self.home)
+        self.stop_group.assert_called_once_with(self.execute.return_value)
+        args = self.execute.call_args.args[0]
+        self.assertEqual(args[args.index("--repo-view") + 1], view)
 
     def test_routine_regression_sends_source_and_executes_with_only_the_grants(self):
         def director_call(method, path, *, body):

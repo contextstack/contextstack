@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """Exercise remote Director commands with an isolated install and loopback HTTP."""
 from contextlib import redirect_stderr
+import importlib.machinery
+import importlib.util
 import io
 import ipaddress
 import json
+import os
 import plistlib
+import sqlite3
 import subprocess
 import sys
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 class _Server(ThreadingHTTPServer):
@@ -27,7 +31,289 @@ sys.path.insert(0, str(CS / "scripts"))
 from cs_pair import client_token, warn_plain_http  # noqa: E402
 
 
+class MoveTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        env = patch.dict(os.environ, dict(hermetic_env(), HOME=tmp.name, NODE_INSTALL_PLATFORM="macos"), clear=True)
+        env.start()
+        cls.addClassCleanup(env.stop)
+        loader = importlib.machinery.SourceFileLoader("fixture_release", str(CS / "scripts/node-release"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        cls.nr = importlib.util.module_from_spec(spec)
+        loader.exec_module(cls.nr)
+        assert cls.nr.ROOT == Path(tmp.name) / ".contextstack"
+        release = cls.nr.RELEASES / "fixture"
+        (release / "bin").mkdir(parents=True)
+        (release / "bin/cs-director").touch()
+        (release / ".complete").touch()
+        cls.nr.CONFIG.mkdir()
+        cls.nr.DIRECTOR_RS_DATA.mkdir(mode=0o700, parents=True)
+
+    def test_activation_identity(self):
+        nr = self.nr
+        opts = {"serve_director_rs": True}
+        # Stop at service planning, before any install or service operations.
+        with patch.object(nr, "agent_specs", side_effect=AssertionError("planned")):
+            with self.assertRaisesRegex(AssertionError, "planned"):
+                nr.activate("fixture", opts)
+            with sqlite3.connect(nr.DIRECTOR_DB) as db:
+                db.execute("CREATE TABLE meta(key, value)")
+            db.close()
+            with self.assertRaisesRegex(AssertionError, "planned"):
+                nr.activate("fixture", opts)
+            nr.DIRECTOR_DB.chmod(0)
+            try:
+                with self.assertRaises(nr.Refused) as refused:
+                    if os.access(nr.DIRECTOR_DB, os.R_OK):  # root can bypass mode 000
+                        with patch.object(sqlite3, "connect", side_effect=PermissionError("Permission denied")):
+                            nr.activate("fixture", opts)
+                    else:
+                        nr.activate("fixture", opts)
+                self.assertIn(str(nr.DIRECTOR_DB), str(refused.exception))
+                self.assertRegex(str(refused.exception), "unable to open|Permission denied")
+            finally:
+                nr.DIRECTOR_DB.chmod(0o600)
+            nr.DIRECTOR_DB.write_bytes(b"not a SQLite database")
+            with self.assertRaisesRegex(nr.Refused, "not a database") as refused:
+                nr.activate("fixture", opts)
+            self.assertIn(str(nr.DIRECTOR_DB), str(refused.exception))
+            nr.DIRECTOR_DB.unlink()
+            nr.RECORD.write_text(json.dumps({"installation": "inst_old"}))
+            with self.subTest("missing"), self.assertRaisesRegex(nr.Refused, "inst_old"):
+                nr.activate("fixture", opts)
+            with self.subTest("empty override"), self.assertRaisesRegex(nr.Refused, "inst_old"):
+                nr.activate("fixture", dict(opts, installation=""))
+            self.assertFalse(nr.DIRECTOR_DB.exists())
+            with sqlite3.connect(nr.DIRECTOR_DB) as db:
+                db.execute("CREATE TABLE meta(key, value)")
+                db.execute("INSERT INTO meta VALUES ('installation', 'inst_new')")
+            db.close()
+            with self.subTest("different"), self.assertRaisesRegex(nr.Refused, "inst_old"):
+                nr.activate("fixture", opts)
+            with self.assertRaisesRegex(AssertionError, "planned"):
+                nr.activate("fixture", dict(opts, installation="inst_new"))
+            nr.RECORD.write_text(json.dumps({"installation": "inst_new"}))
+            with self.assertRaisesRegex(AssertionError, "planned"):
+                nr.activate("fixture", opts)
+
+    def test_launchd_status_timeout(self):
+        import _node_services as services
+        timeout = subprocess.CompletedProcess([], 127, "", "timed out")
+        with patch.object(services, "launchctl", return_value=timeout):
+            with self.assertRaisesRegex(services.Refused, "timed out"):
+                services.LaunchdBackend().restart_if_loaded(services.LISTEN_LABEL)
+
+    def test_retirement(self):
+        import _node_services as services
+        nr = self.nr
+        smoke = nr.RELEASES / "fixture/cs/scripts/cs_smoke.py"
+        smoke.parent.mkdir(parents=True)
+        smoke.touch()
+        label = nr.DIRECTOR_RS_LABEL
+        check = {"name": "services", "ok": True, "warning": "Director API unreachable"}
+        failed = subprocess.CompletedProcess([], 0, json.dumps({"ok": True, "checks": [check]}), "")
+        for platform in ("macos", "linux"):
+            for state in (("inactive", "failed", "active") if platform == "linux" else ("inactive", "active")):
+                running = state == "active"
+                with self.subTest(platform=platform, state=state), \
+                        patch.dict(os.environ, NODE_INSTALL_PLATFORM=platform), \
+                        patch.object(services, "launchctl") as launch, patch.object(services, "systemctl") as system, \
+                        patch.object(subprocess, "run", return_value=failed), patch.multiple(
+                            nr, current_id=lambda: "fixture", restart_window=lambda *_: nr.nullcontext(),
+                            plan_links=Mock(return_value={}), switch_current=Mock(), seed_config=Mock(),
+                            derive_models=Mock(), check_director_schema=Mock(), setup_path=Mock(),
+                            migrate_churn_dirs=Mock(), prune_bundles=Mock(), load_agent=Mock()):
+                    launch.return_value = subprocess.CompletedProcess([], 113, "", "Could not find service")
+                    system.return_value = subprocess.CompletedProcess([], 0, "", "")
+                    services.install_backup_schedule(True)
+                    backup = nr.agent_path(nr.BACKUP_LABEL)
+                    nr.RECORD.write_text('{"serve_director_rs": true}')
+                    nr.activate("fixture", {})
+                    self.assertTrue(backup.exists())
+                    nr.load_agent.reset_mock()
+                    if platform == "macos" and not running:
+                        nr.switch_current.reset_mock()
+                        timeout = subprocess.CompletedProcess([], 127, "", "timed out")
+                        with patch.object(services, "launchctl", return_value=timeout), \
+                                patch("_node_rename.migrate_config") as migrate:
+                            with self.assertRaisesRegex(nr.Refused, "timed out"):
+                                nr.activate("fixture", {"serve_director_rs": False})
+                        migrate.assert_not_called()
+                        nr.switch_current.assert_not_called()
+                    if running:
+                        def running_until_bootout(action, *args, **kwargs):
+                            if action == "bootout":
+                                launch.side_effect = None
+                            return subprocess.CompletedProcess([], 0, "\tstate = spawn scheduled", "")
+                        launch.side_effect = running_until_bootout
+                    if platform == "linux":
+                        system.return_value.stdout = "LoadState=loaded\nActiveState=active"
+
+                        def drain(*args):
+                            system.return_value.stdout = f"LoadState=loaded\nActiveState={state}"
+                            return nr.nullcontext()
+
+                        nr.restart_window = drain
+                    outcome = "restarted" if running else "kept stopped"
+                    with self.subTest("rollback message"), self.assertRaisesRegex(nr.Refused, outcome):
+                        nr.activate("fixture", {"serve_director_rs": False, "smoke": True})
+                    self.assertTrue(nr.agent_path(label).exists())
+                    self.assertEqual(any(c.args[0] == label for c in nr.load_agent.call_args_list), running)
+                    self.assertTrue(backup.exists())
+                    if platform == "linux" and not running:
+                        self.assertFalse(any(c.args[0] == "enable" and c.args[-1] == label + ".service"
+                                             for c in system.call_args_list))
+                    with patch.object(nr, "setup_path", side_effect=[OSError("path failed"), None]):
+                        with self.assertRaisesRegex(nr.Refused, "path failed"):
+                            nr.activate("fixture", {"serve_director_rs": False})
+                    self.assertTrue(nr.agent_path(label).exists())
+                    self.assertTrue(backup.exists())
+                    if platform == "linux":
+                        self.assertTrue(nr.backup_timer_path().exists())
+                    nr.activate("fixture", {"serve_director_rs": False})
+                    self.assertFalse(backup.exists())
+                    if platform == "linux":
+                        self.assertFalse(nr.backup_timer_path().exists())
+                        system.assert_any_call("disable", "--now", nr.BACKUP_LABEL + ".timer")
+                    else:
+                        launch.assert_any_call("bootout", f"gui/{os.getuid()}/{nr.BACKUP_LABEL}", timeout=10)
+                    # An existing backup schedule on a non-serving node is independent.
+                    services.install_backup_schedule(True)
+                    nr.activate("fixture", {"serve_director_rs": False})
+                    self.assertTrue(backup.exists())
+
+    def test_retirement_hint(self):
+        check = {"name": "services", "ok": True, "warning": "Director API unreachable"}
+        smoke = subprocess.CompletedProcess([], 0, json.dumps({"ok": True, "checks": [check]}), "")
+        with self.assertRaisesRegex(self.nr.SmokeFailed, "cs director set-url URL"):
+            self.nr.smoke_warnings(smoke, {}, disabling_director=True)
+
+
 class RemoteDirectorTest(unittest.TestCase):
+    def test_mcp_retries_unreachable_installation(self):
+        from cs_mcp import Director, Refused
+
+        url = "https://director.example.invalid"
+        with TemporaryDirectory() as tmp, patch("cs_director.probe") as probe:
+            root = Path(tmp)
+            (root / "config").mkdir()
+            paired = root / "config/client-credential.json"
+            paired.write_text(json.dumps({"director": url, "token": "csd_fixture", "installation": "inst_a"}))
+            probe.side_effect = [{}, {}, {"installation": "inst_a"}]
+            with redirect_stderr(io.StringIO()) as startup:
+                director = Director.configured(root, url)
+            self.assertIn("unreachable", startup.getvalue())
+            self.assertNotIn("pair", startup.getvalue())
+            with self.assertRaisesRegex(Refused, "unreachable") as failure:
+                director.token()
+            self.assertNotIn("pair", str(failure.exception))
+            self.assertEqual(director.token(), "csd_fixture")
+            self.assertEqual(director.token(), "csd_fixture")
+            self.assertEqual(probe.call_count, 3)
+
+    def test_mcp_reprobes_after_legacy_authentication_timeout(self):
+        from cs_mcp import Director
+
+        url = "https://director.example.invalid"
+        with TemporaryDirectory() as tmp, patch("cs_director.probe") as probe, \
+                patch("cs_pair.director_opener") as opener, redirect_stderr(io.StringIO()) as note:
+            root = Path(tmp)
+            (root / "config").mkdir()
+            paired = root / "config/client-credential.json"
+            original = json.dumps({"director": url, "token": "csd_fixture"})
+            paired.write_text(original)
+            probe.side_effect = [{"installation": "replacement"}, {"installation": "original"}]
+            request = opener.return_value.open
+            request.side_effect = TimeoutError()
+            director = Director.configured(root, url)
+            self.assertIn("unreachable", note.getvalue())
+            self.assertEqual(paired.read_text(), original)
+            request.side_effect = None
+            request.return_value.__enter__.return_value.configure_mock(
+                status=200, headers={"ContextStack-Installation": "original"})
+            self.assertEqual(director.token(), "csd_fixture")
+            self.assertEqual(json.loads(paired.read_text())["installation"], "original")
+
+    def test_legacy_pairing_requires_authenticated_installation(self):
+        from urllib.error import HTTPError
+
+        url = "https://director.example.invalid"
+        with TemporaryDirectory() as tmp, patch("cs_pair.director_opener") as opener:
+            root = Path(tmp)
+            (root / "config").mkdir()
+            paired = root / "config/client-credential.json"
+            original = json.dumps({"director": url, "token": "csd_fixture"})
+            for status, installation, message in [
+                (401, "replacement", "pairing.*does not match.*Re-pair"),
+                (403, "replacement", "pairing.*does not match.*Re-pair"),
+                (503, "replacement", "HTTP 503"),
+                (200, "other", "installation"),
+                (200, None, "installation"),
+                (0, None, "unreachable"),
+            ]:
+                with self.subTest(status=status, installation=installation), redirect_stderr(io.StringIO()) as note:
+                    paired.write_text(original)
+                    request = opener.return_value.open
+                    headers = {"ContextStack-Installation": installation} if installation else {}
+                    if status == 200:
+                        request.side_effect = None
+                        request.return_value.__enter__.return_value.configure_mock(status=status, headers=headers)
+                    elif status:
+                        request.side_effect = HTTPError(url, status, "refused", headers, None)
+                    else:
+                        request.side_effect = TimeoutError()
+                    with self.assertRaisesRegex(ValueError, message):
+                        client_token(root, url, installation_for=lambda _: "replacement")
+                    self.assertEqual(paired.read_text(), original)
+                    self.assertEqual(note.getvalue(), "")
+
+    def test_legacy_pairing_pins_first_installation(self):
+        url = "https://director.example.invalid"
+        with TemporaryDirectory() as tmp, redirect_stderr(io.StringIO()) as note:
+            root = Path(tmp)
+            (root / "config").mkdir()
+            paired = root / "config/client-credential.json"
+            record = {"director": url, "token": "csd_fixture", "name": "fixture"}
+            paired.write_text(json.dumps(record))
+            with self.assertRaisesRegex(ValueError, "unreachable"):
+                client_token(root, url, installation_for=lambda _: None)
+            self.assertEqual(json.loads(paired.read_text()), record)
+            with patch("cs_director.probe", return_value={"installation": "inst_a"}), \
+                    patch("cs_pair.director_opener") as opener:
+                request = opener.return_value.open
+                request.return_value.__enter__.return_value.configure_mock(
+                    status=200, headers={"ContextStack-Installation": "inst_a"})
+                self.assertEqual(client_token(root, url), record["token"])
+                self.assertEqual(client_token(root, url), record["token"])
+            request.assert_called_once()
+            sent = request.call_args.args[0]
+            self.assertEqual(sent.full_url, url + "/api/v1/client/me")
+            self.assertEqual(sent.get_header("Authorization"), "Bearer " + record["token"])
+            self.assertEqual(json.loads(paired.read_text()), dict(record, installation="inst_a"))
+            self.assertEqual(paired.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(len(note.getvalue().splitlines()), 1)
+            self.assertIn("installation", note.getvalue())
+            with self.assertRaisesRegex(ValueError, "different installation"):
+                client_token(root, url, installation_for=lambda _: "inst_b")
+
+    def test_pair_accept_without_installation_confirms_issued_token(self):
+        from cs_pair import accept
+
+        url = "https://director.example.invalid"
+        with TemporaryDirectory() as tmp, patch("cs_pair.post", return_value={"token": "csd_fixture"}), \
+                patch("cs_pair.endpoint_installation", return_value="inst_a"), \
+                patch("cs_pair.director_opener") as opener:
+            cs = Mock(CONFIG=Path(tmp), Stop=RuntimeError)
+            request = opener.return_value.open
+            request.return_value.__enter__.return_value.configure_mock(
+                status=200, headers={"ContextStack-Installation": "inst_b"})
+            with self.assertRaisesRegex(RuntimeError, "installation"):
+                accept(cs, Mock(director=url, accept="fixture"))
+            self.assertEqual(request.call_args.args[0].get_header("Authorization"), "Bearer csd_fixture")
+            self.assertFalse((cs.CONFIG / "client-credential.json").exists())
+
     def test_local_tls_owner_credential_matches_loopback_alias(self):
         with TemporaryDirectory(prefix="director-tls-") as tmp:
             home = Path(tmp)
@@ -178,12 +464,13 @@ class RemoteDirectorTest(unittest.TestCase):
             }))
             restart_log = home / "restarts"
 
-            def cs(*args, stdin="", stop_before=""):
+            def cs(*args, stdin="", stop_before="", platform="macos", fail_restart=False):
                 env = hermetic_env()
-                env.update(HOME=str(home), CS_PLATFORM="macos", NO_PROXY="127.0.0.1,localhost")
+                env.update(HOME=str(home), CS_PLATFORM=platform, NO_PROXY="127.0.0.1,localhost",
+                           FAIL_RESTART=str(int(fail_restart)))
                 # The lane sandbox protects *.env basenames, including in a fake home.
                 runner = """
-import importlib.machinery, importlib.util, json, subprocess, sys
+import importlib.machinery, importlib.util, json, os, subprocess, sys
 from pathlib import Path
 loader = importlib.machinery.SourceFileLoader("fixture_cs", sys.argv[1])
 cs = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
@@ -197,10 +484,16 @@ def launchctl(action, *args, **kwargs):
         receiver = json.loads((cs.CONFIG / "policy/spool.json").read_text())["receiver"]
         with Path(sys.argv[4]).open("a") as log:
             print(args[-1].rsplit("/", 1)[-1], receiver["url"], file=log)
+        if os.environ["FAIL_RESTART"] == "1" and args[-1].endswith("node-listen"):
+            return subprocess.CompletedProcess([], 127, "", "timed out after 10 seconds")
     return subprocess.CompletedProcess([], 0, "", "")
 cs.service_module().launchctl = launchctl
+def systemctl(action, unit):
+    assert action == "try-restart"
+    return launchctl("kickstart", unit.removesuffix(".service"))
+cs.service_module().systemctl = systemctl
 client_web_env = cs.client_web_env
-cs.client_web_env = lambda: client_web_env({"EnvironmentVariables": {"DIRECTOR_ENV_FILE": sys.argv[3]}})
+cs.client_web_env = lambda *args: client_web_env({"EnvironmentVariables": {"DIRECTOR_ENV_FILE": sys.argv[3]}})
 cs.curl = lambda url, *a, **kw: (0, "")
 cs.run = lambda *a, **kw: subprocess.CompletedProcess([], 1, "", "")
 cs.land_check_findings = cs.cli_pin_findings = cs.toolchain_findings = lambda: []
@@ -218,6 +511,26 @@ sys.exit(cs.main(sys.argv[6:]))
                 return subprocess.run([sys.executable, "-I", "-c", runner, str(CS / "scripts/cs"),
                                        str(node_env), str(web), str(restart_log), stop_before, *args],
                                       env=env, input=stdin, capture_output=True, text=True, timeout=45)
+
+            director_agent = agents / "com.contextstack.director-rs.plist"
+            director_agent.write_bytes(plistlib.dumps({"ProgramArguments": ["cs-director", "serve"]}))
+            record = config / "install.json"
+            record.write_text(json.dumps(dict(stored[record], installation="inst_old")))
+            for action in ("start", "restart"):
+                result = cs(action, "director")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("inst_old", result.stdout + result.stderr)
+            record.write_text(json.dumps(stored[record]))
+            db = owner.parent / "director.sqlite"
+            db.write_bytes(b"not a SQLite database")
+            for args in (("start", "director"), ("restart", "director"), ("status",), ("doctor",)):
+                result = cs(*args)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(str(db), result.stderr)
+                self.assertIn("not a database", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+            db.unlink()
+            director_agent.unlink()
 
             def data(*args):
                 result = cs(*args, "--json")
@@ -265,10 +578,18 @@ sys.exit(cs.main(sys.argv[6:]))
                         path.write_bytes(content)
                     restart_log.unlink()
 
-                changed = cs("director", "set-url", remote + "/")
-                self.assertEqual(changed.returncode, 0, changed.stderr)
+                for label in ("node", "client-web"):
+                    (agents / f"com.contextstack.{label}.plist").write_bytes(plistlib.dumps({
+                        "ProgramArguments": [str(root / "current/fixture")],
+                    }))
+                changed = cs("director", "set-url", remote + "/", fail_restart=True)
+                self.assertEqual(changed.returncode, 1, changed.stderr)
+                self.assertIn(f"Retry cs director set-url {remote}", changed.stderr)
                 self.assertFalse(any(status_authenticated), "move probes must be anonymous")
-                self.assertEqual(restart_log.read_text(), f"com.contextstack.node-listen {remote}\n")
+                self.assertIn("warning", changed.stderr)
+                self.assertIn("timed out", changed.stderr)
+                self.assertEqual(restart_log.read_text(), f"com.contextstack.node-listen {remote}\n"
+                                 f"com.contextstack.client-web {remote}\n")
                 for path, expected in stored.items():
                     repointed = expected.get("installation") == "fixture-install" or path.name in {"install.json", "spool.json"}
                     if path.parent.name in {"second", "wake", "legacy"} or path.name == "hosted-lead.json":
@@ -287,6 +608,17 @@ sys.exit(cs.main(sys.argv[6:]))
                 self.assertEqual(web.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(owner.read_bytes(), before[owner])
                 self.assertIn("already set", cs("director", "set-url", remote).stdout)
+
+                units = home / ".config/systemd/user"
+                units.mkdir(parents=True)
+                for label in ("node", "node-listen", "client-web"):
+                    (units / f"com.contextstack.{label}.service").write_text(f"ExecStart={root}/current/fixture")
+                restart_log.unlink()
+                retry = cs("director", "set-url", remote, platform="linux", fail_restart=True)
+                self.assertEqual(retry.returncode, 1, retry.stderr)
+                self.assertIn("systemctl --user try-restart", retry.stderr)
+                self.assertEqual(restart_log.read_text(), f"com.contextstack.node-listen {remote}\n"
+                                 f"com.contextstack.client-web {remote}\n")
 
                 old_server.installation = "other-install"
                 legacy = root / "state/fixture-sessions/second/meta.json"
@@ -359,8 +691,25 @@ sys.exit(cs.main(sys.argv[6:]))
                 self.assertNotIn("plain HTTP", accepted.stderr)
                 self.assertEqual(json.loads((config / "client-credential.json").read_text())["installation"],
                                  "fixture-install")
+                installation[0] = "replacement"
+                before = paired.read_bytes()
+                status_authenticated.clear()
+                refused = cs("director", "set-url", remote)
+                rejected = cs("mcp", stdin=call)
+                with self.subTest(command="set-url"):
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertIn("installation", refused.stderr)
+                    self.assertEqual(paired.read_bytes(), before)
+                with self.subTest(command="mcp"):
+                    self.assertEqual(len(client_bearers), 0, "sent a token to a replacement installation")
+                    self.assertEqual(status_authenticated, [False, False])
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn("installation", rejected.stderr)
+                installation[0] = "fixture-install"
+                status_authenticated.clear()
                 mcp = cs("mcp", stdin=call)
                 self.assertEqual(mcp.returncode, 0, mcp.stderr)
+                self.assertEqual(status_authenticated, [False])
                 self.assertFalse(json.loads(mcp.stdout)["result"]["isError"])
                 self.assertEqual(client_bearers, [f"Bearer {paired_token}"])
                 redirect.append("/api/v1/client/redirected")
@@ -386,7 +735,9 @@ sys.exit(cs.main(sys.argv[6:]))
                 self.assertEqual(loopback.returncode, 0, loopback.stderr)
                 self.assertFalse(json.loads(loopback.stdout)["result"]["isError"])
                 self.assertEqual(client_bearers[before:], ["Bearer csl_fixture-stale-owner"])
-                smoke = data("smoke")
+                smoke = data("smoke", "--agents", "codex")
+                self.assertIn("agents were not tested", smoke["skipped"])
+                self.assertIn("agents were not tested", cs("smoke", "--agents", "codex").stdout)
                 self.assertTrue(smoke["ok"])
                 self.assertEqual([row["name"] for row in smoke["checks"]], ["services"])
             finally:

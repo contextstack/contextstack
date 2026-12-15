@@ -60,6 +60,8 @@ impl Cell<'_> {
         }
         if let Some(lane) = lane {
             state["harness_lane"] = lane;
+        } else if sp.repo_read_only {
+            state["repo_read_only"] = json!(true);
         }
         if let Some(intent) = &sp.intent {
             state["intent"] = json!(intent);

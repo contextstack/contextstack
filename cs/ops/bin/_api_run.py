@@ -50,7 +50,11 @@ def finish_harness(code_root, run_dir, receipt, *, foreground=False, lane_bindin
                 raise ValueError("harness receipt has no frozen stimulus")
             trace = dict(receipt["trace"]["harness_trace"],
                          finalization_started=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"))
-            write_atomic(terminal, json.dumps(dict(row, harness_trace=trace, check_window=window)))
+            terminal_row = dict(row, harness_trace=trace, check_window=window)
+            if lane and lane.get("setup_skipped"):
+                from _lanes import add_setup_note
+                add_setup_note(terminal_row, lane)
+            write_atomic(terminal, json.dumps(terminal_row))
     pending = {"ok": False, "state": "pending", "verdict": row["verdict"], "stop": row["stop"]}
     if foreground and receipt["finish"]["defer"]:
         return pending
@@ -335,7 +339,7 @@ def _launch(code_root, runner, args, locks):
             common = git_common_dir(main)
             git_reads = [common / name for name in ("config", "HEAD", "objects", "refs", "packed-refs", "shallow")]
             env["CS_HARNESS_SANDBOX"] = json.dumps(dict(
-                path=str(gitdir), deny_write=[],
+                path=str(gitdir), deny_write=[str(common)], lane_git=dict(main=str(main), lane=lane),
                 read_roots=[str(path) for path in git_reads if path.exists()] + list(discover()),
                 read_links=[str(path) for path in discover_sandbox_links()]))
             with harness_lane_env(workspace, env.get("PATH", ""), sandboxed=True) as toolchain:

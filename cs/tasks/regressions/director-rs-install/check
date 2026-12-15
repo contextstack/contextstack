@@ -304,9 +304,21 @@ def part_cs(home, shim, root, data):
     r = cs("restart", "director")
     expect(r.returncode == 0 and "launchctl kickstart -k gui/%d/%s" % (os.getuid(), LABEL) in (shim / "calls.log").read_text(),
            "cs restart director: kickstart -k")
+    loaded = shim / "loaded" / LABEL
+    disabled = shim / ("disabled-" + LABEL)
+    (shim / "deny-bootout").touch()
     r = cs("stop", "director")
-    expect(r.returncode == 0 and "launchctl bootout gui/%d/%s" % (os.getuid(), LABEL) in (shim / "calls.log").read_text(),
-           "cs stop director: bootout")
+    expect(r.returncode != 0 and loaded.exists() and "still loaded" in r.stdout + r.stderr,
+           "cs stop director fails if bootout leaves the service loaded")
+    (shim / "deny-bootout").unlink()
+    r = cs("stop", "director")
+    expect(r.returncode == 0 and not loaded.exists() and disabled.exists() and "now down" in r.stdout,
+           "cs stop director unloads and disables the service")
+    expect("stopped and disabled" in cs("status").stdout, "cs status reports the persistent stop")
+    r = cs("start", "director")
+    expect(r.returncode == 0 and loaded.exists() and not disabled.exists() and "now up" in r.stdout,
+           "cs start director re-enables and loads the service")
+    expect(cs("stop", "director").returncode == 0 and not loaded.exists(), "Director stops again after start")
     (shim / "http.json").write_text("[]")
     r = cs("doctor", "--json")
     found = {f["check"]: f for f in json.loads(r.stdout or "[]")}

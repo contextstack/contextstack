@@ -8,6 +8,8 @@ use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod support;
+
 #[test]
 fn hostile_executor_cannot_read_credentials_or_modify_protected_paths()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -114,7 +116,7 @@ fn kernel_probe() -> Result<(), Box<dyn std::error::Error>> {
 
 fn executor_command(request: &serde_json::Value) -> Command {
     let policy = concat!(env!("CARGO_MANIFEST_DIR"), "/../cs/policy/sandbox.json");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cs-sandbox"));
+    let mut command = Command::new(support::bin_path());
     command.args([
         "--policy",
         policy,

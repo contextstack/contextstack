@@ -84,7 +84,7 @@ def record_process_evidence(run_dir, rows):
 
 @contextmanager
 def check_environment(env, scratch):
-    git_env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    git_env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0"}
     for key in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
         if key in os.environ:
             git_env[key] = os.environ[key]
@@ -139,12 +139,16 @@ def gate_check(run_dir, ws, lane, env, window, deadline, run):
         if config["path"] != Path(lane["main"]) or ws == config["path"]:
             raise ValueError("gate workspace does not match the configured lane")
         assert_lane_git_pointer(ws, config["path"], lane["lane"])
+        tree = candidate_tree(lane)
         with lane_grader(lane, ws, run_dir) as grader:
             paths = workspace_changed_paths(ws, lane["grader_base_sha"], lane_ctx=lane, env=env)
             steps = select_steps(lane["repo"], config, paths, ws, frozen_root=grader.root if grader else None)
             limit = min(window, int(config["gate_timeout_s"]))
-            return run_steps(steps, partial(run, grader=grader), remaining_check_time(limit, deadline), grader)
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            gate = run_steps(steps, partial(run, grader=grader), remaining_check_time(limit, deadline), grader)
+            return dict(gate, candidate_tree=tree)
+    except Cancelled:
+        raise
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
         return {"steps": [step("gate setup", [], exit=1, seconds=0, tail=redact(str(error)))], "verdict": "fail"}
 
 
@@ -158,6 +162,21 @@ class Check:
     resource: dict | None = None
     grader: dict | None = None
     read_only_failure: bool = False
+    candidate_tree: str | None = None
+
+
+def candidate_tree(lane):
+    return _lanes.lane_worktree_tree(lane["main"], lane["lane"], Path(lane["path"]))
+
+
+def tree_failure(lane, expected):
+    if not expected:
+        return "passing lane check has no recorded candidate tree"
+    try:
+        if candidate_tree(lane) != expected:
+            return "lane candidate tree changed since the check"
+    except (OSError, _lanes.LaneError, subprocess.CalledProcessError) as error:
+        return redact(f"cannot verify checked lane tree: {error}")
 
 
 def interrupted_check(error):
@@ -168,17 +187,23 @@ def interrupted_check(error):
     return Check(124, output(error.stdout), output(error.stderr), stop, redact(str(error)))
 
 
-def record_check(run_dir, row, window, run, *, recover=False, hosted=False):
+def record_check(run_dir, row, window, run, *, recover=False, hosted=False, lane=None):
     # Persist the raw exit distinction and separately redacted streams before check.json.
     # Publication and failure notes use these even when a retry follows a completed check.
     path = run_dir / "execution-check.json"
-    if recover and path.is_file():
+    existing = recover and path.is_file()
+    if existing:
         check = Check(**json.loads(path.read_text()))
     else:
         check = collect_check(run)
-        if recover:
-            check.stdout, check.stderr = redact(check.stdout), redact(check.stderr)
-            write_atomic(path, json.dumps(asdict(check)).encode())
+    if lane and check.returncode == 0 and (reason := tree_failure(lane, check.candidate_tree)):
+        check.returncode, check.stdout, check.stderr = 1, "", reason
+        if check.grader:
+            check.grader["check_summary"] = "fail"
+        existing = False
+    if recover and not existing:
+        check.stdout, check.stderr = redact(check.stdout), redact(check.stderr)
+        write_atomic(path, json.dumps(asdict(check)).encode())
     if check.grader:
         row.update(check.grader)
     if check.resource:
@@ -186,7 +211,7 @@ def record_check(run_dir, row, window, run, *, recover=False, hosted=False):
     if not (hosted and check.interruption):
         _run_record.check_json(run_dir, row["stimulus_sha"], window,
                                -1 if check.interruption else check.returncode, check.stdout + check.stderr,
-                               grader=check.grader)
+                               grader=check.grader, candidate_tree=check.candidate_tree, replace=bool(lane))
     return check
 
 
@@ -220,9 +245,13 @@ def compare_lane(run_dir, ws, lane, baseline, timeout):
 
 def footer(run_dir, stop, verdict, row):
     path = run_dir / "transcript.md"
-    if path.is_file() and re.search(r"\n---\nstop [^\n]+ · verdict \*\*(pass|fail|void)\*\* · turns \d+ · tools \d+ · cost [^\n]+\n\Z".encode(),
-                                    path.read_bytes()):
-        return
+    if path.is_file():
+        body = path.read_bytes()
+        prior = re.search(r"\n---\nstop [^\n]+ · verdict \*\*(pass|fail|void)\*\* · turns \d+ · tools \d+ · cost [^\n]+\n\Z".encode(), body)
+        if prior:
+            if prior[1] == verdict.encode() or (run_dir / "evidence/manifest.json").exists():
+                return
+            write_atomic(path, body[:prior.start()])
     _run_record.footer(run_dir, stop, verdict, row)
 
 
@@ -257,6 +286,8 @@ def publish(run_dir, ws, row, chk, verdict, stop, run_op, code_root, emit, *, la
     }
     if lane:
         payload.update(archive="changed_files", lane_git={key: lane[key] for key in ("main", "lane")})
+        if verdict == "pass":
+            payload["checked_tree"] = chk.candidate_tree
     if chk.read_only_failure:
         payload["archive"] = "omit"
     published, error = run_op(code_root, "publish-evidence", payload)
@@ -305,22 +336,25 @@ def committed_effect(run_dir, head, message, recover):
     raise ValueError("workspace HEAD changed while finishing the receipt")
 
 
+def commit_checked_lane(run_dir, ws, lane, message, tree, *, recover):
+    if not tree:
+        raise _lanes.LaneError("passing lane check has no recorded candidate tree")
+    main, name = lane["main"], lane["lane"]
+    head = partial(_lanes.lane_git, main, name, ws)
+    prior = committed_effect(run_dir, head, message, recover)
+    if prior:
+        if _lanes.lane_out(main, name, ws, "rev-parse", prior + "^{tree}") != tree:
+            raise _lanes.LaneError("recovered lane commit differs from checked tree")
+        return prior
+    return _lanes.commit_lane(ws, message, main=main, lane=name, run_dir=run_dir, checked_tree=tree)
+
+
 def lane_unchanged(ws, lane, base):
     """Compare the tree commit_lane would record, without staging into the lane's index."""
-    git = partial(_lanes.lane_git, lane["main"], lane["lane"], ws)
     try:
-        base_tree = git("rev-parse", "--verify", base + "^{tree}")
-        current_index = git("write-tree")
-        if base_tree.returncode or current_index.returncode:
-            return False
-        with tempfile.TemporaryDirectory(prefix="cs-lane-tree-") as tmp:
-            index = Path(tmp) / "index"
-            if git("read-tree", current_index.stdout.strip(), index=index).returncode:
-                return False
-            if git(*_lanes.LANE_ADD, index=index).returncode:
-                return False
-            tree = git("write-tree", index=index)
-            return tree.returncode == 0 and tree.stdout.strip() == base_tree.stdout.strip()
+        main, name = lane["main"], lane["lane"]
+        base_tree = _lanes.lane_out(main, name, ws, "rev-parse", "--verify", base + "^{tree}")
+        return _lanes.lane_worktree_tree(main, name, ws) == base_tree
     except _lanes.LaneError:
         return False
 
@@ -362,10 +396,8 @@ def task(run_dir, ws, row, check, emit, run_op, code_root, native_stop,
         emit("pass", "done")
     if lane:  # the lane branch keeps the work; the repo's gate runs when it lands (_lanes.land)
         message = "lane %s: %s (%s)" % (lane["lane"], task_name, run_id)
-        head = partial(_lanes.lane_git, lane["main"], lane["lane"], ws)
         try:
-            lane["commit"] = committed_effect(run_dir, head, message, recover) or _lanes.commit_lane(
-                ws, message, main=lane["main"], lane=lane["lane"])
+            lane["commit"] = commit_checked_lane(run_dir, ws, lane, message, chk.candidate_tree, recover=recover)
         except _lanes.LaneError as error:
             emit("fail", "harvest", extra={"note": str(error)})
         row["lane"]["commit"] = lane["commit"]
@@ -521,15 +553,34 @@ def finish_receipt(code_root, run_dir, receipt, *, lane_exit=None):
         observed = dict(receipt["trace"])
         if "observed_trace" in observed:
             observed["observed_trace"] = dict(observed["observed_trace"], finalization_started=_run_record.trace_clock())
-        if lane_exit is None and lane and (reason := _lanes.lane_loss(lane)):
-            lane_exit = "workspace", reason
-        if lane_exit:
-            stop, reason = lane_exit
+
+        def void_lane(stop, reason):
             for key in ("branch", "lane"):
                 row.pop(key, None)
             (run_dir / "check.json").unlink(missing_ok=True)
             return emit(code_root, run_dir, ws, row, receipt["spec_id"], receipt["task_ref"],
                         started, window, "void", stop, {"reason": reason}, observed_trace=observed)
+
+        if lane_exit is None and lane and (reason := _lanes.lane_loss(lane)):
+            lane_exit = "workspace", reason
+        if lane_exit:
+            return void_lane(*lane_exit)
+
+        # Receipts can outlive a sandbox upgrade. Keep the caller's restrictions,
+        # but derive the lane grant and Git reads from the validated workspace.
+        caller = dict(sandbox["caller"])
+        caller.pop("lane", None)
+        if lane:
+            from _estate_io import native_caller
+            try:
+                current, reads = native_caller({}, Path.home(), run_dir, ws, run_dir / "tmp", lane)
+            except (OSError, _lanes.LaneError) as error:
+                row["note"] = redact(f"Cannot rebuild lane sandbox grant: {error}")
+                return void_lane("workspace", "lane_superseded")
+            caller["lane"] = current["lane"]
+            # Profiled receipts use this field for protected files inside the workspace.
+            if mode != "profiled":
+                sandbox = dict(sandbox, read_roots=reads)
 
         protected = run_dir / sandbox["protected"] if sandbox["protected"] else None
         env = allowlist_env(sandbox["env_drop"], run_dir / "tmp", ws)
@@ -552,7 +603,7 @@ def finish_receipt(code_root, run_dir, receipt, *, lane_exit=None):
             try:
                 with check_environment(grader.environment(env) if grader else env, "/tmp") as child_env:
                     command = check_command(run_dir / "stimulus/check", ws, Path.home(),
-                                            sandbox["read_roots"], sandbox["caller"], env["TMPDIR"],
+                                            sandbox["read_roots"], caller, env["TMPDIR"],
                                             grader=grader.root if grader else None,
                                             check_scratch=child_env["TMPDIR"])
                     done = run_process(command, str(grader.root if grader else ws), child_env, timeout, memory_cap_mb=settings["memory_cap_mb"],
@@ -581,6 +632,7 @@ def finish_receipt(code_root, run_dir, receipt, *, lane_exit=None):
                         if failure:
                             return failure
                         remaining -= time.monotonic() - began
+                    tree = candidate_tree(lane) if lane else None
                     with lane_grader(lane, ws, run_dir) as grader:
                         timeout = remaining_check_time(remaining, deadline)
                         if timeout <= 0:
@@ -590,17 +642,20 @@ def finish_receipt(code_root, run_dir, receipt, *, lane_exit=None):
                                 run = partial(profiled_check, timeout)
                             else:
                                 run = partial(sandboxed_check, run_dir, ws, env, timeout, settings["memory_cap_mb"],
-                                              code_root / sandbox["policy"], sandbox["caller"],
+                                              code_root / sandbox["policy"], caller,
                                               sandbox["read_roots"], protected)
                             chk = collect_check(partial(run, grader=grader) if grader else run)
                         if grader:
                             chk.grader = grader.report(chk.stdout + "\n" + chk.stderr,
                                                        -1 if chk.interruption else chk.returncode)
+                        chk.candidate_tree = tree
                         return chk
-                except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                except Cancelled:
+                    raise
+                except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
                     return Check(1, "", redact(str(error)), "check_error")
 
-            return record_check(run_dir, row, window, run_with_grader, recover=True, hosted=mode == "hosted")
+            return record_check(run_dir, row, window, run_with_grader, recover=True, hosted=mode == "hosted", lane=lane)
 
         paths = partial(changed_paths, ws, row["base_sha"], lane, env=env)
         run_op = partial(estate_run_op, env=trusted_op_env(env))
@@ -618,15 +673,19 @@ def finish_receipt(code_root, run_dir, receipt, *, lane_exit=None):
                     def run_step(step, timeout, *, grader):
                         return sandboxed_check(
                             run_dir, ws, env, timeout, settings["memory_cap_mb"],
-                            code_root / sandbox["policy"], sandbox["caller"], sandbox["read_roots"], protected,
+                            code_root / sandbox["policy"], caller, sandbox["read_roots"], protected,
                             grader=grader, step=step,
                         )
 
                     gate = gate_check(run_dir, ws, lane, env, window, settings.get("deadline"), run_step)
-                    write_atomic(gate_path, (json.dumps(gate) + "\n").encode())
+                if gate["verdict"] == "pass" and (reason := tree_failure(lane, gate.get("candidate_tree"))):
+                    gate.update(verdict="fail", complete=False)
+                    gate["steps"].append(dict(name="verify checked tree", command=[], exit=1, seconds=0, tail=reason))
+                write_atomic(gate_path, (json.dumps(gate) + "\n").encode())
                 verdict = gate["verdict"]
                 _run_record.check_json(run_dir, row["stimulus_sha"], window, int(verdict != "pass"),
-                                       "\n".join(item["tail"] for item in gate["steps"]))
+                                       "\n".join(item["tail"] for item in gate["steps"]),
+                                       candidate_tree=gate.get("candidate_tree"), replace=True)
                 conclude(verdict, "done" if verdict == "pass" else "check")
             elif mode == "semantic":
                 semantic(row, check, conclude, paths, settings["grant_paths"], started)

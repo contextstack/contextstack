@@ -166,7 +166,7 @@ def render(route, name, state):
             stack.enter_context(patch.object(lanes, 'git_common_dir', lambda _: common))
             stack.enter_context(patch.object(lanes, 'assert_lane_git_pointer', lambda *_: gitdir))
             stack.enter_context(patch.object(lanes, 'assert_lane_refs', lambda *_: None))
-            stack.enter_context(patch.object(lanes, 'prepare_lane_refs', lambda *_: None))
+            stack.enter_context(patch.object(lanes, 'assert_lane_git_admin', lambda *_: None))
             stack.enter_context(patch.object(lanes, 'worktrees', lambda _: [str(WS), str(V / 'other-lane')]))
             read_roots.extend((common, gitdir))
         # Staged links are the real template's source targets; production resolves

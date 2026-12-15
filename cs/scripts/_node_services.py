@@ -373,6 +373,8 @@ class LaunchdBackend:
 
     def load(self, label, path, changed, restart):
         domain = "gui/%d" % os.getuid()
+        if label == DIRECTOR_RS_LABEL:
+            self._set_enabled(f"{domain}/{label}", True)
         loaded = launchctl("print", "%s/%s" % (domain, label)).returncode == 0
         if changed or not loaded:
             if loaded:
@@ -391,13 +393,14 @@ class LaunchdBackend:
 
     def unload(self, label, *, require_stopped=False):
         target = "gui/%d/%s" % (os.getuid(), label)
-        launchctl("bootout", target)
+        result = launchctl("bootout", target, timeout=10)
         for _ in range(20):
-            if launchctl("print", target).returncode != 0:
+            if self.is_stopped(label):
                 return
             time.sleep(0.5)
         if require_stopped:
-            raise Refused(f"could not stop {label}")
+            detail = (result.stderr or result.stdout).strip() if result.returncode else ""
+            raise Refused(f"{label} still loaded after launchctl bootout" + (f": {detail}" if detail else ""))
 
     def restart(self, label):
         target = "gui/%d/%s" % (os.getuid(), label)
@@ -405,19 +408,52 @@ class LaunchdBackend:
         if result.returncode:
             raise Refused("launchctl kickstart %s failed: %s" % (target, (result.stderr or result.stdout).strip()))
 
+    def is_stopped(self, label):
+        # A loaded job can be between spawns even when it has no running process.
+        result = launchctl("print", "gui/%d/%s" % (os.getuid(), label), timeout=10)
+        if result.returncode == 0:
+            return False
+        if self._not_found(result):
+            return True
+        message = (result.stderr or result.stdout or "").strip()
+        raise Refused(f"launchctl print failed: {message or result.returncode}")
+
+    @staticmethod
+    def _not_found(result):
+        return result.returncode == 113 or "Could not find service" in (result.stderr or result.stdout or "")
+
     def restart_if_loaded(self, label):
-        if launchctl("print", "gui/%d/%s" % (os.getuid(), label), timeout=10).returncode == 0:
+        if not self.is_stopped(label):
             self.restart(label)
 
     def control(self, action, label, path):
+        target = "gui/%d/%s" % (os.getuid(), label)
         if action == "stop":
-            self.unload(label)
+            if label == DIRECTOR_RS_LABEL:
+                self._set_enabled(target, False)
+            self.unload(label, require_stopped=True)
             return "booted out"
-        launchctl("enable", "gui/%d/%s" % (os.getuid(), label), timeout=10)
+        if label != DIRECTOR_RS_LABEL:
+            self._set_enabled(target, True)
         return self.load(label, path, False, action == "restart")
 
+    @staticmethod
+    def _set_enabled(target, enabled):
+        command = "enable" if enabled else "disable"
+        result = launchctl(command, target, timeout=10)
+        if result.returncode:
+            raise Refused(f"launchctl {command} {target} failed: {(result.stderr or result.stdout).strip()}")
+
+    def disabled(self, label):
+        result = launchctl("print-disabled", "gui/%d" % os.getuid(), timeout=10)
+        pattern = rf'^\s*"{re.escape(label)}"\s*=>\s*(?:disabled|true)\s*$'
+        if result.returncode:
+            return None
+        return bool(re.search(pattern, result.stdout, re.MULTILINE))
+
     def status(self, label, view, data, problems):
-        r = launchctl("print", "gui/%d/%s" % (os.getuid(), label), timeout=10)
+        domain = "gui/%d" % os.getuid()
+        r = launchctl("print", "%s/%s" % (domain, label), timeout=10)
         if r.returncode == 0:
             view["loaded"] = True
             for line in r.stdout.splitlines():
@@ -432,6 +468,8 @@ class LaunchdBackend:
             view["up"] = view["state"] == "running"
         if not view["loaded"]:
             view["reason"] = "not loaded"
+            if label == DIRECTOR_RS_LABEL and self._not_found(r) and self.disabled(label):
+                view["reason"] = "stopped and disabled"
         elif not view["up"]:
             view["reason"] = "%s, last exit %s" % (view["state"] or "not running", view["last_exit"] or "?")
         view["reason"] = "; ".join(x for x in [view["reason"]] + problems(data) if x)
@@ -443,6 +481,7 @@ class LaunchdBackend:
 
 class SystemdBackend:
     missing = "no unit"
+    status_properties = "--property=LoadState,ActiveState,MainPID,ExecMainStatus"
 
     def path(self, label):
         return HOME / ".config/systemd/user" / unit_name(label)
@@ -524,13 +563,30 @@ class SystemdBackend:
     def restart_if_loaded(self, label):
         self.command("try-restart", unit_name(label))
 
+    def disabled(self, label):
+        result = self.command("show", self.status_properties + ",UnitFileState", unit_name(label))
+        fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        return fields.get("UnitFileState") == "disabled" and fields.get("ActiveState") in ("inactive", "failed")
+
+    def is_stopped(self, label):
+        result = self.command("show", self.status_properties, unit_name(label))
+        fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        if not fields.get("ActiveState"):
+            raise Refused(f"systemctl --user show returned no ActiveState for {label}")
+        return fields["ActiveState"] in ("inactive", "failed")
+
     def control(self, action, label, path):
-        self.command(action, unit_name(label))
+        if label == DIRECTOR_RS_LABEL and action == "stop":
+            self.unload(label, require_stopped=True)
+        elif label == DIRECTOR_RS_LABEL and action == "start":
+            self.command("enable", "--now", unit_name(label))
+        else:
+            self.command(action, unit_name(label))
         return {"start": "started", "stop": "stopped", "restart": "restarted"}[action]
 
     def status(self, label, view, data, problems):
-        r = systemctl("show", "--property=LoadState,ActiveState,MainPID,ExecMainStatus",
-                      unit_name(label))
+        properties = self.status_properties + (",UnitFileState" if label == DIRECTOR_RS_LABEL else "")
+        r = systemctl("show", properties, unit_name(label))
         fields = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
         load, active = fields.get("LoadState"), fields.get("ActiveState")
         view["loaded"] = load == "loaded"
@@ -543,6 +599,8 @@ class SystemdBackend:
             view["reason"] = "systemctl --user show failed: %s" % (r.stderr or r.stdout).strip()
         elif not view["loaded"]:
             view["reason"] = load or "not loaded"
+        elif active == "inactive" and fields.get("UnitFileState") == "disabled":
+            view["reason"] = "stopped and disabled"
         elif not view["up"]:
             view["reason"] = "%s, last exit %s" % (active or "not running", view["last_exit"] or "?")
         return view

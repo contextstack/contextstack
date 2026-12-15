@@ -1,13 +1,84 @@
 """Director connectivity and endpoint configuration."""
 import json
 import re
+import sqlite3
+import sys
+from contextlib import closing
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request
 
 from _atomic_write import write_atomic
-from cs_pair import _loopback, _origin, data_dir, director_opener, read_record, warn_plain_http
+from cs_pair import _loopback, _origin, advertised_url, data_dir, director_opener, read_record, warn_plain_http
+
+
+def open_readonly(db):
+    # Avoid creating sidecars for a stopped Director. Read live WAL entries when present.
+    mode = "mode=ro" if db.with_name(db.name + "-wal").exists() else "mode=ro&immutable=1"
+    return sqlite3.connect(f"{db.absolute().as_uri()}?{mode}", uri=True, timeout=2)
+
+
+def revision(connection):
+    # store.rs assigns changes.seq across all orgs, including credential_revoked in access.rs.
+    if not connection.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='changes'").fetchone():
+        return 0  # Archives predating the change log.
+    return connection.execute("SELECT COALESCE(MAX(seq), 0) FROM changes").fetchone()[0]
+
+
+def database_position(directory, *, include_revision=True):
+    """Read identity and revision from the same SQLite snapshot, including committed WAL entries."""
+    db = directory / "director.sqlite"
+    try:
+        try:
+            db.lstat()
+        except FileNotFoundError:
+            return None
+        with closing(open_readonly(db)) as connection:
+            connection.execute("BEGIN")
+            if not any(column[1].lower() == "key" for column in connection.execute("PRAGMA table_info(meta)")):
+                return None
+            row = connection.execute("SELECT value FROM meta WHERE key = 'installation'").fetchone()
+            if row:
+                position = {"installation": str(row[0])}
+                if include_revision:
+                    position["revision"] = revision(connection)
+                return position
+    except (OSError, sqlite3.Error) as error:
+        raise OSError(f"Cannot read Director database {db}: {error}") from error
+
+
+def rollback_warning(directory, record):
+    stopped = record.get("director_stop_position")
+    if not stopped:
+        return
+    current = database_position(directory)
+    if not current or current["installation"] != stopped["installation"]:
+        return
+    gap = stopped["revision"] - current["revision"]
+    if gap > 0:
+        unit = "revision" if gap == 1 else "revisions"
+        return (f"Director database revision {current['revision']} is {gap} {unit} behind "
+                f"the stopped revision {stopped['revision']}. Later work would be lost and devices revoked "
+                "since the snapshot would be valid again.")
+
+
+def installation_id(data_dir):
+    """The installation ID from the Director's database, opened read-only; None before its first start."""
+    position = database_position(data_dir, include_revision=False)
+    return position["installation"] if position else None
+
+
+def installation_error(directory, expected):
+    try:
+        actual = installation_id(directory)
+    except OSError as error:
+        return str(error)
+    if expected and actual != expected:
+        found = f"installation {actual}" if actual else "no readable installation ID"
+        return (f"Expected Director installation {expected}, found {found} in {directory}/director.sqlite. "
+                "Restore the matching backup before starting. For a separate Director, initialize its "
+                "database with cs-director node register and activate with --installation NEW_ID.")
 
 
 def probe(url, token=None, expected_installation=None):
@@ -115,6 +186,8 @@ def set_url(cs, raw):
                                   "Register the node with that Director and install its node credential.")
             else:
                 target, key = data, "director"
+                if data.get("installation") and data["installation"] != installation:
+                    raise cs.Stop(f"Saved Director installation in {path} does not match {url}")
             if target.get(key) != url:
                 target[key] = url
                 changes[path.resolve()] = old, (json.dumps(data, indent=2) + "\n").encode()
@@ -124,7 +197,8 @@ def set_url(cs, raw):
             / "app/private/client-web/connection.json")
         settings = Path(settings)
         leads = [cs.CONFIG / "hosted-lead.json", *sorted(sessions_dir(cs.ROOT).glob("*/meta.json"))]
-        records = [(cs.CONFIG / "client-credential.json", "director"),
+        paired = cs.CONFIG / "client-credential.json"
+        records = [(paired, "director"),
                    *((path, "director") for path in leads), (settings, "url")]
         verified = {url: installation}
         skipped_leads = []
@@ -141,7 +215,10 @@ def set_url(cs, raw):
                 web = record.copy()
             if not record.get(key):
                 continue
-            if path in leads and not record.get("installation"):
+            saved = record.get("installation")
+            if (path == paired or record[key] == url) and saved and saved != installation:
+                raise cs.Stop(f"Saved Director installation in {path} does not match {url}")
+            if path in leads and not saved:
                 try:
                     old_url = _origin(record[key], "hosted lead")
                 except (AttributeError, ValueError):
@@ -158,7 +235,7 @@ def set_url(cs, raw):
                     needs_pairing = True
                     continue
                 record["installation"] = installation
-            elif record[key] == url:
+            elif record[key] == url and saved == installation:
                 continue
             if record.get("installation") != installation or (path == settings and record.get("mode") != "device"):
                 if path in leads:
@@ -203,12 +280,18 @@ def set_url(cs, raw):
         services = cs.service_module()
         backend = cs.service_backend()
         # Also retry restarts if a previous invocation wrote the URL before a service manager error.
-        labels = [services.LISTEN_LABEL, services.NODE_LABEL]
+        # Each tick reads node.env and policy/spool.json at startup.
+        labels = [services.LISTEN_LABEL]
         if web_bound and env_url:
             labels.append(services.CLIENT_WEB_LABEL)
+        restart_failed = False
         for label in labels:
-            if services.our_agent(backend.path(label)):
-                backend.restart_if_loaded(label)
+            try:
+                if services.our_agent(backend.path(label)):
+                    backend.restart_if_loaded(label)
+            except (services.Refused, OSError) as error:
+                restart_failed = True
+                print(f"warning: could not restart {label}: {error}", file=sys.stderr)
     for path in changes:
         print(f"Updated {path}")
     for path in skipped_leads:
@@ -218,12 +301,30 @@ def set_url(cs, raw):
     if needs_pairing:
         print(f"pair again: cs pair --accept CODE --director {url}")
     offer_retirement(cs, read_record(cs.CONFIG / "install.json"), url)
+    if restart_failed:
+        raise cs.Stop(f"Retry cs director set-url {url}")
 
 
 def offer_retirement(cs, install, url):
     if (url and not _loopback(url) and not install.get("serve_director_rs")
             and (data_dir(cs) / "local-credential").is_file()):
         print("On this old host run cs director retire-local-owner to remove its local credential file.")
+
+
+def confirm_advertised_url(cs):
+    cs.need_install()
+    _, service = cs.service_config(cs.DIRECTOR)
+    marker = cs.restored_url_marker(service)
+    if not marker.is_file():
+        return
+    try:
+        with closing(open_readonly(marker.parent / "director.sqlite")) as connection:
+            address = advertised_url(connection)
+    except sqlite3.Error as error:
+        raise ValueError(f"cannot read the advertised URL: {error}") from error
+    marker.unlink()
+    if address:
+        print(f"Confirmed Director advertised URL: {address}")
 
 
 def retire_local_owner(cs):

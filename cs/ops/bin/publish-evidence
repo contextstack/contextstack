@@ -134,8 +134,12 @@ def candidate_diff(ws, base, lane_git=None):
             return result.stdout
 
         try:
-            indexed("read-tree", ref)
-            indexed("add", "-A", "--", ".", ":(exclude).cs-*", ":(exclude).cs-*/**")
+            if lane_ctx:
+                import _lanes
+                _lanes.stage_lane(lane_ctx["main"], lane_ctx["lane"], ws, index=index.name)
+            else:
+                indexed("read-tree", ref)
+                indexed("add", "-A", "--", ".", ":(exclude).cs-*", ":(exclude).cs-*/**")
             diff = indexed("diff", "--cached", "--binary", "-M", ref)
             names = indexed("diff", "--cached", "--name-status", "-z", "-M", ref)
             files = []
@@ -232,12 +236,15 @@ def main():
     evidence_dir = run_dir / "evidence"
     if (evidence_dir / "manifest.json").is_file():
         existing = json.loads((evidence_dir / "manifest.json").read_text(encoding="utf-8"))
+        if "checked_tree" in args and existing.get("candidate_tree") != args["checked_tree"]:
+            refuse("existing evidence differs from checked lane tree")
         from _lifecycle_evidence import verify
         _, why = verify(run_dir, require_ready=False)
         if why and existing.get("capture_state") == "complete":
             refuse("existing snapshot is invalid: " + why)
         publish_ready(run_dir, existing)
         print(json.dumps({"ok": True, "existing": True,
+                          "capture_state": existing.get("capture_state"),
                           "evidence_sha": existing.get("evidence_sha", ""),
                           "ready": existing.get("capture_state") == "complete"},
                          sort_keys=True))
@@ -254,6 +261,8 @@ def main():
     else:
         diff_text, files, complete, note, candidate_tree = candidate_diff(
             ws, manifest.get("base") or {}, lane_git=lane_git)
+    if "checked_tree" in args and (not candidate_tree or candidate_tree != args["checked_tree"]):
+        refuse("lane candidate tree changed since the check")
 
     # The frozen snapshot is what the run consumed, so integrity is checked
     # against the snapshot, never against the live task: editing a task after
@@ -358,6 +367,11 @@ def main():
             except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError) as error:
                 evidence["capture_state"] = "incomplete"
                 evidence["incomplete_reasons"].append(str(error))
+        # The archive reads live files after the private index supplied the diff.
+        if lane_git and "checked_tree" in args:
+            from _lanes import lane_worktree_tree
+            if lane_worktree_tree(lane_git["main"], lane_git["lane"], ws) != candidate_tree:
+                raise ValueError("lane candidate tree changed during evidence capture")
         # evidence_sha binds stimulus and output manifests together.
         evidence["evidence_sha"] = digest({k: v for k, v in evidence.items()
                                            if k != "evidence_sha"})

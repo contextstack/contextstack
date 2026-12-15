@@ -252,7 +252,7 @@ class NativeTests(unittest.TestCase):
             value = {'user.name': 'Owner\n', 'user.email': 'owner@example.test\n'}
             return subprocess.CompletedProcess(args, 0 if args[-1] in value else 1, value.get(args[-1], ''), '')
         env = m.stage_git(self.tmp, run=run, env={'LANG': 'C', 'SECRET': 'hidden'}, home_dir=lambda: self.home)
-        self.assertEqual(env, {'GIT_CONFIG_GLOBAL': str(self.tmp/'gitconfig'), 'GIT_CONFIG_NOSYSTEM': '1',
+        self.assertEqual(env, {'GIT_OPTIONAL_LOCKS': '0', 'GIT_CONFIG_GLOBAL': str(self.tmp/'gitconfig'), 'GIT_CONFIG_NOSYSTEM': '1',
                                'GIT_CONFIG_COUNT': '2', 'GIT_CONFIG_KEY_0': 'maintenance.auto',
                                'GIT_CONFIG_VALUE_0': 'false', 'GIT_CONFIG_KEY_1': 'gc.auto',
                                'GIT_CONFIG_VALUE_1': '0'})

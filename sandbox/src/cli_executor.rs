@@ -111,16 +111,11 @@ pub struct Toolchains {
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Lane {
-    #[serde(default)]
-    pub common_git_dir: Option<PathBuf>,
+    pub common_git_dir: PathBuf,
     #[serde(default)]
     pub other_worktrees: Vec<PathBuf>,
     #[serde(default)]
     pub own_worktree: Option<PathBuf>,
-    #[serde(default)]
-    pub own_git_dir: Option<PathBuf>,
-    #[serde(default)]
-    pub ref_paths: Vec<PathBuf>,
 }
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -258,12 +253,9 @@ impl ExecutorRequest {
                     .chain(&v.uv_cache_roots)
             }))
             .chain(self.lane.iter().flat_map(|v| {
-                v.common_git_dir
-                    .iter()
+                std::iter::once(&v.common_git_dir)
                     .chain(v.other_worktrees.iter())
                     .chain(v.own_worktree.iter())
-                    .chain(v.own_git_dir.iter())
-                    .chain(v.ref_paths.iter())
             }))
             .chain(self.run_protection.iter().flat_map(|v| {
                 v.run_root
@@ -1033,10 +1025,42 @@ pub(crate) fn executor_profile(
     request: &ExecutorRequest,
     darwin_scratch: Option<PathBuf>,
 ) -> Result<String, Failure> {
+    use std::fmt::Write as _;
     request.validate()?;
-    if matches!(request.variant, Some(Variant::Muse | Variant::Adapter)) {
-        return variants::muse_profile(request);
+    let mut profile = if matches!(request.variant, Some(Variant::Muse | Variant::Adapter)) {
+        variants::muse_profile(request)?
+    } else {
+        native_profile(request, darwin_scratch)?
+    };
+    // Last for every variant, including adapter, login, scratch and refresh grants.
+    if let Some(lane) = &request.lane {
+        let common = crate::sbpl::resolve(&lane.common_git_dir)?;
+        // Pin enclosing directories too. Moving a writable parent would otherwise
+        // move the repository out from under a path-based denial.
+        let home = crate::sbpl::resolve(&request.home)?;
+        for parent in common.ancestors().skip(1) {
+            if parent == home || parent.parent().is_none() {
+                break;
+            }
+            let _ = write!(
+                profile,
+                "\n(deny file-write-unlink (literal {}))",
+                crate::sbpl::quote(parent)?
+            );
+        }
+        let deny = format!(
+            "(deny file-write* file-link (subpath {}))",
+            crate::sbpl::quote(&common)?
+        );
+        profile = format!("{}\n{deny}\n", profile.trim_end());
     }
+    Ok(profile)
+}
+
+fn native_profile(
+    request: &ExecutorRequest,
+    darwin_scratch: Option<PathBuf>,
+) -> Result<String, Failure> {
     let workspace = request
         .workspace
         .canonicalize()

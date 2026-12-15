@@ -10,6 +10,9 @@ import re
 from pathlib import Path
 
 REASON_CHARS = 2000
+GEMINI_RETIRED = "Google retired Gemini CLI for individual accounts."
+GEMINI_ALTERNATIVE = "Use a Google Cloud project or another agent."
+GEMINI_RETIREMENT_REASON = GEMINI_RETIRED + " " + GEMINI_ALTERNATIVE
 SECRET_NAME = r"[A-Z][A-Z0-9_]*(?:_API_KEY|_TOKEN|_SECRET|_PASSWORD)"
 # Director bearer tokens are prefix + 32 random bytes as lower-case hex (director/src/util.rs secret()).
 _DIRECTOR_TOKEN = r"(?:csl_|csn_|csd_)[0-9a-f]{64}"

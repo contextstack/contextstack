@@ -2,6 +2,8 @@
 """Exercise the gate executor and machine finisher with an isolated repo and run."""
 import json
 import os
+import runpy
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -15,6 +17,58 @@ sys.dont_write_bytecode = True
 from hermetic_env import hermetic_env
 from scratch import scratch_dir
 from _lanes import ensure_lane, lane_lock, repo_config
+
+
+def git_probe(worktree):
+    return (f'cd {shlex.quote(str(worktree))} || exit 1\n'
+            'test "$GIT_OPTIONAL_LOCKS" = 0 && git status --porcelain >/dev/null || exit 1\n'
+            'if git add candidate 2>/dev/null; then exit 1; fi\n')
+
+
+def final_checks(root, lane):
+    run = root / "final"
+    check = run / "stimulus/check"
+    check.parent.mkdir(parents=True)
+    run_check = runpy.run_path(str(CS / "ops/bin/finalize-run"))["run_check"]
+    term = {"harness_lane": lane, "check_window": 15}
+    # The lane sandbox may write the user's macOS temp tree, so the target must be outside it.
+    with scratch_dir("gate-outside-", dir=CS.parent / "target") as outside:
+        sentinel = Path(outside) / "sentinel"
+        check.write_text(f"#!/bin/sh\necho attempted\necho escaped > {shlex.quote(str(sentinel))}\n")
+        check.chmod(0o755)
+        result = run_check(run, term)
+        assert not sentinel.exists(), result
+        assert result["verdict"] == "fail" and "attempted" in result["output"], result
+        assert "Operation not permitted" in result["output"], result
+
+        # A read-only snapshot can be gone while a copy remains in the writable workspace.
+        with patch.dict(os.environ, CS_WORKSPACES_ROOT=str(root)):
+            workspace = run / "workspace"
+            workspace.mkdir()
+            (workspace / "copied").write_bytes(check.read_bytes())
+            check.write_text("#!/bin/sh\nsh copied\n")
+            result = run_check(run, {"repo_read_only": True, "check_window": 15})
+            assert not sentinel.exists(), result
+            assert result["verdict"] == "fail" and "attempted" in result["output"], result
+            assert "Operation not permitted" in result["output"], result
+
+    check.write_text('#!/bin/sh\n' + git_probe(lane["path"]) + 'test "$(cat candidate)" = lane\n')
+    with patch("_executor.sandbox_cmd", return_value=[str(root / "missing-sandbox")]):
+        result = run_check(run, term)
+    assert result["verdict"] == "fail" and "missing-sandbox" in result["output"], result
+
+    result = run_check(run, term)
+    assert result["verdict"] == "pass" and "grader_base_sha" not in result, result
+
+    # A cs directory selects the frozen overlay even with no grader paths at base.
+    cs = Path(lane["path"]) / "cs"
+    cs.mkdir()
+    try:
+        check.write_text('#!/bin/sh\ntest "$CS_CODE_ROOT" = "$PWD/cs" || exit 1\n' + git_probe(lane["path"]))
+        result = run_check(run, term)
+        assert result["verdict"] == "pass" and result["grader_base_sha"] == lane["grader_base_sha"], result
+    finally:
+        cs.rmdir()
 
 
 def check(root):
@@ -40,7 +94,7 @@ def check(root):
     (main / "candidate").write_text("main\n")
     gate = main / "fake-gate"
     gate.write_text('#!/bin/sh\nset -eu\n[ "${PWD##*/}" = fixture-lane ]\n'
-                    '[ "$(cat candidate)" = lane ]\nprintf "verified lane\\n"\n')
+                    + git_probe(root / "fixture-lane") + '[ "$(cat candidate)" = lane ]\nprintf "verified lane\\n"\n')
     gate.chmod(0o755)
     for args in (("init", "-qb", "main"), ("add", "."),
                  ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")):
@@ -57,8 +111,10 @@ def check(root):
     with patch.dict(os.environ, env, clear=True):
         cfg = repo_config("fixture")
         with lane_lock(cfg, "fixture-lane"):
-            lane = Path(ensure_lane(cfg, "fixture-lane")["path"])
-    (lane / "candidate").write_text("lane\n")
+            info = ensure_lane(cfg, "fixture-lane")
+            lane = Path(info["path"])
+        (lane / "candidate").write_text("lane\n")
+        final_checks(root, info)
     env.update(CS_RUNNER_BIN=str(root / "unused-runner"),
                CSGATEWAY_CLI_ENDPOINT="http://127.0.0.1:1")
     finished = subprocess.run([str(CS / "ops/bin/executor")], cwd=CS, env=env, text=True,
@@ -95,7 +151,7 @@ def main():
         print("gate-job: skipped: needs host (nested Seatbelt is blocked)")
         return
     probe.check_returncode()
-    with scratch_dir(prefix="gate-job-") as temp:
+    with scratch_dir(prefix="gate-job-", dir=CS.parent / "target") as temp:
         check(Path(temp).resolve())
     print("check: gate-job PASS")
 

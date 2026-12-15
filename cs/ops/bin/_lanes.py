@@ -34,8 +34,8 @@ current ref tips. The owner may allowlist known decoy fixtures by exact path, fo
 No fixture is exempt by default; purge real secrets from history instead of allowlisting them.
 
 The lane is the worktree `<parent of path>/<lane>` on branch `lane/<lane>`, made from the branch's head (or reused).
-The agent works there under a sandbox that may write the worktree and its own git metadata, and nothing else of the
-repo (typed sandbox requests). On a passing run the executor commits the changes on the lane branch without hooks
+The agent can write working files. The entire Git common directory is read-only in the sandbox.
+After a passing check the host commits changes on the lane branch without hooks
 (commit_lane): the repo's gate is enforced once, when the lane lands on main, which is also where contextstack's
 hook accepts rules-tier commits. land() merges the lane into main, runs the gate, and commits only on green; on red
 or a conflict main is reset to where it was. It never pushes.
@@ -128,6 +128,11 @@ def assert_lane_git_pointer(lane_path, main, lane):
     work_tree = Path(lane_path).resolve()
     expected_gitdir = expected_lane_gitdir(main, lane)
     gitfile = work_tree / ".git"
+    if gitfile.is_symlink() or not gitfile.is_file() or expected_gitdir.resolve() != expected_gitdir:
+        raise LaneError("%s: expected a regular pointer and direct admin directory" % gitfile)
+    for name in ("commondir", "gitdir", "index", "config", "config.worktree"):
+        if (expected_gitdir / name).is_symlink():
+            raise LaneError("%s: symbolic admin file refused" % (expected_gitdir / name))
     try:
         got = gitfile.read_text(encoding="utf-8")
     except OSError as error:
@@ -447,6 +452,7 @@ def _remove_landed_worktree(cfg, lane, path, identity):
     removal = git(main, "worktree", "remove", str(path))
     if str(path) in worktrees(main):
         raise LaneError((removal.stderr or removal.stdout).strip() or "worktree is still registered")
+    (lane_admin(main, lane) / "setup-skipped").unlink(missing_ok=True)
     # Git's registration can be gone while the original working directory remains.
     if not path.exists() and not path.is_symlink():
         return
@@ -861,6 +867,15 @@ def lane_execution(main, lane, binding):
         raise LaneError("lane %s has no matching machine reservation" % lane)
 
 
+def add_setup_note(row, lane):
+    if lane and lane.get("setup_skipped"):
+        warning = ("Skipped lane_setup because the lane and base branches pointed to different commits"
+                   " when the worktree was recreated — review the code and run lane_setup manually in the lane.")
+        note = row.get("note") or ""
+        if warning not in note:
+            row["note"] = (note + " " + warning).strip()
+
+
 def run_lane_setup(commands, path, log_path):
     from _job_reason import redact
 
@@ -896,12 +911,31 @@ def run_lane_setup(commands, path, log_path):
                 raise LaneError(f"lane_setup {command} failed with exit code {process.returncode} (log: {log_path})")
 
 
+def _clear_legacy_index_flags(main, lane, path):
+    """Expose pre-upgrade edits without materializing sparse checkout exclusions."""
+    entries = lane_out(main, lane, path, "ls-files", "-v", "-z").split("\0")[:-1]
+    # Lowercase tags mean assume-unchanged, including 's' when both bits are set.
+    assumed = [entry[2:] for entry in entries if entry[0].islower()]
+    skipped = [entry[2:] for entry in entries if entry[0] in "Ss"]
+    if skipped and lane_out(main, lane, path, "config", "--bool", "--default=false", "core.sparseCheckout") == "true":
+        skipped = []
+    for flag, names in (("--no-assume-unchanged", assumed), ("--no-skip-worktree", skipped)):
+        for start in range(0, len(names), 128):
+            lane_out(main, lane, path, "update-index", flag, "--", *names[start:start + 128])
+
+
 def ensure_lane(cfg, lane, *, setup_log=None):
     """Create (or reuse) the lane's worktree; returns {repo, lane, path, branch, base, created, dirty_at_start}."""
     check_lane(cfg, lane)
     main, path, branch = cfg["path"], lane_path(cfg, lane), "lane/" + lane
+    if path.resolve().is_relative_to(git_common_dir(main)):
+        raise LaneError("lane worktrees must be outside the Git common directory; move the main checkout outside it")
     head = out(main, "rev-parse", "--verify", "refs/heads/%s^{commit}" % cfg["branch"])
     refuse_tracked_secrets(cfg)
+    admin = lane_admin(main, lane)
+    skipped = admin / "setup-skipped"
+    if not cfg.get("lane_setup"):
+        skipped.unlink(missing_ok=True)
     trees = worktrees(main)
     created = False
     created_branch = False
@@ -915,10 +949,10 @@ def ensure_lane(cfg, lane, *, setup_log=None):
     elif path.exists():
         raise LaneError("%s exists and is not the lane's worktree" % path)
     elif git(main, "rev-parse", "--verify", "-q", "refs/heads/" + branch).returncode == 0:
-        out(main, "worktree", "add", "-q", str(path), branch)
+        workspace_out(main, "worktree", "add", "-q", str(path), branch)
         created = True
     else:
-        out(main, "worktree", "add", "-q", "-b", branch, str(path), head)
+        workspace_out(main, "worktree", "add", "-q", "-b", branch, str(path), head)
         created = True
         created_branch = True
     if created:
@@ -936,18 +970,19 @@ def ensure_lane(cfg, lane, *, setup_log=None):
             clone_lane_dependencies(main, path)
             if cfg.get("lane_setup"):
                 if setup_log is None:
-                    admin = lane_admin(main, lane)
                     admin.mkdir(mode=0o700, parents=True, exist_ok=True)
                     setup_log = admin / "lane-setup.log"
-                # The shared commit-graph is lane-writable. Compare full IDs without walking history.
+                # Compare full IDs without relying on commit-graph ancestry.
                 if not created_branch and lane_out(main, lane, path, "rev-parse", "--verify", "HEAD") != head:
                     warning = (f"Skipped lane_setup for {branch}: its tip differs from {cfg['branch']}'s "
                                f"current commit. Review the code before running the lane_setup commands "
                                f"from repos.json manually in {path}.")
+                    write_atomic(skipped, warning + "\n")
                     setup_log.write_text(warning + "\n", encoding="utf-8")
                     print(warning, file=sys.stderr)
                 else:
                     run_lane_setup(cfg["lane_setup"], path, setup_log)
+                    skipped.unlink(missing_ok=True)
         except BaseException as error:
             try:
                 out(main, "worktree", "remove", "--force", str(path))
@@ -963,17 +998,20 @@ def ensure_lane(cfg, lane, *, setup_log=None):
         finally:
             if handle_term:
                 signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    else:
+        _clear_legacy_index_flags(main, lane, path)
     dirty = bool(lane_out(main, lane, path, "status", "--porcelain"))
     base = lane_out(main, lane, path, "rev-parse", "HEAD")
     grader_base = base if base == head else out(main, "merge-base", head, base)
     # Only execution setup supersedes the previous reservation. Land and
     # recovery also acquire lane ownership, but do not rotate this marker.
     reservation = secrets.token_hex(16)
-    write_atomic(lane_admin(main, lane) / "reservation", reservation)
+    write_atomic(admin / "reservation", reservation)
     return {"repo": cfg["name"], "lane": lane, "path": str(path.resolve()), "branch": branch,
             "base": base, "grader_base_sha": grader_base,
             "main": str(main), "created": created,
             "dirty_at_start": dirty, "reservation": reservation,
+            **({"setup_skipped": True} if skipped.is_file() else {}),
             "worktree_identity": worktree_identity(path)}
 
 
@@ -981,6 +1019,7 @@ def sandbox_read_roots(main, lane, lane_dir):
     """Read grants for Git, including HOME traversal and estate-root exceptions."""
     main, lane_dir = Path(main).resolve(), Path(lane_dir).resolve()
     gitdir = assert_lane_git_pointer(lane_dir, main, lane)
+    assert_lane_git_admin(gitdir, main, lane, lane_dir)
     assert_lane_refs(main, lane, gitdir)
     return (lane_dir, gitdir, git_common_dir(main))
 
@@ -991,7 +1030,7 @@ def _lane_commit_idents(main, lane, lane_dir):
     return ["-c", "user.name=contextstack lane", "-c", "user.email=lane@example.test"]
 
 
-def _commit_lane_index(main, lane, lane_path, message):
+def _commit_lane_index(main, lane, lane_path, message, *, expected=None):
     """Build without HEAD, then CAS only the named ref without following symbolic refs."""
     if not isinstance(lane, str) or not LANE.fullmatch(lane) or ".." in lane:
         raise LaneError("invalid lane ref")
@@ -1000,6 +1039,10 @@ def _commit_lane_index(main, lane, lane_path, message):
     if not re.fullmatch(r"[0-9a-f]{40}", old):
         raise LaneError("lane parent must be a full 40-hex commit ID")
     tree = lane_out(main, lane, lane_path, "write-tree")
+    if expected and tree != expected:
+        raise LaneError("lane tree differs from published evidence")
+    if tree == lane_out(main, lane, lane_path, "rev-parse", old + "^{tree}"):
+        return None
     ident = _lane_commit_idents(main, lane, lane_path)
     new = lane_out(main, lane, lane_path, "commit-tree", tree, "-p", old, "-m", message, ident=ident)
     if not re.fullmatch(r"[0-9a-f]{40}", new):
@@ -1011,26 +1054,133 @@ def _commit_lane_index(main, lane, lane_path, message):
 LANE_ADD = ("add", "-A", "--", ".", ":(exclude).cs-*", ":(exclude).cs-*/**")
 
 
-def commit_lane(lane_dir, message, *, main, lane):
+def _configured_filters(main):
+    # Read owner config from main, never the lane's config.worktree or injected overrides.
+    # Follow includes: they are the owner's config too, and agents cannot write it.
+    result = subprocess.run(
+        ["git", "-C", str(main), "config", "--null", "--name-only",
+         "--get-regexp", r"^filter\..+\.(clean|smudge|process)$"],
+        capture_output=True, text=True, env=clean_env(), stdin=subprocess.DEVNULL,
+    )
+    if result.returncode not in (0, 1):
+        raise LaneError("cannot read Git filters: " + result.stderr.strip())
+    return {key[7:].rsplit(".", 1)[0] for key in result.stdout.split("\0") if key}
+
+
+def _check_lane_filters(main, lane, lane_path, names):
+    from _harvest_git import check_filters
+
+    admin = assert_lane_git_pointer(lane_path, main, lane)
+    assert_lane_git_admin(admin, main, lane, lane_path)
+    configured = _configured_filters(main)
+    if not configured:
+        return
+    # HEAD and the protected index may differ. Neither a staged removal nor
+    # a worktree edit should hide a filter from the pre-add check.
+    for source in (("--source=HEAD",), ("--cached",), ()):
+        result = check_filters(lane_path, admin, names, source, clean_env())
+        if result.returncode:
+            raise LaneError("cannot check Git filters: " + os.fsdecode(result.stderr).strip())
+        attrs = result.stdout.split(b"\0")
+        if len(attrs) != 3 * len(names) + 1:
+            raise LaneError("incomplete Git filter check")
+        for name, driver in zip(names, attrs[2::3]):
+            # Git applies a filter only when the owner configured its driver; an unconfigured
+            # name commits the same bytes the owner's own commit would.
+            if driver not in (b"unspecified", b"unset") and os.fsdecode(driver) in configured:
+                raise LaneError(f"cannot stage {name!r}: Git filter {os.fsdecode(driver)!r} is disabled on the host")
+
+
+def _copy_lane_index(main, lane, lane_path, index):
+    try:
+        shutil.copy2(assert_lane_git_pointer(lane_path, main, lane) / "index", index)
+    except OSError as error:
+        raise LaneError(f"cannot copy lane index: {error}") from error
+
+
+def stage_lane(main, lane, lane_path, *, index=None, tracked_only=False):
+    """Apply the same host-only staging rules to evidence, change detection and harvest."""
+    # The sandbox protects the index. Preserve its racy-Git cutoff as well as
+    # skip-worktree bits. Restoring mtime cannot restore kernel-managed ctime.
+    stat = ["-c", "core.trustctime=true", "-c", "core.checkStat=default"]
+    if index is not None:
+        _copy_lane_index(main, lane, lane_path, index)
+    # Check the original attributes before add can store decoded bytes. A
+    # worktree edit to .gitattributes must not disable this protection.
+    add = ("add", "-u", "--", ".") if tracked_only else LANE_ADD
+    others = () if tracked_only else ("-o", "--exclude-standard")
+
+    def unstaged():
+        paths = lane_git(main, lane, lane_path, "ls-files", "-z", "-m", *others, *add[2:], ident=stat, index=index)
+        if paths.returncode:
+            raise LaneError(paths.stderr.strip())
+        return paths.stdout.split("\0")[:-1]
+
+    names = unstaged()
+    if names:
+        _check_lane_filters(main, lane, lane_path, names)
+    done = lane_git(main, lane, lane_path, *add, index=index, ident=stat)
+    if done.returncode:
+        raise LaneError("git add failed in %s: %s" % (lane_path, done.stderr.strip()))
+    # Git can skip out-of-cone edits. Only recheck known changes: rewriting the
+    # index can make an untouched smudged file look modified with filters off.
+    if names and (remaining := sorted(set(names).intersection(unstaged()))):
+        raise LaneError("unstaged lane changes after git add: " + ", ".join(map(repr, remaining)))
+
+
+def lane_worktree_tree(main, lane, lane_path, *, staged_only=False):
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="cs-lane-tree-") as scratch:
+        index = Path(scratch) / "index"
+        if staged_only:
+            _copy_lane_index(main, lane, lane_path, index)
+        else:
+            stage_lane(main, lane, lane_path, index=index)
+        result = lane_git(main, lane, lane_path, "write-tree", index=index)
+        if result.returncode:
+            raise LaneError(result.stderr.strip())
+        return result.stdout.strip()
+
+
+def _preserve_lane_index(main, lane, lane_path, expected=None):
+    # Retain any pre-upgrade staged snapshot that add would supersede.
+    # write-tree can rewrite the live index and reset its racy-Git cutoff before add.
+    staged = lane_worktree_tree(main, lane, lane_path, staged_only=True)
+    if staged != expected and staged != lane_out(main, lane, lane_path, "rev-parse", "HEAD^{tree}"):
+        lane_out(main, lane, lane_path, "update-ref", "--no-deref", f"refs/cs-staged/{lane}/{staged}", staged)
+
+
+def commit_lane(lane_dir, message, *, main, lane, run_dir=None, checked_tree=None):
     """Commit everything in the worktree on its lane branch, without hooks: the gate runs when the lane lands.
     Returns the new commit, or None when there was nothing to commit."""
     main, lane_path = Path(main).resolve(), Path(lane_dir).resolve()
-    if lane_git(main, lane, lane_path, *LANE_ADD).returncode != 0:
-        raise LaneError("git add failed in %s" % lane_path)
-    if lane_git(main, lane, lane_path, "diff", "--cached", "--quiet").returncode == 0:
-        return None
-    return _commit_lane_index(main, lane, lane_path, message)
+    expected = None
+    if run_dir is not None:
+        try:
+            evidence = json.loads((run_dir / "evidence/manifest.json").read_bytes())
+        except (OSError, ValueError) as error:
+            raise LaneError("cannot read lane evidence: %s" % error) from error
+        expected = evidence.get("candidate_tree")
+        if not expected or evidence.get("capture_state") != "complete":
+            raise LaneError("no complete lane candidate to commit")
+        if checked_tree is not None and expected != checked_tree:
+            raise LaneError("published lane tree differs from checked tree")
+    _preserve_lane_index(main, lane, lane_path, expected)
+    stage_lane(main, lane, lane_path)
+    return _commit_lane_index(main, lane, lane_path, message, expected=expected)
 
 
 def commit_tracked_lane_changes(lane_dir, message, *, main, lane):
     """Commit only tracked edits in a lane worktree; untracked files are handled by land() policy."""
     main, lane_path = Path(main).resolve(), Path(lane_dir).resolve()
-    tracked = lane_git(main, lane, lane_path, "diff", "--quiet").returncode != 0 \
+    # Recognize checkout-only EOL and encoding conversions before landing with
+    # attributes suppressed. Use committed attributes and keep drivers disabled.
+    tracked = lane_git(main, lane, lane_path, "diff", "--quiet", ident=["--attr-source=HEAD"]).returncode != 0 \
         or lane_git(main, lane, lane_path, "diff", "--cached", "--quiet").returncode != 0
     if not tracked:
         return None
-    if lane_git(main, lane, lane_path, "add", "-u", "--", ".").returncode != 0:
-        raise LaneError("git add -u failed in %s" % lane_path)
+    _preserve_lane_index(main, lane, lane_path)
+    stage_lane(main, lane, lane_path, tracked_only=True)
     if lane_git(main, lane, lane_path, "diff", "--cached", "--quiet").returncode == 0:
         return None
     return _commit_lane_index(main, lane, lane_path, message)
@@ -1049,8 +1199,8 @@ def failed_lines(text):
 # After land() decides, `cs land` reports the outcome to the Director (ops/bin/_land_record.py)
 def land(name, lane, message=None, *, allow_agent_config=False, state=None, expected=None, owner_approved=False,
          host_probes=False, yes_host_probes=False, expected_check=None, progress_dir=None):
-    """Land lane/<lane> on the repo's main branch. Returns (exit code, result): 0 landed, 1 red or conflict (main
-    reset to where it was), 2 refused before anything changed."""
+    """Land lane/<lane> on the repo's main branch. Returns (exit code, result):
+    0 landed, 1 red or conflict, 2 refused (including an unsafe rollback)."""
     result = {"ok": False, "repo": name, "lane": lane, "branch": "lane/%s" % lane}
 
     def progress(step):
@@ -1255,26 +1405,29 @@ def _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, st
             p.casefold().split("/", 1)[0] == "tracing" for p in lane_changed_names(out, main, lane_tip)):
         return refused("tracing/ changes require an owner decision")
 
-    introduced = []  # paths the merge added; restore removes these and nothing else untracked
     existing_dirs = set()
+    merged_index = None
 
     def restore():
-        if not introduced:
-            listed = git(main, "diff", "--cached", "--name-only", "--diff-filter=A", "-z", before).stdout or ""
-            unmerged = git(main, "ls-files", "-u", "-z").stdout or ""
-            introduced[:] = [p for p in listed.split("\0") if p] + [
-                e.split("\t", 1)[1] for e in unmerged.split("\0") if "\t" in e]
-        git(main, "reset", "-q", "--hard", before)
-        git(main, "merge", "--abort")
-        tracked = set((git(main, "ls-files", "-z").stdout or "").split("\0"))
-        for rel in dict.fromkeys(introduced):
-            target = main / rel
-            if rel not in tracked and (target.is_file() or target.is_symlink()):
-                target.unlink()
-            parent = target.parent
-            while parent != main and parent not in existing_dirs and parent.is_dir() and not any(parent.iterdir()):
-                parent.rmdir()
-                parent = parent.parent
+        nonlocal main_updated
+        # Run once, even on a failed rollback. A second attempt could act on
+        # owner changes made after the first reset.
+        main_updated = False
+        result["main_unchanged"] = False
+        if (out(main, "rev-parse", "HEAD") != before
+                or git(main, "symbolic-ref", "-q", "--short", "HEAD").stdout.strip() != cfg["branch"]):
+            raise LaneError(f"HEAD changed during landing. Inspect git status and git log, save your changes "
+                            f"and check out a clean {cfg['branch']} before retrying (original HEAD {before})")
+        if merged_index and git(main, "diff", "--cached", "--quiet", merged_index).returncode:
+            raise LaneError(f"main index changed during landing. Inspect git diff --cached {merged_index} "
+                            f"and git diff, save both versions of your edits outside the repo, then run "
+                            f"git reset --merge {before} and reapply your edits")
+        # --merge rolls back the staged merge, preserves unrelated edits and
+        # refuses to overwrite edits to paths that need to be restored.
+        reset = git(main, "reset", "-q", "--merge", before)
+        if reset.returncode:
+            raise LaneError(f"cannot roll back main: {reset.stderr.strip()}. Save your changes outside the repo, "
+                            f"resolve the listed paths and run git reset --merge {before} before retrying")
         for directory in existing_dirs:
             directory.mkdir(parents=True, exist_ok=True)
         result["main_unchanged"] = out(main, "rev-parse", "HEAD") == before and not out(main, "status", "--porcelain",
@@ -1392,6 +1545,7 @@ def _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, st
                 result.update(status="conflict", files=conflicts, reason="the lane does not merge cleanly",
                               output_tail=(done.stdout + done.stderr)[-TAIL:])
                 return 1, result
+            merged_index = out(main, "write-tree")
             files = out(main, "diff", "--cached", "--name-only", before).splitlines()
         result["files"] = files
         if not files:
@@ -1521,6 +1675,7 @@ def _land(cfg, lane, message, result, refused, allow_agent_config, dead_lock, st
             commit_env["CS_LAND_CHECK_RECEIPT"] = nonce
             out(main, "read-tree", "-m", "-u", before, tree)
             main_updated = True
+            merged_index = tree
             if out(main, "write-tree") != tree:
                 return refused("main index differs from the checked merge tree")
             if cfg["land"] == "merge":

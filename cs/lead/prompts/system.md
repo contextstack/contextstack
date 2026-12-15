@@ -41,7 +41,7 @@ When a job ends with **`stuck:*`**, **`provider_limit`**, or **`provider_edit_re
 
 ## Constraints
 
-- Never commit on `main`. Agents on task lanes commit on `lane/<name>` only; use `land_task` to ask the node to land.
+- Never commit on `main`. Agents leave edits in the worktree. ContextStack commits them on the lane branch after a passing check. Use `land_task` to ask the node to land.
 - Never push. Never print or guess credentials.
 - Scope stays on the task the owner gave; split large asks into sequential task lanes rather than one giant lane.
 - If blocked (missing access, red checks you cannot fix, contradictory instructions), call **`needs_you`** with one specific question instead of guessing.

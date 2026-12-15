@@ -62,6 +62,8 @@ def report_hold(init, agent, job, hold):
         limit = next((row for row in _limits_rows(state_root=init.cs.state_root())
                       if row["template"] == agent["template"]), None)
         if reason == "auth_expired" or (limit and limit.get("via") == "login"):
+            if reason == "auth_expired":
+                check_gemini_retirement(init, agent, detail)
             raise Skipped("sign-in expired; run `%s` to sign in again" % sign_in_command(init, agent))
         if limit:
             raise Skipped("provider limit reached" + (": " + limit["message"] if limit.get("message") else ""))
@@ -70,6 +72,12 @@ def report_hold(init, agent, job, hold):
         if reason in PAUSE_REASONS:
             raise Skipped(detail or PAUSE_REASONS[reason])
     raise RuntimeError("held: " + (detail or reason or "waiting"))
+
+
+def check_gemini_retirement(init, agent, reason):
+    retired = init.cs.gemini_retirement() if agent["name"] == "gemini" else None
+    if retired and reason == retired[2]:
+        raise Skipped(retired[2])
 
 
 def agent_check(init, agent):
@@ -93,6 +101,7 @@ def agent_check(init, agent):
             terminal = json.loads(row[2] or "{}")
             stop = terminal.get("stop")
             if stop == "auth_expired":
+                check_gemini_retirement(init, agent, terminal.get("reason"))
                 raise Skipped("not signed in (%s)" % sign_in_command(init, agent))
             if stop in PAUSE_REASONS:
                 raise Skipped(PAUSE_REASONS[stop])
@@ -207,12 +216,14 @@ def main(cs, args):
                 result = {**result, "ok": True, "warning": result["reason"]}
             # A remote Director that is down says nothing about this release: warn, never fail the
             # trial (which would roll a good release back). cs status and cs doctor report it.
+            skipped = "Remote Director: agents were not tested"
             if args.json:
-                print(json.dumps({"ok": True, "checks": [result],
+                print(json.dumps({"ok": True, "checks": [result], "skipped": skipped,
                                   **({"warning": result["warning"]} if "warning" in result else {})}))
             else:
                 print(f"Director {url}: " + ("warning: " + result["warning"] + " (not counted against this release)"
                                              if "warning" in result else "reachable"))
+                print(skipped)
             return 0
         if args.json:
             print(json.dumps({"ok": True, "skipped": "not set up as its own Director", "checks": []}))

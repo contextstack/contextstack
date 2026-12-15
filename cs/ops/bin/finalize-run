@@ -203,7 +203,10 @@ def run_check(run_dir, term):
     env = child_env()
     toolchain = nullcontext({})
     grader_context = nullcontext()
-    if lane := term.get("harness_lane"):
+    lane = term.get("harness_lane")
+    confined = lane or term.get("repo_read_only")
+    check_kind = "lane check" if lane else "read-only check"
+    if lane:
         from _check_grader import lane_grader
         from _lanes import assert_lane_git_pointer
         from _toolchains import harness_lane_env
@@ -212,6 +215,9 @@ def run_check(run_dir, term):
         grader_context = lane_grader(lane, workspace, run_dir)
     report = {}
     try:
+        if lane:
+            from _machine_finish import candidate_tree
+            report["candidate_tree"] = candidate_tree(lane)
         with toolchain as extra_env, grader_context as grader:
             check_env = dict(env, **extra_env)
             if grader:
@@ -219,7 +225,9 @@ def run_check(run_dir, term):
             timeout = harness_check_time(window, term)
             if timeout <= 0:
                 raise subprocess.TimeoutExpired("check", 0)
-            if (grader and sys.platform == "darwin") or (lane and sys.platform == "linux"):
+            if confined:
+                if sys.platform not in ("darwin", "linux"):
+                    raise RuntimeError(f"{check_kind} sandbox unavailable on {sys.platform}")
                 from _estate_io import native_caller
                 from _machine_finish import collect_check, sandboxed_check
 
@@ -232,27 +240,22 @@ def run_check(run_dir, term):
                 ))
                 output = (check.stdout + "\n" + check.stderr).encode()
                 code = -1 if check.interruption else check.returncode
-            elif lane:
-                from _muse import run_process
-
-                done = run_process([str(run_dir / "stimulus/check")], str(grader.root if grader else workspace),
-                                   check_env, timeout)
-                output, code = (done.stdout + done.stderr).encode(), done.returncode
             else:
                 done = subprocess.run([str(run_dir / "stimulus/check")],
-                                      cwd=grader.root if grader else workspace,
+                                      cwd=workspace,
                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                       env=check_env, timeout=timeout)
                 output, code = done.stdout, done.returncode
             if grader:
-                report = grader.report(output.decode("utf-8", errors="replace"), code)
+                report.update(grader.report(output.decode("utf-8", errors="replace"), code))
     except subprocess.TimeoutExpired as expired:
         output = expired.stdout or expired.stderr or b""
         if isinstance(output, str):
             output = ((expired.stdout or "") + (expired.stderr or "")).encode()
         code = -1
-    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
-        output, code = str(error).encode(), -1
+    except (ImportError, OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        reason = f"{check_kind} sandbox setup or execution failed: {error}" if confined else str(error)
+        output, code = reason.encode(), -1
     return {"verdict": "pass" if code == 0 else "fail", "exit_code": code, "output": clip(output),
             "skipped": False, "window": window, "stimulus_sha": term.get("stimulus_sha", ""), **report}
 
@@ -330,9 +333,12 @@ def step_render(run_dir, steps):
 def step_transcript(run_dir, term, check, steps):
     path = run_dir / "transcript.md"
     body = path.read_bytes() if path.is_file() else b""
-    if FOOTER_RE.search(body):
-        steps["transcript"] = "existing"
-        return
+    if prior := FOOTER_RE.search(body):
+        if (check["verdict"] != "fail" or b"verdict **pass**" not in prior[0]
+                or (run_dir / "evidence/manifest.json").exists()):
+            steps["transcript"] = "existing"
+            return
+        body = body[:prior.start()]
     cost = "unmetered" if term["cost_usd"] is None else "$%.4f" % term["cost_usd"]
     footer = FOOTER % (term["stop"], check["verdict"], term["turns"], term["tool_calls"],
                        cost)
@@ -371,6 +377,8 @@ def step_publish(run_dir, term, check, steps):
     elif workspace_dir(run_dir) != run_dir / "workspace":  # a separate CS_WORKSPACES_ROOT; the default payload is unchanged
         payload["workspace"] = str(workspace_dir(run_dir))
     execution_check = run_dir / "execution-check.json"
+    if payload.get("lane_git") and check["verdict"] == "pass" and not check["skipped"]:
+        payload["checked_tree"] = check.get("candidate_tree")
     if "cli_row" in term and execution_check.is_file():
         if json.loads(execution_check.read_text()).get("read_only_failure") is True:
             payload["archive"] = "omit"
@@ -508,6 +516,8 @@ def step_row(run_dir, term, check, steps, result, by_tool=None):
         row["reason"] = term["reason"]
     if (lane := term.get("harness_lane")) and not lost_lane(term):
         row.update(lane=lane, branch=lane["branch"])
+        if term["stop"] == "harvest" and term.get("note"):
+            row["note"] = term["note"]
     row.update({"ts": now(), "verdict": check["verdict"], "estate": ident, "row_version": ROW_VERSION})
     events = events_of(run_dir)
     error = classify_stop(term["stop"], events)
@@ -687,17 +697,19 @@ def step_envelope(run_dir, steps, result, sandbox=None):
 
 def commit_harness_lane(run_dir, term, check, steps):
     lane = term.get("harness_lane")
-    if not lane or check["verdict"] != "pass":
+    if not lane or check["verdict"] != "pass" or term["stop"] == "harvest":
         return
-    from functools import partial
-    from _lanes import commit_lane, lane_git
-    from _machine_finish import committed_effect
+    from _lanes import LaneError
+    from _machine_finish import commit_checked_lane
 
     ws = Path(lane["path"])
     message = "lane %s: %s (%s)" % (lane["lane"], Path(term["task"]).name, run_dir.name)
-    git = partial(lane_git, lane["main"], lane["lane"], ws)
-    lane["commit"] = committed_effect(run_dir, git, message, recover=True) or commit_lane(
-        ws, message, main=lane["main"], lane=lane["lane"])
+    try:
+        lane["commit"] = commit_checked_lane(run_dir, ws, lane, message, check.get("candidate_tree"), recover=True)
+    except (LaneError, OSError) as error:
+        term.update(stop="harvest", verdict="fail", note=str(error))
+        write_json(run_dir / "terminal.json", term)
+        return
     steps["commit"] = "recorded"
 
 
@@ -756,12 +768,41 @@ def void_lost_harness_lane(run_dir, term, lane_exit):
     return True
 
 
+def verify_lane_check(run_dir, term, check):
+    lane = term.get("harness_lane")
+    if check["verdict"] != "pass" or check.get("skipped") or term["stop"] == "harvest":
+        return check
+    if not lane:
+        # CLI terminals can still need their first capture after a publisher failure.
+        if not term.get("cli_lane") or (run_dir / "evidence/manifest.json").is_file():
+            return check
+        lane = dict(term["cli_lane"], path=term["workspace"])
+    from _machine_finish import tree_failure
+
+    reason = tree_failure(lane, check.get("candidate_tree"))
+    if not reason:
+        return check
+    check = dict(check, verdict="fail", exit_code=1, output=reason)
+    if "check_summary" in check:
+        check["check_summary"] = "fail"
+    if "cli_row" in term:
+        term.update(verdict="fail", stop="check")
+        term["cli_row"].update(verdict="fail", stop="check", note=reason)
+        write_json(run_dir / "terminal.json", term)
+    write_json(run_dir / "check.json", check)
+    return check
+
+
 def finalize(run_dir, term, *, workspace_lost=False):
     steps, result = {}, {}
     check = step_check(run_dir, term, steps)
     crash_after("check")
-    if not workspace_lost:
+    # A durable harness row already owns its evidence and commit. Only delivery remains.
+    recorded = (term.get("harness_lane") and (run_dir / "evidence/manifest.json").is_file()
+                and find_row(term["transcript"], {}))
+    if not workspace_lost and not recorded:
         mark_harness_no_changes(run_dir, term)
+        check = verify_lane_check(run_dir, term, check)
     if term["stop"] == "no_changes" and check["verdict"] != "fail":
         check = dict(check, verdict="fail")
         write_json(run_dir / "check.json", check)
@@ -775,8 +816,12 @@ def finalize(run_dir, term, *, workspace_lost=False):
     crash_after("publish")
     if term.get("harness_lane") and publish_error:
         raise Pending(publish_error)
-    if not workspace_lost:
+    if not workspace_lost and not recorded:
         commit_harness_lane(run_dir, term, check, steps)
+    if term.get("harness_lane") and term["stop"] == "harvest":
+        # Keep the published check intact, including on replay after a failed commit.
+        check = dict(check, verdict="fail")
+        steps["commit"] = "failed"
     events = events_of(run_dir)
     by_tool, reports = ({}, []) if workspace_lost else step_sandbox(run_dir, term, events, steps)
     tools = sandbox_tools(events, term["stop"], term.get("turns"), by_tool)

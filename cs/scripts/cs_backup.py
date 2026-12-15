@@ -23,6 +23,8 @@ import tempfile
 
 from _atomic_write import write_atomic
 from _backup_s3 import BackupError, S3
+from cs_director import installation_id, open_readonly, revision
+from cs_pair import ADVERTISED_URL_GUIDANCE, RESTORED_URL, advertised_url
 import _node_services as services
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ops/bin"))
@@ -38,6 +40,7 @@ DB = "director.sqlite"
 OBJECTS = "objects"
 CREDENTIAL = "local-credential"
 MANIFEST = "manifest.json"
+RESTORE_INFO = "restore.json"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 COMPONENT = re.compile(r"[A-Za-z0-9._-]+")
 OBJECT = re.compile(r"\d{8}T\d{6}\.\d{6}Z" + re.escape(SUFFIX))
@@ -47,11 +50,20 @@ def add_arguments(parser):
     actions = parser.add_subparsers(dest="action", required=True)
     init = actions.add_parser("init", help="create the recovery key and install the nightly schedule")
     init.add_argument("--no-load", action="store_true", help="write the schedule without loading it")
-    actions.add_parser("run", help="snapshot, encrypt, upload, and prune backups")
+    run = actions.add_parser("run", help="snapshot, encrypt, upload, and prune backups")
+    run.add_argument("--allow-missing-objects", action="store_true",
+                     help="record missing referenced objects and create an incomplete backup")
     actions.add_parser("status", help="show the nightly backup result and the newest backup's contents (JSON)")
     restore = actions.add_parser("restore", help="restore a backup into a new or empty directory")
     restore.add_argument("object", help="latest, object basename, key, or s3:// URI")
     restore.add_argument("--to", type=Path, required=True)
+    restore.add_argument("--allow-missing-objects", action="store_true",
+                         help="restore with missing object references and list them in missing-objects.json")
+    check = actions.add_parser("check-restore", allow_abbrev=False,
+                               help="compare a recovery folder with the stopped Director before swapping")
+    check.add_argument("directory", type=Path)
+    check.add_argument("--accept-rollback", action="store_true",
+                       help="accept lost changes and reactivation of devices revoked since the snapshot")
 
 
 def read_json(path):
@@ -280,7 +292,7 @@ def local_objects(directory):
         if not shard.is_dir():
             continue
         for path in sorted(shard.iterdir()):
-            if SHA256.fullmatch(path.name) and path.name.startswith(shard.name):
+            if SHA256.fullmatch(path.name) and path.name[:2] == shard.name:
                 if path.is_symlink() or not path.is_file():
                     raise BackupError("unsupported Director objects entry: %s" % path.name)
                 yield path.name, path
@@ -291,9 +303,8 @@ def object_key_for(prefix, key, sha):
     return f"{prefix}{OBJECTS}/{hmac.digest(key, sha.encode(), 'sha256').hex()}.csenc"
 
 
-def upload_objects(root, s3, prefix, key, directory, work):
+def upload_objects(root, s3, prefix, key, found, work):
     """Upload the objects the target lacks; return {sha256: size} for all of them."""
-    found = list(local_objects(directory))
     present = set(s3.list(f"{prefix}{OBJECTS}/")) if found else set()
     sizes = {}
     for sha, path in found:
@@ -334,7 +345,29 @@ def row_counts(db):
     return counts
 
 
-def run_backup(root, state, db):
+def object_references(db, tables):
+    # Older schemas may lack some tables. Bundle and envelope digests are not object keys.
+    references = set()
+    for table in ("run_files", "job_files", "conversation_files", "lead_objects"):
+        if table in tables:
+            for (sha,) in db.execute(f"SELECT sha256 FROM {table}"):
+                if not isinstance(sha, str) or not SHA256.fullmatch(sha):
+                    raise BackupError(f"invalid object reference in {table}")
+                references.add(sha)
+    return references
+
+
+def check_objects(references, available, allow_missing):
+    missing = sorted(references.difference(available))
+    if missing:
+        message = f"{len(missing)} missing Director object(s) referenced by the database: " + ", ".join(missing[:5])
+        if not allow_missing:
+            raise BackupError(message + ". Use --allow-missing-objects to accept incomplete data.")
+        print("Warning: " + message, file=sys.stderr)
+    return missing
+
+
+def run_backup(root, state, db, allow_missing=False):
     key = recovery_key(root)
     s3, prefix = destination(root)
     with tempfile.TemporaryDirectory(prefix=".backup-", dir=state) as temporary:
@@ -344,10 +377,15 @@ def run_backup(root, state, db):
         with closing(sqlite3.connect(work / DB)) as copy:
             schema = copy.execute("PRAGMA user_version").fetchone()[0]
             counts = row_counts(copy)
+            references = object_references(copy, counts)
         local = read_local_credential(db.parent / CREDENTIAL)
         # Listed after the snapshot, and uploaded before the archive that refers to them.
-        sizes = upload_objects(root, s3, prefix, key, db.parent / OBJECTS, work)
+        found = list(local_objects(db.parent / OBJECTS))
+        missing = check_objects(references, (sha for sha, _ in found), allow_missing)
+        sizes = upload_objects(root, s3, prefix, key, found, work)
         manifest = {"schema_version": schema, "row_counts": counts, "objects": sizes, "credential": local is not None}
+        if missing:
+            manifest["missing_objects"] = missing
 
         def archive(pipe):
             # Streamed straight into the cipher: the credential is never staged in a plain-text file.
@@ -366,6 +404,8 @@ def run_backup(root, state, db):
             pass
         contents = {"taken_at": taken.isoformat(), "database": True, "database_bytes": (work / DB).stat().st_size,
                     "objects": len(sizes), "objects_bytes": sum(sizes.values()), "credential": local is not None}
+        if missing:
+            contents["missing_objects"] = len(missing)
         return {"last_success": now.isoformat(), "last_error": None, "last_error_at": None,
                 "size_bytes": cipher.stat().st_size, "object_count": prune(s3, prefix, object_key),
                 "object": f"s3://{s3.bucket}/{object_key}", "contents": contents}
@@ -405,26 +445,34 @@ def read_manifest(target):
         raise BackupError("backup manifest has invalid row counts")
     sizes = manifest.get("objects")
     if (not isinstance(sizes, dict) or not all(SHA256.fullmatch(sha) for sha in sizes)
+            or not isinstance(manifest.get("missing_objects", []), list)
             or not isinstance(manifest.get("schema_version"), int)
             or manifest.get("credential") is not (target / CREDENTIAL).is_file()):
         raise BackupError("backup contents do not match its manifest")
     return manifest
 
 
-def check_database(root, path, manifest):
+def check_database(root, path, manifest, allow_missing=False):
+    missing = []
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as restored:
         if restored.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise BackupError("restored database failed SQLite integrity_check")
         if restored.execute("PRAGMA foreign_key_check").fetchone() is not None:
             raise BackupError("restored database failed SQLite foreign_key_check")
         schema = restored.execute("PRAGMA user_version").fetchone()[0]
+        snapshot_revision = revision(restored)
+        address = advertised_url(restored)
+        actual = row_counts(restored)
         if manifest:
-            actual = row_counts(restored)
             expected = manifest["row_counts"]
             different = sorted(name for name in actual.keys() | expected.keys()
                                if actual.get(name) != expected.get(name))
             if different:
                 raise BackupError("restored database row counts differ from the backup manifest for: " + ", ".join(different))
+            # Recompute omissions from the snapshot, even if the writer didn't record them.
+            missing = check_objects(object_references(restored, actual), manifest["objects"], allow_missing)
+            if not allow_missing and manifest.get("missing_objects"):
+                raise BackupError("missing objects differ from the backup manifest")
     if manifest and schema != manifest["schema_version"]:
         raise BackupError("restored database schema differs from the backup manifest")
     result = subprocess.run([director_binary(root), "--schema-version"], capture_output=True, text=True)
@@ -433,7 +481,7 @@ def check_database(root, path, manifest):
         raise BackupError("cannot read the schema version cs-director supports")
     if schema > int(supported):
         raise BackupError(f"restored database schema {schema} is newer than cs-director supports ({supported})")
-    return schema
+    return schema, missing, address, snapshot_revision
 
 
 def renew_owner_credential(root, target):
@@ -466,7 +514,7 @@ def download_objects(root, s3, prefix, key, sizes, target, work):
             raise BackupError(f"restored object {sha} does not match its name")
 
 
-def restore(root, db, requested, target):
+def restore(root, db, requested, target, allow_missing=False):
     if target.is_symlink():
         raise BackupError("restore destination must be a new or empty directory")
     target = target.resolve()
@@ -501,10 +549,17 @@ def restore(root, db, requested, target):
         try:
             extract(work / "snapshot.tar", extracted)
             manifest = read_manifest(extracted)
-            schema = check_database(root, extracted / DB, manifest)
+            schema, missing, address, snapshot_revision = check_database(root, extracted / DB, manifest, allow_missing)
             if manifest:
                 download_objects(root, s3, prefix, key, manifest["objects"], extracted, work)
+            if missing:
+                (extracted / "missing-objects.json").write_text(json.dumps(missing) + "\n")
             renewed = renew_owner_credential(root, extracted)
+            info = {"installation": installation_id(extracted), "revision": snapshot_revision,
+                    "legacy": manifest is None}
+            (extracted / RESTORE_INFO).write_text(json.dumps(info) + "\n")
+            if address:
+                write_atomic(extracted / RESTORED_URL, address, mode=0o600)
         finally:
             os.umask(previous)
         extracted.rename(target)
@@ -513,22 +568,66 @@ def restore(root, db, requested, target):
     print(f"Database schema {schema}; {checks} checks passed.")
     if renewed:
         print("Created a fresh local owner credential and revoked the previous local tokens in the restored database.")
-    stop, start = "cs stop director", "cs start director"
-    if services.host_platform() == "linux":
-        unit = services.unit_name(services.DIRECTOR_RS_LABEL)
-        stop, start = f"systemctl --user stop {unit}", f"systemctl --user start {unit}"
     if manifest is None:
-        print("This older backup has no object archive.")
-        print(f"To swap in the database, run '{stop}'. Move the existing database and any")
+        print("This older backup has no object archive. Its object completeness could not be verified.")
+    else:
+        print(f"Objects: {len(manifest['objects'])}.")
+    if missing:
+        print(f"Missing object hashes are listed in {target / 'missing-objects.json'}.")
+    print(f"Snapshot revision {snapshot_revision}. Before moving any files, run 'cs stop director' if installed.")
+    print("With the Director stopped, run this on the destination machine for swap-in instructions:")
+    print(f"cs backup check-restore {shlex.quote(str(target))}")
+    print(ADVERTISED_URL_GUIDANCE)
+
+
+def check_restore(db, target, accept_rollback):
+    target = target.resolve()
+    live = db.parent.resolve()
+    if target.is_relative_to(live) or live.is_relative_to(target):
+        raise BackupError("recovery folder overlaps the live Director database")
+    info = read_json(target / RESTORE_INFO)
+    snapshot = info.get("revision")
+    if ("installation" not in info or type(snapshot) is not int or snapshot < 0
+            or type(info.get("legacy")) is not bool):
+        raise BackupError("missing or invalid restore.json; restore the backup again")
+    if not (target / DB).is_file() or installation_id(target) != info["installation"]:
+        raise BackupError("recovery database missing or installation differs from restore.json")
+    with closing(open_readonly(target / DB)) as connection:
+        if revision(connection) != snapshot:
+            raise BackupError("recovery database revision differs from restore.json; restore the backup again")
+    start = "cs start director"
+    try:
+        db.lstat()
+    except FileNotFoundError:
+        pass  # Fresh host. Any other error must block cutover.
+    else:
+        if installation_id(live) != info["installation"]:
+            raise BackupError("live and recovery databases belong to different Director installations")
+        with closing(open_readonly(db)) as connection:
+            current = revision(connection)
+        if current > snapshot:
+            gap = current - snapshot
+            unit = "revision" if gap == 1 else "revisions"
+            warning = (f"live revision {current} is {gap} {unit} ahead of snapshot revision {snapshot}. "
+                       "Later work would be lost and devices revoked since the snapshot would be valid again.")
+            start += " --accept-rollback"
+            if not accept_rollback:
+                raise BackupError(f"Refusing rollback: {warning} Re-run check-restore with --accept-rollback "
+                                  f"for swap instructions. Start checks again and requires '{start}'.")
+            print(f"Warning: rollback accepted: {warning}", file=sys.stderr)
+    print("cs start director checks for rollback against the revision recorded at stop.")
+    if info["legacy"]:
+        print("Move the existing database and any")
         print(f"{DB}-wal and {DB}-shm sidecars out of {live}, then copy")
         print(f"{shlex.quote(str(target / DB))} to {shlex.quote(str(db))} with mode 0600.")
-        if renewed:
+        if (target / RESTORED_URL).is_file():
+            print(f"Copy {RESTORED_URL} alongside the database for cs doctor.")
+        if (target / CREDENTIAL).is_file():
             print(f"Replace {shlex.quote(str(live / CREDENTIAL))} with the restored local credential (mode 0600).")
         print(f"Run '{start}' and copy the restored evals into your evals directory as needed.")
         return
-    print(f"Objects: {len(manifest['objects'])}.")
-    print(f"To use it, run '{stop}'. Move any restored evals/ into your evals directory,")
-    print(f"move the existing {shlex.quote(str(live))} aside, move {shlex.quote(str(target))}")
+    print("Keep the Director stopped. Move any restored evals/ into your evals directory,")
+    print(f"move the existing {shlex.quote(str(live))} aside if present, move {shlex.quote(str(target))}")
     print(f"to that path, then run '{start}'.")
 
 
@@ -545,7 +644,7 @@ def report_error(error):
 ERRORS = (BackupError, OSError, ValueError, TypeError, sqlite3.Error, tarfile.TarError)
 
 
-def run_with_status(root, state, db, status_path):
+def run_with_status(root, state, db, status_path, allow_missing=False):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / "backup.lock").open("a") as lock:
         try:
@@ -554,7 +653,7 @@ def run_with_status(root, state, db, status_path):
             raise BackupError("a backup is already running") from None
         previous = read_json(status_path)
         try:
-            result = run_backup(root, state, db)
+            result = run_backup(root, state, db, allow_missing)
         except ERRORS as error:
             previous.update(last_error=report_error(error), last_error_at=datetime.now(timezone.utc).isoformat())
             write_atomic(status_path, json.dumps(previous) + "\n", mode=0o600)
@@ -576,9 +675,11 @@ def main(args, root):
             status.update(read_json(status_path))
             print(json.dumps(status, indent=2))
         elif args.action == "restore":
-            restore(root, db, args.object, args.to)
+            restore(root, db, args.object, args.to, args.allow_missing_objects)
+        elif args.action == "check-restore":
+            check_restore(db, args.directory, args.accept_rollback)
         else:
-            run_with_status(root, state, db, status_path)
+            run_with_status(root, state, db, status_path, args.allow_missing_objects)
     except ERRORS as error:
         print("cs backup: " + report_error(error), file=sys.stderr)
         return 1

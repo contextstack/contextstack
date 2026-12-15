@@ -21,10 +21,11 @@ Rules tier (`scripts/estate_classify.py`): a change lands only in a green-check 
   interpreters and system paths); `$CODE_ROOT`, `$REPO_ROOT` (the directory holding the code root),
   `$HOME` expand. Secret env files (`.env`, `.env.*` except `.env.example`) are denied under every
   readable root (Seatbelt regex; Linux masks with `/dev/null`). `$TOOL_PYTHON` (read lists only) is
-  the install the code root's `.venv` runs on:
-  its `pyvenv.cfg` `home`, canonical, less `bin/`. A checkout's is uv's managed Python; an installed
-  release's is `releases/<id>/python/cpython-…`, outside the code root (without it every
-  Python tool aborted in dyld on workstation). Unresolved (no venv): the entry is dropped. One list per OS, `{"macos": [...], "linux": [...]}` (a plain list holds on
+  the base installation selected by `#!/usr/bin/env python3` on the tool's `PATH`. A host gate
+  can run from a checkout while the node's PATH points through `current/cs/.venv/bin` into
+  `releases/<id>/python/cpython-…`. The wrapper follows executable symlinks and checks the
+  selected interpreter's `pyvenv.cfg` for a copied venv. It drops unresolved entries.
+  One list per OS, `{"macos": [...], "linux": [...]}` (a plain list holds on
   every OS; an OS with no list is exit 101). Linux names system files, not all of `/etc`; a
   path absent on the host is skipped and reported as a `read` narrowing (phase 3b). `allow_net`: the `net` values a descriptor's `"sandbox"` request may get
   (`none` | `gateway` | `all`); anything else narrows to `none`. The wrapper intersects this

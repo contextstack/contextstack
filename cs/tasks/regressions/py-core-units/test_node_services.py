@@ -12,6 +12,12 @@ import _node_services as services  # noqa: E402
 
 
 class SystemdServiceTest(unittest.TestCase):
+    def test_director_stop_reports_disable_failure(self):
+        denied = subprocess.CompletedProcess([], 1, "", "access denied")
+        with patch.object(services, "systemctl", return_value=denied):
+            with self.assertRaisesRegex(services.Refused, "disable.*access denied"):
+                services.SystemdBackend().control("stop", services.DIRECTOR_RS_LABEL, None)
+
     def test_restart_uses_user_manager(self):
         with patch.object(services, "systemctl") as ctl:
             ctl.return_value.returncode = 0
@@ -39,6 +45,43 @@ class SystemdServiceTest(unittest.TestCase):
 
 
 class LaunchdServiceTest(unittest.TestCase):
+    def test_director_load_stops_before_bootstrap_if_enable_fails(self):
+        backend = services.LaunchdBackend()
+        label = services.DIRECTOR_RS_LABEL
+        denied = subprocess.CompletedProcess([], 1, "", "access denied")
+        with patch.object(services, "launchctl", return_value=denied) as ctl:
+            with self.assertRaisesRegex(services.Refused, "enable.*access denied"):
+                backend.load(label, backend.path(label), True, False)
+            ctl.assert_called_once_with("enable", f"gui/{os.getuid()}/{label}", timeout=10)
+
+    def test_restart_if_loaded_rejects_ambiguous_print_failures(self):
+        backend = services.LaunchdBackend()
+        for code, message in ((113, ""), (1, "Could not find service"), (5, "Input/output error")):
+            result = subprocess.CompletedProcess([], code, "", message)
+            with self.subTest(code=code), patch.object(services, "launchctl", return_value=result) as ctl:
+                if code == 5:
+                    with self.assertRaisesRegex(services.Refused, "Input/output error"):
+                        backend.restart_if_loaded(services.LISTEN_LABEL)
+                else:
+                    backend.restart_if_loaded(services.LISTEN_LABEL)
+                ctl.assert_called_once()
+
+    def test_director_stop_rejects_a_job_still_loaded_between_spawns(self):
+        waiting = subprocess.CompletedProcess([], 0, "\tstate = spawn scheduled", "")
+        with patch.object(services, "launchctl", return_value=waiting), patch.object(services.time, "sleep"):
+            with self.assertRaisesRegex(services.Refused, "still loaded"):
+                services.LaunchdBackend().control("stop", services.DIRECTOR_RS_LABEL, None)
+
+    def test_director_stop_requires_confirmed_absence(self):
+        def launch(action, *args, **kwargs):
+            if action == "print":
+                return subprocess.CompletedProcess([], 5, "", "access denied")
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        with patch.object(services, "launchctl", side_effect=launch):
+            with self.assertRaisesRegex(services.Refused, "access denied"):
+                services.LaunchdBackend().control("stop", services.DIRECTOR_RS_LABEL, None)
+
     def test_start_and_stop_keep_bootstrap_and_bootout(self):
         backend = services.service_backend("macos")
         label = services.GATEWAY_LABEL
@@ -46,7 +89,7 @@ class LaunchdServiceTest(unittest.TestCase):
         target = domain + "/" + label
         path = backend.path(label)
         ok = subprocess.CompletedProcess([], 0, "")
-        unloaded = subprocess.CompletedProcess([], 1, "")
+        unloaded = subprocess.CompletedProcess([], 113, "")
         with patch.object(services, "launchctl", side_effect=[ok, unloaded, ok, ok, unloaded]) as ctl:
             self.assertEqual(backend.control("start", label, path), "bootstrapped")
             self.assertEqual(backend.control("stop", label, path), "booted out")

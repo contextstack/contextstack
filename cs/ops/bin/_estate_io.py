@@ -468,12 +468,8 @@ def native_caller(template, home, run, workspace, tmpdir, lane=None):
         main, name = lane["main"], lane["lane"]
         read_roots = _lanes.sandbox_read_roots(main, name, workspace)
         common = _lanes.git_common_dir(main)
-        gitdir = _lanes.assert_lane_git_pointer(workspace, main, name)
-        _lanes.prepare_lane_refs(main, name, gitdir)
         caller["lane"] = dict(common_git_dir=str(common), own_worktree=str(Path(workspace).resolve()),
-                              own_git_dir=str(gitdir), other_worktrees=list(_lanes.worktrees(main)),
-                              ref_paths=[str(common / "refs/heads/lane" / name),
-                                         str(common / "logs/refs/heads/lane" / name)])
+                              other_worktrees=list(_lanes.worktrees(main)))
     return caller, read_roots
 
 
@@ -549,11 +545,16 @@ def render_native_sandbox(code_root, policy, request):
 
 def spec_intent(spec):
     """Read the optional Director task link, refusing retired and malformed identifiers."""
+    # finalize-run also uses this projection for optional harness ledger fields.
+    fields = {}
+    lane = spec.get("harness_lane")
+    if isinstance(lane, dict) and lane.get("setup_skipped") and spec.get("note"):
+        fields["note"] = spec["note"]
     value = spec.get("intent")
     if value is None:
-        return {}
+        return fields
     if isinstance(value, str) and "-" in value:
         raise ValueError("intent: retired format; use a Director ULID")
     if not isinstance(value, str) or not re.fullmatch(r"[0-7][0-9A-HJKMNP-TV-Z]{25}", value):
         raise ValueError("intent must be a Director ULID")
-    return {"intent": value}
+    return {**fields, "intent": value}

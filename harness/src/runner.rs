@@ -377,6 +377,76 @@ fn op_object(value: Value) -> Result<Value, String> {
     ))
 }
 
+async fn invoke(
+    cell: &Cell<'_>,
+    name: &str,
+    entry: Option<&Tool>,
+    input: &[u8],
+    mut env: Vec<(String, String)>,
+    control: &Control,
+    timeout: i64,
+) -> Result<process::Output, String> {
+    let root = cell.root;
+    let bin = match entry {
+        None => root.join("hooks/bin").join(name),
+        Some(_) if name == "run_check" => cell.dir.join("stimulus/check"),
+        Some(t) if t.bin.is_empty() => root.join("tools/bin").join(name),
+        Some(t) => root.parent().unwrap_or(root).join(&t.bin),
+    };
+    let capture = match entry {
+        None if name == "step-confirm" => Capture::Foreground,
+        Some(_) if name == "run_check" => Capture::Tail,
+        Some(t) if t.image_out => Capture::Image,
+        _ => Capture::Text,
+    };
+    let bin = bin.to_string_lossy();
+    let (mut binding, run_dir, repo);
+    let prefix = process::env("CS_TOOL_PREFIX").unwrap_or_default();
+    let mut words: Vec<_> = prefix.split_whitespace().collect();
+    let view = cell.repo_view;
+    // The code root's step-confirm needs the terminal and never runs CS_CHECK or workspace content.
+    let direct_hook = entry.is_none() && (cell.spec.repo.is_none() || name == "step-confirm");
+    if !direct_hook
+        && let Some(vars) = process::env("CS_HARNESS_TOOLCHAIN_ENV")
+            .and_then(|v| serde_json::from_str::<BTreeMap<String, String>>(&v).ok())
+    {
+        env.extend(vars);
+    }
+    let lane = process::env("CS_HARNESS_SANDBOX");
+    if entry.is_some() && name == "request_action" {
+        run_dir = cell.dir.to_string_lossy();
+        repo = view.map(Value::to_string).or(lane).unwrap_or_default();
+        words = vec![&bin, &run_dir, &cell.model, &repo];
+    } else {
+        if direct_hook {
+            words.clear();
+        } else if cell.spec.repo.is_some() || lane.is_some() || view.is_some() {
+            let error = "repo views require cs-sandbox";
+            if words.pop() != Some("--") || words.is_empty() {
+                return Err(error.into());
+            }
+            binding = view.map(Value::to_string).or(lane).ok_or(error)?;
+            if entry.is_none() {
+                let mut grant: Value = serde_json::from_str(&binding).map_err(|_| error)?;
+                let mut reads = grant["read_roots"].as_array().cloned().unwrap_or_default();
+                reads.push(json!(cell.dir.join("stimulus")));
+                grant["read_roots"] = Value::Array(reads);
+                binding = grant.to_string();
+            }
+            words.extend(["--repo-view", binding.as_str(), "--"]);
+            env.extend(view.map(|v| ("CS_REPO_VIEW".into(), text(v, "path").to_owned())));
+        }
+        words.push(&bin);
+        if let Some(t) = entry {
+            words.extend(t.args.iter().map(String::as_str));
+        }
+    }
+    let (exe, args) = (Path::new(words[0]), &words[1..]);
+    let limit = Some(seconds(timeout));
+    let cwd = &cell.workspace;
+    process::command(exe, args, cwd, input, &env, Some(control), limit, capture).await
+}
+
 async fn hook(
     cell: &Cell<'_>,
     name: &str,
@@ -388,24 +458,10 @@ async fn hook(
     let check = cell.dir.join("stimulus/check");
     let mut env = vec![("CS_CHECK".into(), check.to_string_lossy().into_owned())];
     env.extend(tool.map(|name| ("CS_TOOL".into(), name.into())));
-    let capture = match name {
-        "step-confirm" => Capture::Foreground,
-        _ => Capture::Text,
-    };
     let kind = tool.map_or("post_turn_hook", |_| "pre_tool_hook");
-    let bin = cell.root.join("hooks/bin").join(name);
     let mut span = cell.trace.span(kind, name, parent);
-    let result = process::command(
-        &bin,
-        &[],
-        &cell.workspace,
-        input,
-        &env,
-        Some(control),
-        Some(seconds(cell.spec.check_window.unwrap_or(60))),
-        capture,
-    )
-    .await;
+    let timeout = cell.spec.check_window.unwrap_or(60);
+    let result = invoke(cell, name, None, input, env, control, timeout).await;
     span.stop();
     let output = match result {
         Ok(output) => output,
@@ -426,6 +482,12 @@ async fn hook(
             "hook {name}: watchdog expired; child killed; retry finalization"
         ));
     }
+    // rerun-check forwards check output but maps every failing check to exit 1.
+    let failed = matches!(output.code, 2 | 101) && content.starts_with("cs-sandbox:")
+        || output.code == 71 && content.starts_with("sandbox-exec:");
+    if cell.spec.repo.is_some() && failed {
+        return Err(format!("hook {name}: {content}"));
+    }
     if output.code == -1 {
         let error = output.error.as_deref().unwrap_or("process failed");
         return Err(format!("hook {name}: {error}"));
@@ -444,11 +506,9 @@ async fn pre_tool(
         args: &'a RawArguments,
         name: &'a str,
     }
-    let input = serde_json::to_vec(&HookInput {
-        args: &invocation.args,
-        name: &invocation.name,
-    })
-    .map_err(|e| format!("pre_tool input: {e}"))?;
+    let ToolCall { args, name, .. } = invocation;
+    let input = serde_json::to_vec(&HookInput { args, name })
+        .map_err(|e| format!("pre_tool input: {e}"))?;
     for name in &cell.spec.pre_tool {
         let (out, code) = hook(cell, name, &input, Some(&invocation.name), control, parent).await?;
         if code != 0 {
@@ -467,77 +527,16 @@ async fn tool(
 ) -> (String, bool, Option<Value>) {
     let name = &invocation.name;
     let is_check = name == "run_check";
-    let bin = if is_check {
-        cell.dir.join("stimulus/check")
-    } else if entry.bin.is_empty() {
-        cell.root.join("tools/bin").join(name)
-    } else {
-        cell.root.parent().unwrap_or(cell.root).join(&entry.bin)
-    };
-    let prefix = process::env("CS_TOOL_PREFIX").unwrap_or_default();
-    let bin = bin.to_string_lossy();
-    let mut words: Vec<&str> = prefix
-        .split_whitespace()
-        .chain([bin.as_ref()])
-        .chain(entry.args.iter().map(String::as_str))
-        .collect();
-    let timeout_secs = if is_check {
-        cell.spec.check_window.unwrap_or(60)
-    } else {
-        entry.timeout_seconds.max(60)
-    };
-    let mut budget = vec![("CS_TOOL_TIMEOUT_SECONDS".into(), timeout_secs.to_string())];
-    let (binding, run_dir, view);
-    let lane_binding = process::env("CS_HARNESS_SANDBOX");
-    if let Some(toolchain) = process::env("CS_HARNESS_TOOLCHAIN_ENV")
-        .and_then(|value| serde_json::from_str::<BTreeMap<String, String>>(&value).ok())
-    {
-        budget.extend(toolchain);
-    }
-    if name == "request_action" {
-        run_dir = cell.dir.to_string_lossy();
-        view = cell.repo_view.map(Value::to_string).unwrap_or_default();
-        words = vec![bin.as_ref(), &run_dir, &cell.model, &view];
-    } else if let Some(bound) = cell.repo_view.map(Value::to_string).or(lane_binding) {
-        // Read-only views and writable lanes alike must reach cs-sandbox; never run unbound.
-        let Some(separator) = prefix
-            .split_whitespace()
-            .position(|word| word == "--")
-            .filter(|&i| i > 0)
-        else {
-            return ("repo views require cs-sandbox".into(), true, None);
-        };
-        binding = bound;
-        words.splice(separator..separator, ["--repo-view", &binding]);
-        if let Some(view) = cell.repo_view {
-            budget.push(("CS_REPO_VIEW".into(), text(view, "path").to_owned()));
-        }
-    }
-    let capture = if is_check {
-        Capture::Tail
-    } else if entry.image_out {
-        Capture::Image
-    } else {
-        Capture::Text
-    };
-    let output = process::command(
-        Path::new(words[0]),
-        &words[1..],
-        &cell.workspace,
-        if is_check {
-            &[]
-        } else {
-            invocation.args.get().as_bytes()
-        },
-        &budget,
-        Some(control),
-        Some(seconds(timeout_secs)),
-        capture,
-    )
-    .await;
+    let window = cell.spec.check_window.unwrap_or(60);
+    let regular = entry.timeout_seconds.max(60);
+    let timeout = if is_check { window } else { regular };
+    let budget = vec![("CS_TOOL_TIMEOUT_SECONDS".into(), timeout.to_string())];
+    let args = invocation.args.get().as_bytes();
+    let input = if is_check { &[] } else { args };
+    let output = invoke(cell, name, Some(entry), input, budget, control, timeout).await;
     span.stop();
     if is_check {
-        return check_observation(output, timeout_secs);
+        return check_observation(output, timeout);
     }
     tool_observation(name, entry.image_out, output, span)
 }
@@ -1458,6 +1457,13 @@ mod tests {
                 assert!(!is_error, "{output}");
                 assert!(fs::read_to_string(&argv)?.starts_with("--repo-view lane-binding -- "));
                 assert!(ran.exists());
+                script(
+                    &root.join("tools/bin/request_action"),
+                    &format!("echo \"$3\" > {}", argv.display()),
+                )?;
+                let action = serde_json::from_value(json!({"name": "request_action"}))?;
+                tool(&cell, &action, &entry, &Control::default(), &mut span).await;
+                assert_eq!(fs::read_to_string(&argv)?.trim(), "lane-binding");
             }
         }
         Ok(())

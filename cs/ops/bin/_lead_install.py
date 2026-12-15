@@ -174,7 +174,7 @@ def build(pin, destination):
     archive = destination.parent / "source.tar"
     try:
         with archive.open("wb") as stream:
-            subprocess.run(["git", "-C", repo, "archive", pin["commit"]], stdout=stream,
+            subprocess.run(["git", "-C", repo, "--no-replace-objects", "archive", pin["commit"]], stdout=stream,
                            stderr=subprocess.PIPE, check=True, timeout=30)
     except subprocess.SubprocessError as error:
         tail = (error.stderr or b"").decode(errors="replace")[-2000:]

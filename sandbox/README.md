@@ -34,7 +34,7 @@ Host policy (`cs/policy/sandbox.json`; `$CODE_ROOT` = `CS_CODE_ROOT` or the poli
      "profiles": {"browser": {"read": {"macos": ["$HOME/.claude/skills/gstack",...], "linux": [...]}}},
      "sockets": {"browser-public": "$HOME/.contextstack/public-browser/sockets/public.sock"}}
 
-`runtime_read` is one list for every OS or one list per OS (`macos`, `linux`); an OS without a list is 101. In a read list, `$TOOL_PYTHON` is the base install of `$CODE_ROOT/.venv` (`pyvenv.cfg` `home`, canonical, less a final `bin`), read-only; no venv or `home`, or a base of `/`, drops the entry (`policy.rs` `tool_python`).
+`runtime_read` is one list for every OS or one list per OS (`macos`, `linux`); an OS without a list is 101. In a read list, `$TOOL_PYTHON` grants read-only access to the base installation of the first executable `python3` on the tool's `PATH`. The wrapper follows symlinks and uses the selected venv's `pyvenv.cfg` for a copied interpreter. It drops the entry if it cannot identify a Python installation (`policy.rs` `tool_python`).
 
 Descriptor request, the optional `sandbox` object in `<TOOL>.json` beside the tool; with no such file, in the one `$CODE_ROOT/tools/bin/*.json` whose `runtime: exe` `bin` (relative to the code root's parent, else absolute) and `args` are this call's TOOL and ARGS (two such = 101). Absent = `net: none`, nothing extra; paths are workspace-relative:
 

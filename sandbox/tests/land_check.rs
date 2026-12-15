@@ -2,8 +2,18 @@
 
 use std::process::{Command, Output};
 
+mod support;
+
+#[test]
+fn finds_sandbox_without_compile_time_path() {
+    let path = support::resolve_bin(None);
+    assert!(path.is_absolute() && path.is_file(), "{}", path.display());
+    let expected = format!("cs-sandbox{}", std::env::consts::EXE_SUFFIX);
+    assert_eq!(path.file_name(), Some(std::ffi::OsStr::new(&expected)));
+}
+
 fn render(path: &str) -> std::io::Result<Output> {
-    Command::new(env!("CARGO_BIN_EXE_cs-sandbox"))
+    Command::new(support::bin_path())
         .args(["--profile", "land-check", "--request", path])
         .output()
 }

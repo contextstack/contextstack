@@ -597,7 +597,7 @@ def stage_git(tmp, home=None, *, run=None, env=None, home_dir=None):
     config = tmp / 'gitconfig'
     config.unlink(missing_ok=True)
     config.touch(mode=0o600)
-    env = {'GIT_CONFIG_GLOBAL': str(config), 'GIT_CONFIG_NOSYSTEM': '1'}
+    env = {'GIT_OPTIONAL_LOCKS': '0', 'GIT_CONFIG_GLOBAL': str(config), 'GIT_CONFIG_NOSYSTEM': '1'}
     # Commit's auto-maintenance can pack/prune every shared ref. Keep that host-only.
     # Command-scope settings override repository config, including on older gc-based Git.
     env.update(GIT_CONFIG_COUNT='2', GIT_CONFIG_KEY_0='maintenance.auto', GIT_CONFIG_VALUE_0='false',

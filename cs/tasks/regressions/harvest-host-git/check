@@ -86,6 +86,18 @@ with scratch_dir(prefix="harvest-security-") as raw:
     lane_path = Path(info["path"])
     (lane_path / ".gitattributes").write_text("* filter=x\n")
     (lane_path / "ordinary.txt").write_text("lane content\n")
+    # A new attribute naming an owner-configured filter is refused: committing raw bytes
+    # for a path the owner filters (git-crypt, LFS) would bypass that filter.
+    head = git(other, "rev-parse", "lane/safe-lane")
+    try:
+        _lanes.commit_lane(lane_path, "safe lane", main=other, lane="safe-lane")
+        raise AssertionError("a lane-added rule for an owner-configured filter committed")
+    except _lanes.LaneError as error:
+        assert "filter 'x'" in str(error), error
+    assert git(other, "rev-parse", "lane/safe-lane") == head
+    assert not marker.exists(), "lane commit executed a driver, signer or hook"
+    # Without that rule, the signer, hook and owner config still never run.
+    (lane_path / ".gitattributes").unlink()
     commit = _lanes.commit_lane(lane_path, "safe lane", main=other, lane="safe-lane")
     assert git(other, "show", commit + ":ordinary.txt") == "lane content"
     assert not marker.exists(), "lane commit executed a driver, signer or hook"

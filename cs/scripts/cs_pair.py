@@ -18,8 +18,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from http.client import HTTPException
 from pathlib import Path
 
+RESTORED_URL = ".restored-advertised-url"
+ADVERTISED_URL_GUIDANCE = (
+    "Before pairing clients or sending invitations, have the owner check the advertised URL. "
+    "If it is stale, update or clear the advertised URL "
+    "in the web client's Connect page (Director address for other devices). "
+    "If it still routes to this Director, run cs director confirm-advertised-url on the new host after the move."
+)
 DEFAULT_URL = "http://127.0.0.1:8780"
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
 
@@ -61,6 +69,15 @@ def _origin(url, flag):
     if port is not None and port != (443 if parts.scheme == "https" else 80):
         host += f":{port}"
     return f"{parts.scheme}://{host}"
+
+
+def advertised_url(conn):
+    """Read the default organization's pairing address, if this schema supports it."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='org_settings'").fetchone():
+        return None
+    row = conn.execute("SELECT value FROM org_settings WHERE key = 'advertised_url' "
+                       "AND org_id = (SELECT value FROM meta WHERE key = 'default_org_id')").fetchone()
+    return row[0] if row and isinstance(row[0], str) else None
 
 
 def _host(url):
@@ -130,8 +147,46 @@ def local_owner_matches(url, listen):
                                   for address in listen)
 
 
-def client_token(root, url, explicit=None, *, config=None, state=None, listen=None):
-    """Read a token for this origin. Paired tokens and their origins are saved together."""
+class DirectorUnreachable(ValueError):
+    """The Director could not be reached to verify its installation ID."""
+
+
+def endpoint_installation(url):
+    from cs_director import probe
+
+    return probe(url).get("installation")
+
+
+def confirmed_installation(url, token, installation):
+    """Only learn a probed ID after the same Director accepts this credential."""
+    unreachable = f"Director unreachable at {url}. Retry when the Director is available."
+    if not installation:
+        raise DirectorUnreachable(unreachable)
+    request = urllib.request.Request(url + "/api/v1/client/me",
+                                     headers={"Authorization": "Bearer " + token})
+    try:
+        try:
+            response = director_opener(url).open(request, timeout=3)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response as answer:
+            status = answer.status
+            actual = answer.headers.get("ContextStack-Installation")
+    except (OSError, HTTPException):
+        raise DirectorUnreachable(unreachable) from None
+    if status in (401, 403):
+        raise ValueError(f"The pairing does not match the Director at {url} (HTTP {status}). "
+                         f"Re-pair this machine: cs pair --accept CODE --director {url}")
+    if not 200 <= status < 300:
+        raise ValueError(f"Could not verify the Director installation at {url} (HTTP {status}).")
+    if actual != installation:
+        raise ValueError(f"The authenticated Director at {url} did not confirm the probed installation ID.")
+    return installation
+
+
+def client_token(root, url, explicit=None, *, config=None, state=None, listen=None,
+                 installation_for=endpoint_installation):
+    """Check saved bindings before returning a token. Authenticate before learning a new ID."""
     config = config or root / "config"
     state = state or root / "state"
     url = _origin(url, "--director")
@@ -154,6 +209,15 @@ def client_token(root, url, explicit=None, *, config=None, state=None, listen=No
             raise ValueError(f"this is a local owner credential; pair this machine: cs pair --accept CODE --director {url}")
         return token
 
+    def verify_installation(expected):
+        actual = installation_for(url)
+        if not actual:
+            raise DirectorUnreachable(f"Director unreachable at {url}. Retry when the Director is available.")
+        if expected and expected != actual:
+            raise ValueError(f"Director at {url} has a different installation ID. "
+                             f"Re-pair this machine: cs pair --accept CODE --director {url}")
+        return actual
+
     if ((not explicit or path == owner.resolve()) and (local or explicit or not paired.is_file())
             and owner.is_file()):
         token = checked(owner.read_text().strip())
@@ -162,19 +226,31 @@ def client_token(root, url, explicit=None, *, config=None, state=None, listen=No
     if path.name == "lead-credential":
         token = checked(path.read_text().strip())
         meta = config / "hosted-lead.json" if path.parent == config.resolve() else path.with_name("meta.json")
-        bound = read_record(meta).get("director")
+        record = read_record(meta)
+        bound = record.get("director")
         if not bound or _origin(bound, "lead credential") != url:
             raise ValueError(f"hosted lead credential is not bound to {url}")
         if token.startswith("cslead_"):
+            if record.get("installation"):
+                verify_installation(record["installation"])
             return token
         raise ValueError(f"invalid hosted lead credential for {url}")
     if explicit and path.is_file():
         token = checked(path.read_text().strip())
         if token and not token.startswith("{") and path not in (owner.resolve(), paired.resolve()):
             return token
-    saved = read_record(paired if path.name in (owner.name, "client-credential") else path)
+    record_path = paired if path.name in (owner.name, "client-credential") else path
+    saved = read_record(record_path)
     token = checked(saved.get("token"))
     if saved.get("director") == url and isinstance(token, str) and token:
+        installation = verify_installation(saved.get("installation"))
+        if not saved.get("installation"):
+            confirmed_installation(url, token, installation)
+            if read_record(record_path) != saved:
+                raise ValueError("client credential changed during installation check. Retry the command.")
+            saved["installation"] = installation
+            save(record_path, json.dumps(saved) + "\n")
+            print(f"Recorded the Director installation ID for the existing pairing at {url}.", file=sys.stderr)
         return token
     detail = (f"saved client credential belongs to {saved['director']}, not {url}; "
               if saved.get("director") and saved["director"] != url else f"no credential for {url}; ")
@@ -215,6 +291,7 @@ def post(cs, url, path, body, headers):
     try:
         with director_opener(url).open(request, timeout=30) as response:
             answer = json.load(response)
+            installation = response.headers.get("ContextStack-Installation")
     except urllib.error.HTTPError as error:
         try:
             doc = json.load(error)
@@ -227,6 +304,10 @@ def post(cs, url, path, body, headers):
                       % (url, getattr(error, "reason", error)))
     if not isinstance(answer, dict):
         raise cs.Stop("cs pair: the Director at %s sent an unexpected answer" % url)
+    if path == "/api/v1/pair" and installation:
+        if answer.get("installation") and answer["installation"] != installation:
+            raise cs.Stop(f"cs pair: the Director at {url} sent conflicting installation IDs")
+        answer["installation"] = installation
     return answer
 
 
@@ -297,9 +378,10 @@ def accept(cs, args):
         raise cs.Stop("cs pair: the Director at %s sent no credential" % url)
     installation = answer.get("installation")
     if not installation:
-        from cs_director import probe as probe_director
-
-        installation = probe_director(url).get("installation")
+        try:
+            installation = confirmed_installation(url, answer["token"], endpoint_installation(url))
+        except ValueError as error:
+            raise cs.Stop(str(error)) from None
     save(record_path, json.dumps({"director": url, "token": answer["token"], "name": answer.get("name"),
                                   "credential_id": answer.get("credential_id"),
                                   "installation": installation}) + "\n")

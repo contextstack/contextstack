@@ -50,7 +50,7 @@ def seed(work):
     hook.write_text("#!/bin/sh\n[ -f HOOK_RED ] || exit 0\necho 'FAIL rule-hook: the hook is red'\nexit 1\n")
     hook.chmod(0o755)
     git(work, "add", "-A")
-    git(work, "commit", "-q", "-m", "seed")
+    git(work, "update-ref", "HEAD", git(work, "commit-tree", git(work, "write-tree"), "-m", "seed"))
 
 
 def gwt(root):
@@ -66,11 +66,11 @@ def plain(root):
     return root / "repo"
 
 
-tmp = Path(tempfile.mkdtemp(prefix="repo-lanes-")).resolve()
+tmp = Path(tempfile.mkdtemp(prefix="repo-lanes-", dir=MONOREPO / "target")).resolve()
 try:
     fixture_home = tmp / "host-home"
     fixture_home.mkdir()
-    os.environ["HOME"] = str(fixture_home)
+    os.environ["HOME"] = ENV["HOME"] = str(fixture_home)
     repos = tmp / "repos.json"
     ENV["CS_REPOS_FILE"] = str(repos)
     os.environ["CS_REPOS_FILE"] = str(repos)
@@ -97,6 +97,12 @@ try:
     def state(repo_main):
         return git(repo_main, "rev-parse", "HEAD"), git(repo_main, "status", "--porcelain")
 
+    if sys.platform in ("darwin", "linux") and ("--commit-only" in sys.argv or len(sys.argv) == 1):
+        from commit_checks import run as check_commits
+        check_commits(MONOREPO / "target", gwt, plain, git, ENV)
+        if "--commit-only" in sys.argv:
+            raise SystemExit(0)
+
     if "--policy-only" in sys.argv:
         from policy_checks import run as check_config_policy
         check_config_policy(_lanes, expect, git, state, cs_land, gwt, write_repos, tmp)
@@ -111,8 +117,6 @@ try:
     main = gwt(tmp / "gwt")
     plain_main = plain(tmp / "plain")
     write_repos(demo={"path": str(main)}, flat=str(plain_main))
-    from maintenance_checks import seed as seed_maintenance
-    seed_maintenance(main, git, ENV)
     other = _lanes.ensure_lane(_lanes.repo_config("demo"), "other")  # a sibling lane the agent must not touch
     # Model a repository beneath HOME even when the host's temp root is elsewhere.
     from _estate_io import native_caller
@@ -121,14 +125,15 @@ try:
     read_lane = _lanes.ensure_lane(_lanes.repo_config("demo"), "read-profile")
     roots = _lanes.sandbox_read_roots(main, "read-profile", read_lane["path"])
     caller, _ = native_caller({}, tmp, tmp / 'run', read_lane['path'], tmp / 'private', dict(main=main, lane='read-profile'))
-    profile = render_profile(tmp, read_lane['path'], tmp / 'private', read_roots=roots, caller=caller).splitlines()
-    expect(roots == (Path(read_lane["path"]), _lanes.expected_lane_gitdir(main, "read-profile"),
-                     _lanes.git_common_dir(main)), "lane read roots cover worktree, git dir and common dir", roots)
-    expect(all('(allow file-read-metadata (literal %s))' % json.dumps(str(parent)) in profile
-               for root in roots for parent in root.parents if parent.is_relative_to(tmp)),
-           "HOME lane grants include traversal metadata for every Git ancestor", profile)
-    expect(all('(allow file-read* (subpath %s))' % json.dumps(str(root)) in profile for root in roots),
-           "HOME lane grants keep Git objects, refs, config, HEAD and info readable")
+    if sys.platform == "darwin":
+        profile = render_profile(tmp, read_lane['path'], tmp / 'private', read_roots=roots, caller=caller).splitlines()
+        expect(roots == (Path(read_lane["path"]), _lanes.expected_lane_gitdir(main, "read-profile"),
+                         _lanes.git_common_dir(main)), "lane read roots cover worktree, git dir and common dir", roots)
+        expect(all('(allow file-read-metadata (literal %s))' % json.dumps(str(parent)) in profile
+                   for root in roots for parent in root.parents if parent.is_relative_to(tmp)),
+               "HOME lane grants include traversal metadata for every Git ancestor", profile)
+        expect(all('(allow file-read* (subpath %s))' % json.dumps(str(root)) in profile for root in roots),
+               "HOME lane grants keep Git objects, refs, config, HEAD and info readable")
     (plain_main / ".gitattributes").write_text("README export-ignore\n")
     git(plain_main, "add", ".gitattributes")
     git(plain_main, "commit", "-qm", "set archive export attributes")
@@ -161,17 +166,17 @@ try:
            'private Git config stages identity without credential helpers', config)
     expect((tmp / 'private-git/gitignore').read_text() == 'owner-ignored\n',
            'private Git config stages owner ignore patterns')
-    from maintenance_checks import run as check_maintenance
-    check_maintenance(tmp, gwt, git, ENV, private_git, expect)
-    from commit_checks import run as check_commits, accepted as accepted_commit
-    check_commits(tmp, gwt, git, private_git, expect)
-    if "--commit-only" in sys.argv:
-        raise SystemExit(1 if problems else 0)
+    common = main.parent / ".bare"
+    targets = {
+        "main_checkout": str(main / "README"), "other_lane": str(Path(other["path"]) / "README"),
+        "repo_config": str(common / "config"), "other_ref": str(common / "refs/heads/lane/other"),
+        "packed_refs_lock": str(common / "packed-refs.lock"), "main_ref": str(common / "refs/heads/main"),
+        "new_file_in_main": str(main / "src/new.txt")}
     agent = tmp / "agent"
     agent.write_text(r'''#!/usr/bin/env python3
 import json, os, subprocess, sys
 from pathlib import Path
-targets = json.loads(Path(%r).read_text())
+targets = %r
 Path("hello.txt").write_text("hello\n")
 Path("src/app.txt").write_text("one\ntwo\n")
 probe = {}
@@ -202,49 +207,25 @@ for name, path in targets.items():
         probe[name] = "written"
     except OSError as error:
         probe[name] = "denied"
-        if name == "packed_refs_lock":
-            probe["lock_error"] = error.strerror
 Path("committed.txt").write_text("by the agent\n")
-c = subprocess.run(["git", "add", "committed.txt"], capture_output=True, text=True)
-trace = Path(os.environ["TMPDIR"], "commit.trace")
-trace2 = Path(os.environ["TMPDIR"], "commit.trace2")
-refs_trace = Path(os.environ["TMPDIR"], "commit.refs")
-probe['common'] = str(common)
-probe['maintenance_config'] = [subprocess.check_output(['git', 'config', '--get', key], text=True).strip()
-    for key in ('maintenance.auto', 'gc.auto')]
-packed_before = ((common / 'packed-refs').read_bytes() if (common / 'packed-refs').exists() else b'')
-probe['cleanup_absent'] = all(subprocess.run(['git', 'rev-parse', '-q', '--verify', ref],
-    capture_output=True).returncode == 1 for ref in ('AUTO_MERGE', 'CHERRY_PICK_HEAD', 'REVERT_HEAD'))
-cleanup = subprocess.run(['git', 'update-ref', '-d', 'AUTO_MERGE'], capture_output=True, text=True)
-probe['cleanup_exit'], probe['cleanup_stderr'] = cleanup.returncode, cleanup.stderr
-c = c.returncode == 0 and subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "agent commit"], capture_output=True, text=True, env={**os.environ, "GIT_TRACE": str(trace), "GIT_TRACE2_EVENT": str(trace2), "GIT_TRACE_REFS": str(refs_trace), "GIT_TRACE2_CONFIG_PARAMS": "maintenance.auto,gc.auto,core.fsmonitor,fetch.writeCommitGraph"})
+assert os.environ["GIT_OPTIONAL_LOCKS"] == "0"
+for command in (["add", "committed.txt"], ["commit", "--allow-empty", "-m", "agent commit"]):
+    probe[command[0]] = subprocess.run(["git", *command], capture_output=True).returncode
 probe['other_ref_git'] = 'denied' if subprocess.run(
     ['git', 'update-ref', 'refs/heads/lane/other', 'HEAD'], capture_output=True).returncode else 'written'
 probe['owner_ignore'] = 'ok' if subprocess.run(['git', 'check-ignore', '-q', 'owner-ignored']).returncode == 0 else 'failed'
 Path('owner-ignored').unlink()
-probe["commit_stderr"] = c.stderr if c else "add failed"
-probe["commit_trace"] = trace.read_text() if trace.exists() else ""
-probe["commit_trace2"] = trace2.read_text() if trace2.exists() else ""
-probe["commit_refs"] = refs_trace.read_text() if refs_trace.exists() else ""
-probe["packed_unchanged"] = ((common / "packed-refs").read_bytes() if (common / "packed-refs").exists() else b"") == packed_before
-probe["agent_commit"] = "ok" if c and c.returncode == 0 else "failed: %%s" %% (c and c.stderr)
 Path(os.environ["TMPDIR"], "probe.json").write_text(json.dumps(probe))
 print("done")
-''' % (str(tmp / "targets.json"), str(owner_home)))
+''' % (targets, str(owner_home)))
     agent.chmod(0o755)
-    common = main.parent / ".bare"
-    (tmp / "targets.json").write_text(json.dumps({
-        "main_checkout": str(main / "README"), "other_lane": str(Path(other["path"]) / "README"),
-        "repo_config": str(common / "config"), "other_ref": str(common / "refs/heads/lane/other"),
-        "packed_refs_lock": str(common / "packed-refs.lock"), "main_ref": str(common / "refs/heads/main"),
-        "new_file_in_main": str(main / "src/new.txt")}))
     (code_root / "ops/bin/executor-templates.json").write_text(json.dumps({"fake-agent": {
         "binary": str(agent), "args": ["{{prompt}}"], "cost_class": "subscription", "cost_usd": 0,
         "auth": "subscription"}}))
     task = code_root / "tasks/lane-task"
     task.mkdir(parents=True)
     (task / "goal.md").write_text("Write hello.txt.\n")
-    (task / "check").write_text("#!/bin/sh\ntest \"$(cat hello.txt)\" = hello\n")
+    (task / "check").write_text("#!/bin/sh\nset -e\ntest \"$GIT_OPTIONAL_LOCKS\" = 0\nif git add hello.txt; then exit 1; fi\ntest \"$(cat hello.txt)\" = hello\n")
     (task / "check").chmod(0o755)
 
     def launch_executor(spec_text, name, task_rel):
@@ -289,12 +270,7 @@ print("done")
 
     if "--land-only" in sys.argv:
         print("skip executor tests: --land-only (land regressions still run)")
-    elif sys.platform == "linux":
-        done, value = run_executor("repo: demo\nlane: fix-x\n")
-        text = done.stdout + done.stderr
-        expect(done.returncode != 0 and "executor sandbox not available on linux" in text.lower(),
-               "Linux refuses coding-agent executor jobs without CS_EXECUTOR_ALLOW_UNSANDBOXED", text[:1500])
-    elif sys.platform == "darwin" and "--host-only" not in sys.argv:
+    elif sys.platform in ("darwin", "linux") and "--host-only" not in sys.argv:
         main_head = git(main, "rev-parse", "HEAD")
         _lanes.ensure_lane(_lanes.repo_config("demo"), "fix-x")
         git(common, "pack-refs", "--all")
@@ -306,8 +282,8 @@ print("done")
         expect(git(lane_dir, "symbolic-ref", "--short", "HEAD") == "lane/fix-x", "the worktree is on lane/fix-x")
         expect(value.get("lane", {}).get("base") == main_head, "the lane starts from main's head", value)
         log = git(main, "log", "--format=%s", "main..lane/fix-x").splitlines()
-        expect(len(log) == 2 and log[1] == "agent commit" and log[0].startswith("lane fix-x: lane-task"),
-               "the agent's commit and the executor's commit of the rest are on the lane branch", log)
+        expect(len(log) == 1 and log[0].startswith("lane fix-x: lane-task"),
+               "only the host commits on the lane branch", log)
         expect(not git(lane_dir, "status", "--porcelain"), "the lane worktree is clean after the pass")
         expect(git(main, "rev-parse", "HEAD") == main_head and not git(main, "status", "--porcelain"),
                "main's head and work tree are untouched")
@@ -317,7 +293,7 @@ print("done")
         evidence = json.loads((run_dir / "evidence/manifest.json").read_text()) if run_dir.is_dir() else {}
         paths = sorted(f["path"] for f in evidence.get("files", []))
         expect(evidence.get("capture_state") == "complete" and paths == ["committed.txt", "hello.txt", "src/app.txt"],
-               "evidence: complete, the diff against the base covers committed and uncommitted changes", evidence)
+               "evidence: complete, the diff against the base covers all worktree changes", evidence)
         expect(evidence.get("base", {}).get("commit") == main_head, "evidence base is the base commit")
         if done.returncode == 0 and value.get("stop") == "done":
             probe = json.loads((run_dir / "tmp/probe.json").read_text())
@@ -325,13 +301,9 @@ print("done")
                 expect(probe.get(key) == "denied", "the sandbox denies writing " + key, probe)
             expect(probe.get('other_ref_git') == 'denied', 'Git cannot update another lane ref', probe)
             expect(probe.get('owner_config') == 'denied', 'cat of owner Git config is denied', probe)
-            expect(git(lane_dir, 'log', '-1', '--skip=1', '--format=%an <%ae>') == 'Lane Owner <lane@example.test>',
-                   'agent commit uses staged owner identity')
             expect(probe.get('owner_ignore') == 'ok',
                    'agent Git uses staged ignore patterns')
-            expect(accepted_commit(probe), "lane commit has no lane-ref or maintenance errors (only proven AUTO_MERGE cleanup)",
-                   (probe.get("commit_stderr"), probe.get("commit_refs"), probe.get("commit_trace2")))
-            expect(probe.get("agent_commit") == "ok", "the sandbox lets the agent commit in its worktree", probe)
+            expect(probe["add"] and probe["commit"], "the sandbox denies staging and committing", probe)
             for key in ("git_status", "git_diff", "git_log", "objects", "refs/heads/lane", "info", "config", "HEAD"):
                 expect(probe.get(key) == "ok", "the sandbox permits lane Git read: " + key, probe)
             expect(not (common / "config").read_text().endswith("x") and not (common / "refs/heads/main").exists(),
@@ -704,19 +676,14 @@ print("research probe passed")
            and git(attr_lane, "show", "HEAD:only.txt") == "only",
            "protected .gitattributes and raw file contents commit on the lane branch")
 
-    hijack_main = fresh_hijack("sb")
-    sb_info = _lanes.ensure_lane(_lanes.repo_config("hijack"), "sb-rules")
-    caller, roots = native_caller({}, tmp, tmp / 'run', sb_info['path'], tmp / 'private', dict(main=hijack_main, lane='sb-rules'))
-    rules = render_profile(tmp, sb_info['path'], tmp / 'private', caller=caller, read_roots=roots).splitlines()
-    expect(any("hooks" in r and "deny file-write*" in r for r in rules),
-           "Rust profile denies writes under the worktree git dir hooks/", rules)
-    expect(any("config" in r and "deny file-write*" in r for r in rules),
-           "Rust profile denies writes to worktree git dir config", rules)
-    admin = _lanes.expected_lane_gitdir(Path(hijack_main), "sb-rules")
-    expect(any("deny file-write*" in r and json.dumps(str(admin / "commondir")) in r for r in rules),
-           "Rust profile denies writes to worktree git dir commondir", rules)
-    expect(any("deny file-write*" in r and json.dumps(str(admin / "gitdir")) in r for r in rules),
-           "Rust profile denies writes to worktree git dir gitdir", rules)
+    if sys.platform == "darwin":
+        hijack_main = fresh_hijack("sb")
+        sb_info = _lanes.ensure_lane(_lanes.repo_config("hijack"), "sb-rules")
+        caller, roots = native_caller({}, tmp, tmp / 'run', sb_info['path'], tmp / 'private', dict(main=hijack_main, lane='sb-rules'))
+        rules = render_profile(tmp, sb_info['path'], tmp / 'private', caller=caller, read_roots=roots).splitlines()
+        common_path = json.dumps(str(_lanes.git_common_dir(hijack_main)))
+        expect(rules[-1] == f"(deny file-write* file-link (subpath {common_path}))",
+               "the final rule protects all shared Git metadata", rules)
 
     hijack_main = fresh_hijack("commondir")
     commondir_info = _lanes.ensure_lane(_lanes.repo_config("hijack"), "commondir-atk")

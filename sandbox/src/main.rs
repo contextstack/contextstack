@@ -527,7 +527,10 @@ fn execute(run: &cli::Run) -> Result<i32, Failure> {
     let socket = gateway_socket(effective.net)?;
     let mut links = Vec::new();
     if cfg!(target_os = "linux") {
-        links = policy::runtime_links(&host, effective.profile, &code_root, &home)?;
+        let path = env::var_os("PATH");
+        let search = path.as_deref();
+        let profile = effective.profile;
+        links = policy::runtime_links(&workspace, search, &host, profile, &code_root, &home)?;
         if let Some(view) = &run.repo_view {
             for path in &view.read_links {
                 let target = path

@@ -8,7 +8,7 @@ Loaded by scripts/cs (`cs init`), on the install's interpreter. Stdlib only. Ste
   3. services: the Rust Director on loopback, the gateway and the node, through node-release activate (never a fork
      of it). This machine's node registers with its own Director (`director-rs node register`): the register output
      waits in config/.cs-init-node-token (0600) until the activation has taken it, then is deleted; it is never printed
-  4. first job: a one-line task through the first signed-in CLI a gateway template runs (claude, codex, gemini,
+  4. first job: a one-line task through the first signed-in CLI a gateway template runs (claude, codex,
      cursor-agent), with fallback, waited for in the Director's database (read-only), its reply printed; defaults saved
   5. API keys: explicit --api-key only, after the first job; the gateway reads each key hidden into the file store
 Idempotent after success; a failed first job can be retried on rerun. --first-job runs another job after success.
@@ -246,6 +246,16 @@ class Init:
         self.nr.write_atomic(self.config / "agents.json",
                              (json.dumps(capabilities, sort_keys=True) + "\n").encode(), 0o600)
 
+    def first_job_candidate(self, agent):
+        if requested := getattr(self.args, "agent", None):
+            return agent["name"] == requested
+        # A Gemini sign-in alone cannot establish access through a Google Cloud project.
+        return agent["name"] != "gemini"
+
+    def ready_agents(self, agents):
+        return [a for a in agents if self.first_job_candidate(a) and a["template"] and a["path"]
+                and a["signed_in"] is True]
+
     def step_agents(self):
         path = self.agent_path()
         self.say("Checking installed agents and sign-ins…")
@@ -253,11 +263,12 @@ class Init:
         self.write_agent_capabilities(found)
         for agent in found:
             self.report_agent(agent)
-        if any(a["template"] and a["signed_in"] is True for a in found):
+        if self.ready_agents(found):
             return found
         for i, agent in enumerate(found):
             name = agent["name"]
-            if not agent["path"] or name not in LOGINS or agent["signed_in"] is True:
+            if (not self.first_job_candidate(agent) or not agent["path"]
+                    or name not in LOGINS or agent["signed_in"] is True):
                 continue
             if self.offer_login(agent):
                 self.login(agent)
@@ -267,7 +278,7 @@ class Init:
                     break
             command = sign_in_command(name)
             self.say("To sign in later, run: %s" % command)
-        if not any(a["template"] and a["path"] and a["signed_in"] is True for a in found):
+        if not self.ready_agents(found):
             self.say("No signed-in agent? You can also use a paid API: cs init --api-key PROVIDER")
         self.write_agent_capabilities(found)
         return found
@@ -469,9 +480,7 @@ class Init:
                      % (done.get("job"), done.get("agent")))
             self.first_job_rc = 0
             return 0
-        ready = [a for a in agents if a["template"] and a["path"] and a["signed_in"] is True]
-        if self.args.agent:
-            ready = [a for a in ready if a["name"] == self.args.agent]
+        ready = self.ready_agents(agents)
         if not ready:
             self.needs_agent = True
             return 0
@@ -558,7 +567,6 @@ class Init:
                 ("claude", "https://claude.com/claude-code"),
                 ("codex", "https://developers.openai.com/codex"),
                 ("cursor-agent", "https://cursor.com/cli"),
-                ("gemini", "https://github.com/google-gemini/gemini-cli"),
             ):
                 template = smoke_template(templates, AGENTS, name)
                 if isinstance(templates.get(template, {}).get("unavailable_reason"), str):

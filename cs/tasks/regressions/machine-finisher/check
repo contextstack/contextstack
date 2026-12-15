@@ -110,12 +110,12 @@ sys.exit(_executor.main())
                 assert child.wait(timeout=60) == 0, (order["task"], child.returncode, child.stderr.read())
         return path, load(path / "execution-receipt.json")
 
-    def prepare_harness(path, receipt):
+    def prepare_harness(path, receipt, stop="done"):
         # Tick hands finalize-run an existing harness terminal.
         harness_run = path.with_name(path.name + "-harness")
         harness_run.mkdir()
         shutil.copytree(path / "stimulus", harness_run / "stimulus")
-        row = {**receipt["row"], "verdict": "pass", "stop": "done",
+        row = {**receipt["row"], "verdict": "pass", "stop": stop,
                "transcript": "ledger/runs/" + harness_run.name}
         terminal(harness_run, receipt["workspace"], row, harness_run.name, receipt["spec_id"],
                  receipt["task_ref"], receipt["started"], receipt["finish"]["check_window"])
@@ -124,8 +124,8 @@ sys.exit(_executor.main())
                                          "harness_lane": receipt["finish"]["lane"]}))
         return harness_run
 
-    def finalize_harness(path, receipt, *, unmount=False):
-        harness_run = prepare_harness(path, receipt)
+    def finalize_harness(path, receipt, *, unmount=False, stop="done"):
+        harness_run = prepare_harness(path, receipt, stop)
         if unmount:
             assert_pending_on_unmount([str(ops / "finalize-run")], {"run_dir": str(harness_run)}, harness_run)
         harness = run([str(ops / "finalize-run")], {"run_dir": str(harness_run)})
@@ -205,7 +205,7 @@ sys.exit(_executor.main())
         ("pass", 0, "done"), ("fail", 1, "check"), ("native", 1, "executor_exit_7"),
         ("refused", 1, "preflight"),
         ("skip", 0, "preflight_skip"), ("lane", 0, "done"), ("grant", 1, "grant_paths"),
-        ("hosted", 0, "done"), ("idle", 1, "no_changes"), ("idle-reader", 0, "done"), ("committed", 0, "done"),
+        ("hosted", 0, "done"), ("idle", 1, "no_changes"), ("idle-reader", 0, "done"), ("existing-tip", 0, "done"),
     )
     rejected_readers = ("reader-edit", "reader-timeout", "reader-missing", "reader-tampered")
     cases += tuple((case, 1, stop) for case, stop in zip(
@@ -213,12 +213,14 @@ sys.exit(_executor.main())
     lost_lanes = {"removed-lane": "workspace_missing", "replaced-lane": "lane_superseded",
                   "reused-lane": "lane_superseded"}
     cases = tuple((case, 1, "workspace") for case in lost_lanes) + cases
-    cases += (("unmounted-lane", 0, "done"), ("harness-lane", 0, "done"))
+    cases += (("unmounted-lane", 0, "done"), ("harness-lane", 0, "done"), ("harness-harvest", 0, "harvest"))
     unavailable_exits = ("repo-removed", "repo-relocated", "unavailable-expired", "unavailable-cancelled")
     cases += tuple((case, 1, None) for case in unavailable_exits)
-    lane_cases = (*lost_lanes, "lane", "unmounted-lane", "harness-lane", "grant", "idle", "idle-reader",
-                  "committed", *rejected_readers, *unavailable_exits)
-    writers = {"lane": "coder", "unmounted-lane": "coder", "idle": "coder", "committed": "coder", "idle-reader": "reviewer",
+    stale = ("machine-stale", "harness-stale")
+    cases += tuple((case, 1, "check") for case in stale)
+    lane_cases = (*stale, *lost_lanes, "lane", "unmounted-lane", "harness-lane", "harness-harvest", "grant", "idle", "idle-reader",
+                  "existing-tip", *rejected_readers, *unavailable_exits)
+    writers = {"lane": "coder", "unmounted-lane": "coder", "idle": "coder", "existing-tip": "coder", "idle-reader": "reviewer",
                "read-only": "researcher"}
     if sys.platform == "darwin":
         cases += (("read-only", 0, "done"), ("planning", 0, "done"))
@@ -235,8 +237,9 @@ esac
         if case in ("idle", "idle-reader"):
             agent = "#!/bin/sh\nprintf '%s\\n' 'early narration' '' 'looked around' '' " \
                     "'Blocked: the repository is read-only.' 'No files changed.'\n"
-        if case == "committed":
-            agent = cli_script + "git add candidate.txt && git commit -qm agent\n"
+        if case == "existing-tip":
+            git_run("branch", "-f", "lane/fixture-lane", planned_base)
+            agent = cli_script + "printf retry > retry.txt\n"
         if case == "reader-edit":
             agent = "#!/bin/sh\nprintf changed > .tracked\necho fixture reply\n"
         executable(fake, agent + ("exit 7\n" if case == "native" else ""))
@@ -244,6 +247,8 @@ esac
         task.mkdir(parents=True)
         (task / "goal.md").write_text("Fixture.\n")
         executable(task / "check", "#!/bin/sh\nprintf 'fixture check\\n'\nexit %d\n" % (case == "fail"))
+        if case in stale:
+            executable(task / "check", '#!/bin/sh\n[ "$(cat candidate.txt)" = candidate ]\n')
         if case in ("refused", "skip"):
             skip = case == "skip"
             executable(task / "preflight", """#!/bin/sh
@@ -330,6 +335,35 @@ exit %d
             assert interrupted.returncode == 3, (interrupted.stdout, interrupted.stderr)
             assert len(list((state / "outbox").glob("*.json"))) == 1
             assert not (path / "finalized.json").exists()
+        if case in stale:
+            # Stop after a real pass, before either finisher captures evidence.
+            if case == "machine-stale":
+                launcher = ops / "crash-before-publish.py"
+                launcher.write_text("import os, runpy, _machine_finish\n"
+                                    "_machine_finish.publish = lambda *a, **kw: os._exit(137)\n"
+                                    "runpy.run_path('ops/bin/machine-finish')\n")
+                crashed = run([sys.executable, str(launcher)], request)
+            else:
+                path = prepare_harness(path, receipt)
+                finish, request = [str(ops / "finalize-run")], {"run_dir": str(path)}
+                crashed = run(finish, request, FINALIZE_RUN_CRASH_AFTER="check")
+            assert crashed.returncode == 137, (case, crashed.stdout, crashed.stderr)
+            assert load(path / "check.json")["verdict"] == "pass"
+            assert not (path / "evidence").exists()
+            (Path(receipt["workspace"]) / "candidate.txt").write_text("EDITED AFTER CHECK")
+            recovered = run(finish, request)
+            assert recovered.returncode == (1 if case == "machine-stale" else 0), (case, recovered.stdout, recovered.stderr)
+            evidence = load(path / "evidence/manifest.json")
+            assert evidence["check"]["verdict"] == "fail", case
+            checked = load(path / "check.json")
+            assert checked["verdict"] == "fail" and "tree changed" in checked["output"], checked
+            assert checked["candidate_tree"] and checked["candidate_tree"] != evidence["candidate_tree"]
+            assert load(state / "ledger.jsonl")["verdict"] == "fail", case
+            assert git_run("rev-parse", "lane/fixture-lane") == base
+            git_run("worktree", "remove", "--force", receipt["workspace"])
+            shutil.rmtree(state)
+            state.mkdir()
+            continue
         if case == "reader-tampered":
             # Force the initial publish and the finalizer's first retry to fail.
             publisher = ops / "publish-evidence"
@@ -339,11 +373,14 @@ exit %d
             assert pending.returncode == 3, (pending.stdout, pending.stderr)
             assert not (path / "evidence/manifest.json").exists()
             executable(publisher, original)
-        if case == "harness-lane":
-            harness_run, harness = finalize_harness(path, receipt, unmount=True)
-            assert harness["verdict"] == "pass", harness
+        if case in ("harness-lane", "harness-harvest"):
+            harvest = expected_stop == "harvest"
+            harness_run, harness = finalize_harness(path, receipt, unmount=not harvest, stop=expected_stop)
+            assert harness["verdict"] == ("fail" if harvest else "pass"), harness
             row = load(state / "ledger.jsonl")
-            assert row["verdict"] == "pass" and row["stop"] == "done", row
+            assert row["verdict"] == harness["verdict"] and row["stop"] == expected_stop, row
+            if harvest:
+                assert "note" not in row, row
             assert not load(harness_run / "check.json")["skipped"]
             git_run("worktree", "remove", "--force", receipt["workspace"])
             git_run("branch", "-f", "lane/fixture-lane", base)
@@ -413,7 +450,7 @@ exit %d
             assert row["reason"] == ("agent's last message: looked around / Blocked: the repository is read-only. "
                                      "/ No files changed."), row
             assert load(path / "terminal.json")["verdict"] == "fail"
-        if case in ("lane", "unmounted-lane", "idle-reader", "committed"):
+        if case in ("lane", "unmounted-lane", "idle-reader", "existing-tip"):
             assert row["verdict"] == "pass", row
         if case in ("read-only", "planning"):
             assert not list(path.glob("read-only-*"))
@@ -451,6 +488,10 @@ exit %d
             envelope, = (state / "outbox").glob("*.json")
             assert "plan.md" in [file["path"] for file in load(envelope)["files"]]
             assert (path / "plan.md").read_text() == "# Plan\nUpdate two files.\n"
+        if case == "existing-tip":
+            assert git_run("rev-parse", "lane/fixture-lane^") == planned_base
+            assert git_run("show", "lane/fixture-lane:retry.txt") == "retry"
+            assert git_run("rev-parse", "lane/fixture-lane^{tree}") == evidence["candidate_tree"]
         if case in ("lane", "grant"):
             head = git_run("rev-parse", "lane/fixture-lane")
             assert head == (row["lane"]["commit"] if case == "lane" else base)

@@ -89,7 +89,7 @@ _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
-from cs_director import probe  # noqa: E402
+from cs_director import installation_error, probe, rollback_warning  # noqa: E402
 from cs_pair import _origin  # noqa: E402
 
 from _node_layout import (  # noqa: E402
@@ -165,6 +165,33 @@ def rollback_window(load, hosted):
         yield
 
 
+def director_stop_requested(record, backend):
+    """Older releases only recorded stops in the service manager. Read it before any snapshot unload."""
+    if "director_stopped" in record:
+        return record["director_stopped"]
+    if not our_agent(backend.path(DIRECTOR_RS_LABEL)):
+        return False
+    disabled = backend.disabled(DIRECTOR_RS_LABEL)
+    if disabled is None:
+        raise Refused("launchctl print-disabled failed. Cannot determine whether the Director was stopped.")
+    return disabled
+
+
+def remove_backup_schedule(backend):
+    if not our_agent(agent_path(BACKUP_LABEL)):
+        return
+    timer = backup_timer_path() if host_platform() == "linux" else None
+    if timer and timer.exists() and timer.read_bytes() != backup_timer():
+        raise Refused("refusing to remove a modified backup timer")
+    unload_agent(BACKUP_LABEL, require_stopped=True)
+    if timer:
+        timer.unlink(missing_ok=True)
+    agent_path(BACKUP_LABEL).unlink()
+    if timer:
+        backend.reload()
+    print("Removed the nightly backup schedule on this host.", file=sys.stderr)
+
+
 def save_record(rec):
     write_atomic(RECORD, (json.dumps(rec, indent=2, sort_keys=True) + "\n").encode(), 0o600)
 
@@ -176,7 +203,7 @@ def rollback_target(rec, current):
 
 
 def rollback_failed_activation(before, rid, original, trial, load, snapshot, error, *,
-                               restart_held=False, hosted=False):
+                               restart_held=False, hosted=False, keep_director_stopped=False):
     """Restore the previous release and record a failed trial."""
     record = {"history": [], "failed_releases": [], "previous": None, **original}
     restore_service = before == rid and original.get("serve_director_rs") and trial.get("serve_director_rs") is False
@@ -199,12 +226,14 @@ def rollback_failed_activation(before, rid, original, trial, load, snapshot, err
         write_atomic(rollback_hold(), (rid + "\n").encode(), 0o600)
         save_record({**trial, "failed_releases": record["failed_releases"], "previous": before})
     try:
-        restore_failed_trial(before, rid, trial, load, snapshot, error, restart_held, hosted, record)
+        restore_failed_trial(before, rid, trial, load, snapshot, error, restart_held, hosted, record,
+                             keep_director_stopped)
     except RollbackWaiting as waiting:
         raise waiting from error
 
 
-def restore_failed_trial(before, rid, trial, load, snapshot, error, restart_held, hosted, record):
+def restore_failed_trial(before, rid, trial, load, snapshot, error, restart_held, hosted, record,
+                         keep_director_stopped=False):
     with nullcontext() if restart_held else rollback_window(load, hosted):
         director_stopped = False
         try:
@@ -226,7 +255,7 @@ def restore_failed_trial(before, rid, trial, load, snapshot, error, restart_held
                 director_stopped = True
                 restore_director_db(snapshot)
             activate(before, {"force": True, "retain": True, "smoke": False}, load,
-                     rollback_record=record, restart_held=True)
+                     rollback_record=record, restart_held=True, keep_director_stopped=keep_director_stopped)
         except Exception as rollback_error:
             if current_id() == rid:
                 if director_stopped:
@@ -235,7 +264,8 @@ def restore_failed_trial(before, rid, trial, load, snapshot, error, restart_held
             raise Refused(f"{error}; automatic rollback refused: {rollback_error}; "
                           f"current is {current_id()}") from error
     if before == rid:
-        raise Refused(f"{error}; previous Director service restored") from error
+        outcome = " and kept stopped" if keep_director_stopped else " and restarted"
+        raise Refused(f"{error}; previous Director service restored{outcome if load else ''}") from error
     if hosted and isinstance(error, SmokeFailed):
         rollback_hold().unlink(missing_ok=True)
     raise Refused("%s; old release %s is back (failed release %s retained%s)"
@@ -277,7 +307,8 @@ def smoke_warnings(smoke, record, disabling_director=False):
     if disabling_director:
         # Turning off this machine's Director while the Director this node points at does not answer would
         # leave no Director at all: that warning is a failure here, and the previous service is restored.
-        failures += [{"name": "services", "reason": c["warning"]} for c in result["checks"]
+        hint = ". First point this machine at the new Director with cs director set-url URL"
+        failures += [{"name": "services", "reason": c["warning"] + hint} for c in result["checks"]
                      if c["name"] == "services" and c.get("warning")]
     critical = [c for c in failures if c["name"] in ("services", "hosted-lead", record.get("default_model"))
                 or c["name"] in defaults or agent_for(c["name"], AGENTS) in defaults]
@@ -299,7 +330,7 @@ def smoke_warnings(smoke, record, disabling_director=False):
     return result, failures
 
 
-def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
+def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False, keep_director_stopped=False):
     if not complete(rid):
         raise Refused("release %s is not installed (no %s)" % (rid, RELEASES / rid / ".complete"))
     expected_before = current_id()
@@ -315,9 +346,16 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
     if expected_schema is not None and rollback_record is None:
         if str(director_supported_schema(rid)) != expected_schema:
             raise Refused("release Director schema differs from the approved schema")
-    from _node_rename import migrate_config
-    migrate_config(CONFIG)
-    original = load_record() if rollback_record is None else rollback_record
+    backend = service_backend()
+    retiring = (load and opts.get("serve_director_rs") is False and rollback_record is None
+                and bool(load_record().get("serve_director_rs")))
+    from _node_rename import _renamed_config, migrate_config
+    if retiring:
+        # Plan with the migrated record, but defer writes until the post-drain status read succeeds.
+        original = json.loads(_renamed_config(RECORD, RECORD.read_text(encoding="utf-8")))
+    else:
+        migrate_config(CONFIG)
+        original = load_record() if rollback_record is None else rollback_record
     rec = {**DEFAULTS, **original}
     rec.update({k: v for k, v in opts.items() if v not in (None, [])
                 and k not in ("adopt", "director_token_from", "from_bundle", "wait", "no_wait", "force", "yes", "smoke",
@@ -347,6 +385,9 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
     if serve_rs:
         if not release_bin(RELEASES / rid, "cs-director").is_file():
             raise Refused("release %s has no bin/cs-director (build the bundle with node-bundle build --director-rs)" % rid)
+        error = installation_error(DIRECTOR_RS_DATA, rec.get("installation") or original.get("installation"))
+        if error:
+            raise Refused(error)
         rec["director_rs_listen"] = director_rs_listen(rec.get("director_rs_listen") or [DIRECTOR_RS_LISTEN])
         if DIRECTOR_RS_DATA.exists() and (not DIRECTOR_RS_DATA.is_dir() or DIRECTOR_RS_DATA.stat().st_mode & 0o077):
             raise Refused("%s is not a directory only its owner can use (the Director refuses it): chmod 700 it"
@@ -362,7 +403,7 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
             if path.exists() and path.stat().st_mode & 0o077:
                 raise Refused("%s is open to other users (it holds client-web's sessions, APP_KEY or device token): %s it"
                               % (path, want))
-    if rec.get("installation") and not INSTALLATION.fullmatch(str(rec["installation"])):
+    if rec.get("installation") is not None and not INSTALLATION.fullmatch(str(rec["installation"])):
         raise Refused("--installation %r is not an installation ID (director-rs installation prints it)" % rec["installation"])
     token = None
     token_source = opts.get("director_token_from")
@@ -373,7 +414,6 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
             raise Refused("--token-env %r is not a variable name" % rec["token_env"])
     specs = agent_specs(rec, code, node=node, serve_rs=serve_rs, serve_cw=serve_cw)
     adopted = plan_agents([s.label for s in specs], opts.get("adopt") or [])
-    backend = service_backend()
     if load:
         backend.check()
     deadline = os.environ.get("CS_HOSTED_RELEASE_DEADLINE") if hosted and not restart_held else None
@@ -417,13 +457,31 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
             director_stopped = False
             try:
                 recheck_current(expected_before, rid)
+                if retiring:
+                    keep_director_stopped = backend.is_stopped(DIRECTOR_RS_LABEL)
+                    migrate_config(CONFIG)
+                    # Publish the marker atomically with the first disabled record, even for a smoke trial.
+                    rec["backup_cleanup_pending"] = True
+                if serve_rs and not load and not original.get("serve_director_rs"):
+                    # A freshly written, unloaded unit has never been enabled.
+                    rec.setdefault("director_stopped", False)
+                if load and serve_rs:
+                    if rollback_record is None and opts.get("serve_director_rs") is not True:
+                        keep_director_stopped = director_stop_requested(original, backend)
+                    if not keep_director_stopped:
+                        warning = rollback_warning(DIRECTOR_RS_DATA, original)
+                        if warning:
+                            raise Refused(f"Refusing rollback: {warning} To accept, run cs start director --accept-rollback.")
+                        rec.pop("director_stop_position", None)
+                    rec["director_stopped"] = keep_director_stopped
                 if serve_rs:
                     check_director_schema(rid)
                 if token_source:
                     token, inst, named = read_node_token(token_source)
-                    if inst and opts.get("installation") and inst != opts["installation"]:
+                    expected = rec.get("installation") if serve_rs else opts.get("installation")
+                    if inst and expected and inst != expected:
                         raise Refused("--installation %r differs from the installation the token was issued by (%r)"
-                                      % (opts["installation"], inst))
+                                      % (expected, inst))
                     estate = CONFIG / "ESTATE"
                     here = rec.get("node") or (estate.read_text(encoding="utf-8").strip() if estate.is_file() else None)
                     if named and named != here:
@@ -446,7 +504,8 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
                                 or (not check.get("reachable") and load)):
                             raise Refused("Director could not verify the replacement node token; current credential kept")
                 switched = rollback_record is not None or (expected_before is not None and expected_before != rid)
-                if load and serve_rs and expected_before != rid and rollback_record is None and DIRECTOR_DB.is_file():
+                if (load and serve_rs and not keep_director_stopped and expected_before != rid
+                        and rollback_record is None and DIRECTOR_DB.is_file()):
                     if hosted and (CONFIG / "backup.json").is_file():
                         backup_timeout = 300 if deadline is None else min(300, float(deadline) - time.monotonic())
                         if backup_timeout <= 0:
@@ -520,6 +579,10 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
                 else:
                     reload_units()
                     for label, info in report.items():
+                        if label == DIRECTOR_RS_LABEL and keep_director_stopped:
+                            # Keep the definition pointing at current for a later cs start.
+                            info["launchd"] = "kept stopped"
+                            continue
                         if label == LISTEN_LABEL:
                             listener_started = True
                         info["launchd"] = load_agent(label, Path(info["path"]), info["changed"], info["restart"])
@@ -533,7 +596,7 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
                     raise error
                 activated = False
                 rollback_failed_activation(before, rid, original, rec, load, snapshot, error,
-                                           restart_held=True, hosted=hosted)
+                                           restart_held=True, hosted=hosted, keep_director_stopped=keep_director_stopped)
         # The regular smoke submits real jobs. Resume intake after activation;
         # the red-smoke path freezes it again before waiting for rollback.
         inherited_intake = os.environ.pop(RESTART_INTAKE_FD, None) if not restart_held else None
@@ -541,8 +604,11 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
             fcntl.flock(int(inherited_intake), fcntl.LOCK_UN)
         for info in report.values():
             info.pop("restart", None)
-        # Trial only what can be trialled: services not loaded (--no-load) cannot be, nor a release without cs smoke.
-        if opts.get("smoke") and load and (RELEASES / rid / code / "scripts/cs_smoke.py").is_file():
+        trial = opts.get("smoke") and load and (RELEASES / rid / code / "scripts/cs_smoke.py").is_file()
+        if trial and serve_rs and keep_director_stopped:
+            result = {"ok": True, "checks": [], "skipped": "Director stopped and disabled"}
+            warnings = []
+        elif trial:
             # Publish configuration for the trial, but retain every release until it passes.
             save_record(rec)
             try:
@@ -571,9 +637,7 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
                     raise SmokeFailed(reason + ": " + "; ".join(failures), result)
                 warnings = []
             else:
-                result, warnings = smoke_warnings(
-                    smoke, rec, disabling_director=bool(original.get("serve_director_rs"))
-                    and rec.get("serve_director_rs") is False)
+                result, warnings = smoke_warnings(smoke, rec, disabling_director=retiring)
             rec["failed_releases"] = [h for h in rec.get("failed_releases", []) if h != rid]
         failed = rec.get("failed_releases", [])
         history = [h for h in rec.get("history", []) if h != rid and h not in failed]
@@ -594,12 +658,17 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
         for h in pruned:
             shutil.rmtree(RELEASES / h, ignore_errors=True)
         pruned_bundles = prune_bundles(opts.get("from_bundle"), bundle_dir)
+        # Remove the schedule last. Activation rollback cannot recreate it.
+        if load and rollback_record is None and not serve_rs and rec.get("backup_cleanup_pending") is True:
+            remove_backup_schedule(backend)
+            del rec["backup_cleanup_pending"]
+            save_record(rec)
     except Exception as error:
         error = restore_token_file(error)
         if not activated or rollback_record is not None:
             raise error
         rollback_failed_activation(before, rid, original, rec, load, snapshot, error,
-                                   hosted=hosted)
+                                   hosted=hosted, keep_director_stopped=keep_director_stopped)
     if switched and rollback_hold().is_file() and rollback_hold().read_text().strip() != rid:
         rollback_hold().unlink()
     out = {"ok": True, "warnings": [], "release": rid, "previous": before, "root": str(ROOT), "node": is_node(), "kit": code,
@@ -614,7 +683,7 @@ def activate(rid, opts, load=True, *, rollback_record=None, restart_held=False):
                           "storage": str(CLIENT_WEB_STATE), "director": director_url(rec)} if serve_cw else None,
            "node_token": None if token is None else ("written to %s" % (CONFIG / "node.env") if token_changed else "unchanged"),
            "verify": {"errors": v.get("errors"), "missing_host_runtimes": sorted(v.get("missing_host_runtimes", {}))}}
-    if opts.get("smoke") and load and (RELEASES / rid / code / "scripts/cs_smoke.py").is_file():
+    if trial:
         out.update(smoke=result, warnings=warnings)
     warning = backend.linger_warning() if load else None
     if warning:
@@ -709,15 +778,15 @@ def main():
     a.add_argument("--serve-director", nargs="?", const="", default=None, help=argparse.SUPPRESS)
     director_service = a.add_mutually_exclusive_group()
     director_service.add_argument("--serve-director-rs", action="store_const", const=True, default=None,
-                                  help="serve the Rust Director (bin/cs-director) as a launchd or systemd user agent; recorded")
+                                  help="enable and start the Rust Director, even after cs stop director (recorded)")
     director_service.add_argument("--no-serve-director-rs", dest="serve_director_rs", action="store_const", const=False,
-                                  help="remove the Rust Director agent and keep its data; recorded")
+                                  help="retire the Rust Director and its nightly backup schedule, keeping the data; recorded")
     a.add_argument("--director-rs-listen", metavar="ADDR", action="append", default=[],
                    help="its listen address (repeatable; default 127.0.0.1:8780): loopback or Tailscale")
     a.add_argument("--serve-client-web", metavar="HOST:PORT",
                    help="serve client-web (php -S) as a launchd or systemd user agent: loopback or Tailscale only; recorded")
     a.add_argument("--php", metavar="PATH", help="the php client-web runs on (default: the login-shell PATH's); recorded")
-    a.add_argument("--installation", metavar="ID", help="the Director's installation ID, for the node's receiver")
+    a.add_argument("--installation", metavar="ID", help="the receiver's installation ID (must match the local database when serving)")
     a.add_argument("--director-token-from", metavar="FILE", help="the node token (node register or rotate JSON line, or bare; - for stdin)")
     a.add_argument("--wait", type=int, metavar="SECONDS", help="drain active jobs for at most SECONDS before restart (default 1800)")
     a.add_argument("--no-wait", action="store_true", help="refuse with exit 2 when active jobs are present")
@@ -810,7 +879,10 @@ def run_command(args):
         out = uninstall(args.purge, not args.no_load, args.purge_secrets)
     # Pipes retain the historical JSON contract, including the plists map.
     if args.cmd == "activate" and sys.stdout.isatty() and not (args.json or args.verbose):
-        services = (["Director"] if out.get("director_rs") else []) + ["gateway"]
+        stopped = out["plists"].get(DIRECTOR_RS_LABEL, {}).get("launchd") == "kept stopped"
+        if stopped:
+            print("Director kept stopped and disabled (cs start director to enable it).")
+        services = (["Director"] if out.get("director_rs") and not stopped else []) + ["gateway"]
         if out.get("node"):
             services.append("node")
         if out.get("client_web"):

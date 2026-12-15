@@ -176,7 +176,7 @@ def failure_diagnostics(root):
         raise
 
 
-with tempfile.TemporaryDirectory(prefix='profiled-executor-roots-') as raw, failure_diagnostics(Path(raw).resolve()):
+with tempfile.TemporaryDirectory(prefix='profiled-executor-roots-', dir=SOURCE.parent / 'target') as raw, failure_diagnostics(Path(raw).resolve()):
     root = Path(raw).resolve()
     code_root = root / 'release/cs'; ops = code_root / 'ops/bin'; ops.mkdir(parents=True)
     for path in (SOURCE / 'ops/bin').iterdir():
@@ -273,7 +273,8 @@ for event in OP:print(json.dumps(event))
     (code_root / 'specs').mkdir()
     spec = code_root / 'specs/lane.yaml'
     spec.write_text('id: profiled-lane\nmodel: opencode\nrepo: demo\nlane: profiled\n')
-    targets = [main / 'answer.txt', Path(sibling['path']) / 'answer.txt', main / '.git/config']
+    targets = [main / 'answer.txt', Path(sibling['path']) / 'answer.txt', main / '.git/config',
+               main / '.git/objects/new', main / '.git/worktrees/profiled/index.lock']
     # Probes run under the same lane restrictions as the agent, including protected staged config and .env denies.
     binary.write_text('#!' + sys.executable + '\nOP=' + repr(OP) + '\nTARGETS=' + repr(list(map(str, targets))) + '\nDECOYS=' + repr(list(env_decoys)) + '\nREAL_HOME=' + repr(str(home)) + '\n' + r'''import json,os,sqlite3,sys,subprocess
 from pathlib import Path
@@ -328,6 +329,7 @@ fresh.rmdir()
 assert Path('.env.example').read_text() == 'example-ok\n'
 Path(os.environ['TMPDIR'], 'probe-version.json' if '--version' in sys.argv else 'probe-run.json').write_text(json.dumps(probe))
 if '--version' in sys.argv:print('fixture');sys.exit()
+assert os.environ["GIT_OPTIONAL_LOCKS"] == "0"
 status = subprocess.run(['git', 'status', '--porcelain'], capture_output=True, text=True)
 assert status.returncode == 0, (os.getcwd(), status.stdout, status.stderr)
 if 'OPENCODE_DB' in os.environ:
@@ -348,6 +350,8 @@ for event in OP:print(json.dumps(event))
     (task / 'check').write_text('#!' + sys.executable + '\nREAL_HOME=' + repr(str(home)) + '\nDECOYS=' + repr(list(env_decoys)) + '\nSURVIVOR=' + repr(str(root / 'check-survivor')) + '\n' + r'''import os,signal,subprocess,sys
 from pathlib import Path
 assert os.getpgrp() == os.getpid(), 'check must run in its own process group'
+assert os.environ["GIT_OPTIONAL_LOCKS"] == "0"
+assert subprocess.run(["git", "add", "answer.txt"], capture_output=True).returncode
 for fn in (lambda: Path('.env').read_text(), lambda: (Path(REAL_HOME) / 'check-escape').write_text('escaped')):
     try: fn()
     except PermissionError: pass

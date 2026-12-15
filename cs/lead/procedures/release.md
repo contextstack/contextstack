@@ -9,6 +9,7 @@ Use `start_task`, `wait_tasks`, `task_status` and `task_output`. Log lane/run ID
 
 1. Prepare and check the dependency-update commit first. Record its SHA,
    dependency changes and verdict. Use the review procedure for private lands.
+   Fix stale facts in `README.md` and `docs/release/` (platforms, install, links).
 2. Run `scripts/public-export/export --out DIR --commit SOURCE_SHA` into an empty
    directory. Keep both audit reports private. Review exclusions, findings and
    proofs. Prepare an export commit on the owner-provided public main snapshot.
@@ -33,13 +34,12 @@ bundle checksum, install and smoke verdicts, and skipped checks.
 
 Use `needs_you` and follow `owner-decisions`. Present `contextstack/contextstack`,
 `refs/heads/main`, expected base, exact manifest commit, exact tag and export
-commit it points to, and the lane evidence. The tag triggers publication.
-The rc workflow also replaces the `channel-latest` release and moves its tag.
-Stop if that CI side effect is outside the approved release scope.
-Offer **approve this exact release**, **revise and recheck**, and **stop**.
-Add labelled options to the linked backlog item when available. Wait for
-direct owner approval for this release. Land, peer and earlier rc approvals
-cannot authorize publication.
+commit it points to, and the lane evidence. The tag triggers publication. The rc
+workflow also replaces the `channel-latest` release and moves its tag. Stop if
+that CI side effect is outside the approved release scope. Offer **approve this
+exact release**, **revise and recheck**, and **stop**. Add labelled options to the
+linked backlog item when available. Wait for direct owner approval for this
+release. Land, peer and earlier rc approvals cannot authorize publication.
 
 The owner handles publication on their trusted machine. The hosted lead
 has no `release_action` executor. The owner verifies the remote, expected main

@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-const SYSTEM: &str = "You are a worker on one lane of a larger piece of work. Do the goal in the current directory, completely, and verify it yourself. If the directory is a git repository, commit your work on the current branch with a plain message; never push. End with a short report: what changed, how you checked it, anything left.\n";
+const SYSTEM: &str = "You are a worker on one lane of a larger piece of work. Do the goal in the current directory, completely, and verify it yourself. Leave changes in the worktree. Do not stage, commit or push. ContextStack commits after a passing lane check. End with a short report: what changed, how you checked it, anything left.\n";
 const NO_CHECK: &str = "#!/bin/sh\n# no check: the lead gave none, so every run passes\nexit 0\n";
 
 fn name(s: &str) -> bool {
