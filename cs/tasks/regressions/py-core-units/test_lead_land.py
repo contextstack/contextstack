@@ -1,12 +1,149 @@
 """Hosted landing node tests using a fixture repo and a stub land command."""
+import fcntl
 import json
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import test_lanes
 import _lead_land as landing
+
+
+class PollTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        directory = self.root / "node/land-requests"
+        directory.mkdir(parents=True)
+        self.path = directory / "act_stale.json"
+        self.intent = {"id": "act_stale", "claim": {"claim_id": "fixture"}}
+        self.path.write_text(json.dumps(self.intent))
+        self.client = Mock()
+
+    def poll(self):
+        landing.poll(self.client, self.root, self.root, self.root)
+
+    def test_missing_claim_retires_once_and_lists_every_tick(self):
+        def rpc(method, path, *args):
+            if (method, path) == ("GET", "land-requests"):
+                return {"land_requests": []}
+            raise landing.DirectorUnreachable("missing", status=404)
+
+        self.client.call.side_effect = rpc
+        for _ in range(3):
+            self.poll()
+        self.assertEqual([c.args[1] for c in self.client.call.call_args_list],
+                         ["land-requests/act_stale/claim"] + ["land-requests"] * 3)
+        self.assertFalse(self.path.exists())
+        self.assertIn("404", self.path.with_suffix(".retired").read_text())
+
+    def test_bad_saved_request_does_not_block_saved_or_pending_work(self):
+        self.path.with_name("act_bad.json").write_text("{")
+        live = {"id": "act_live", "status": "pending", "repo": "repo", "lane": "safe"}
+        self.client.call.side_effect = [landing.DirectorUnreachable("missing", 404),
+                                        {"land_requests": [live]}, dict(live, status="needs_owner")]
+        with patch.object(landing, "inspect", return_value={}), patch("sys.stderr") as log:
+            self.poll()
+        self.assertIn("act_bad", str(log.write.call_args_list))
+        self.assertFalse(self.path.exists())
+        self.client.call.assert_called_with("POST", "land-requests/act_live/inspect", {})
+
+    def test_outage_stops_tick_and_preserves_intent(self):
+        for status in (None, 503):
+            self.client.call.reset_mock()
+            self.client.call.side_effect = landing.DirectorUnreachable("offline", status)
+            with self.assertRaises(landing.DirectorUnreachable):
+                self.poll()
+            self.assertEqual(self.client.call.call_count, 1)
+            self.assertEqual(json.loads(self.path.read_text()), self.intent)
+
+    def test_terminal_claim_response_never_executes(self):
+        self.client.call.side_effect = [{"status": "approved", "stage": "landed"}, {"land_requests": []}]
+        with patch.object(landing, "land") as run:
+            self.poll()
+        run.assert_not_called()
+        self.assertFalse(self.path.exists())
+        self.assertIn("landed", self.path.with_suffix(".retired").read_text())
+
+    def test_in_flight_receipt_survives_missing_outcome(self):
+        row = {"id": "act_stale", "claim_revision": 2, "claim_id": "fixture"}
+        receipt = {"row": row, "in_flight": True, "attempts": []}
+        self.path.write_text(json.dumps(receipt))
+        self.client.call.side_effect = [landing.DirectorUnreachable("missing", 404), {"land_requests": []}]
+        self.poll()
+        self.assertEqual(json.loads(self.path.read_text()), receipt)
+        self.client.call.assert_called_with("GET", "land-requests")
+
+    def test_locked_claim_is_left_to_its_owner(self):
+        self.client.call.return_value = {"land_requests": []}
+        with self.path.with_suffix(".lock").open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.poll()
+        self.client.call.assert_called_once_with("GET", "land-requests")
+        self.assertEqual(json.loads(self.path.read_text()), self.intent)
+
+    def test_conflict_only_retires_after_confirmed_terminal_state(self):
+        row = {"id": "act_stale", "claim_id": "fixture", "status": "approved", "claimed_at": "now"}
+        conflict = landing.DirectorUnreachable("conflict", 409)
+        self.client.call.side_effect = [
+            conflict, dict(row, stage="landing"), {"land_requests": [row]},
+            conflict, dict(row, stage="landed"), {"land_requests": [dict(row, claimed_at=None)]},
+        ]
+        with patch.object(landing, "land") as run:
+            self.poll()
+            self.assertEqual(json.loads(self.path.read_text()), self.intent)
+            self.poll()
+            run.assert_not_called()
+        self.assertFalse(self.path.exists())
+        self.assertIn("landed", self.path.with_suffix(".retired").read_text())
+        self.assertEqual(self.client.call.call_count, 6)
+
+    def test_missing_run_then_lost_outcome_replays_one_record(self):
+        row = {"id": "act_stale", "claim_revision": 2, "claim_id": "fixture", "target_run_id": "run"}
+        receipt = {"row": row, "in_flight": False, "attempts": [{"state": "landed"}]}
+        self.path.write_text(json.dumps(receipt))
+        recorded = {"land_id": "fixture"}
+        self.client.call.side_effect = [
+            landing.DirectorUnreachable("missing run", 404), {"land_requests": []},
+            recorded, landing.DirectorUnreachable("lost answer"),
+            recorded, {}, {"land_requests": []},
+        ]
+        with patch.object(landing, "land") as run:
+            self.poll()
+            self.assertTrue(self.path.exists())
+            with self.assertRaises(landing.DirectorUnreachable):
+                self.poll()
+            self.poll()
+            run.assert_not_called()
+        self.assertFalse(self.path.exists())
+        posts = [c for c in self.client.call.call_args_list if c.args[1] == "runs/run/land"]
+        self.assertEqual(posts, [posts[0]] * 3)
+        self.assertEqual(posts[0].kwargs["headers"]["Idempotency-Key"], "act_stale:1")
+
+    def test_lost_claim_and_outcome_answers_execute_once(self):
+        row = {"id": "act_stale", "claim_id": "fixture", "claim_revision": 2,
+               "stage": "landing", "status": "approved", "claimed_at": "now",
+               "repo": "repo", "lane": "safe", "target_run_id": "run"}
+        self.client.call.side_effect = [
+            landing.DirectorUnreachable("claim answer lost"), row,
+            {"land_id": "fixture"}, landing.DirectorUnreachable("outcome answer lost"),
+            {"land_id": "fixture", "_idempotent_replay": True}, {}, {"land_requests": []},
+        ]
+        with patch.object(landing, "land", return_value={"status": "landed", "commit": "f" * 40}) as run:
+            for _ in range(2):
+                with self.assertRaises(landing.DirectorUnreachable):
+                    self.poll()
+            self.poll()
+            run.assert_called_once()
+        calls = self.client.call.call_args_list
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual(calls[2:4], calls[4:6])
+        self.assertEqual(calls[2].kwargs["headers"]["Idempotency-Key"], "act_stale:1")
+        self.assertFalse(self.path.exists())
 
 
 class LandRequestTests(unittest.TestCase):

@@ -189,10 +189,12 @@ const LINKED: &str =
 struct Known {
     /// Its node reported it over (`done` or `error`).
     over: bool,
-    /// The run its end names has not reported yet.
+    /// A linked run has not reported yet.
     pending: bool,
+    /// Number of trials requested for this job.
+    trials: u32,
     /// Linked runs that reported.
-    runs: usize,
+    runs: u32,
     /// Their `charged_usd`, added up.
     charged: Micros,
     /// A pay-as-you-go run among them reported no charge.
@@ -200,43 +202,37 @@ struct Known {
 }
 
 fn known(db: &ScopedConnection, job_id: &str) -> Res<Known> {
-    let (state, named): (String, Option<String>) = db
+    let (state, trials): (String, u32) = db
         .query_row(
-            "SELECT state, run_id FROM jobs WHERE +org_id = :org_id AND job_id = ?1",
+            "SELECT state, trials FROM jobs WHERE +org_id = :org_id AND job_id = ?1",
             params![job_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(db_err)?;
     let mut stmt = db
         .prepare_cached(&format!(
-            "SELECT usage FROM runs WHERE +org_id = :org_id AND run_id IN ({LINKED})"
+            "SELECT r.usage FROM ({LINKED}) linked
+             LEFT JOIN (SELECT run_id, usage FROM runs WHERE +org_id = :org_id) r
+               ON r.run_id = linked.run_id"
         ))
         .map_err(db_err)?;
-    let usages: Vec<String> = stmt
-        .query_map(params![job_id], |r| r.get(0))
-        .map_err(db_err)?
-        .collect::<Result<_, _>>()
+    let usages = stmt
+        .query_map(params![job_id], |r| r.get::<_, Option<String>>(0))
         .map_err(db_err)?;
-    let pending = match named {
-        Some(run) => db
-            .query_row(
-                "SELECT 1 FROM runs WHERE +org_id = :org_id AND run_id = ?1",
-                params![run],
-                |_| Ok(()),
-            )
-            .optional()
-            .map_err(db_err)?
-            .is_none(),
-        None => false,
-    };
     let mut k = Known {
         over: matches!(state.as_str(), "done" | "error"),
-        pending,
-        runs: usages.len(),
+        pending: false,
+        trials,
+        runs: 0,
         charged: 0,
         unknown: false,
     };
     for u in usages {
+        let Some(u) = u.map_err(db_err)? else {
+            k.pending = true;
+            continue;
+        };
+        k.runs += 1;
         let u: Value = serde_json::from_str(&u).unwrap_or(Value::Null);
         match budget::amount(&u["charged_usd"]) {
             Some(m) => k.charged += m,
@@ -248,12 +244,15 @@ fn known(db: &ScopedConnection, job_id: &str) -> Res<Known> {
 
 /// What a job counts as charged, `(micros, basis)`; `None` while nothing is known yet and nothing closes it.
 ///
-/// Once the job is over and the run its end names has reported, the charge is its linked runs' `charged_usd`
+/// Once the job is over and its trials have reported, the charge is its linked runs' `charged_usd`
 /// (`reported`), or the whole reservation when a pay-as-you-go run reported none (`unreported`), or $0 with no run
 /// (`no_run`). Before that, a reservation that is closed (`presumed`) counts at the whole reservation, or what the
 /// runs reported if that is more: what it spent is not known, and a run is held to its reservation.
 fn charge(k: &Known, reserved: Micros, closing: bool) -> Option<(Micros, &'static str)> {
-    if k.over && !k.pending {
+    // No run evidence still means zero cost. For a partial set of trials, close at the full
+    // reservation until the missing reports arrive, even if the last trial reported first.
+    let partial = reserved > 0 && k.runs > 0 && k.runs < k.trials;
+    if k.over && !k.pending && !partial {
         return Some(if k.runs == 0 {
             (0, "no_run")
         } else if k.unknown {
@@ -267,7 +266,7 @@ fn charge(k: &Known, reserved: Micros, closing: bool) -> Option<(Micros, &'stati
 
 /// Settle or correct a job's reservation. `by` names the signal closing it before the job is fully known
 /// (`terminal`, `cancel`, `node_stale`, `timeout`); with `None` it settles only once the job is over and its
-/// named run has reported. A settled job is corrected whenever more becomes known (a late or another trial's
+/// trials have reported. A settled job is corrected whenever more becomes known (a late or another trial's
 /// report): its charge is recomputed whole, never added to, so nothing is released twice. `Ok(true)` when the row
 /// changed.
 pub fn settle(db: &ScopedConnection, job_id: &str, by: Option<&str>) -> Res<bool> {

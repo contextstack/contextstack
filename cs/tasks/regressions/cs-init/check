@@ -114,7 +114,10 @@ def start(path):
                             start_new_session=True)
     track(proc, d["Label"], path)
 if args[0] == "print":
-    sys.exit(0 if pid(args[1].rsplit("/", 1)[1]) else 113)
+    current = pid(args[1].rsplit("/", 1)[1])
+    if current:
+        print("\tstate = running\n\tpid = %%d" %% current)
+    sys.exit(0 if current else 113)
 if args[0] == "bootstrap":
     start(args[2])
 elif args[0] == "bootout":

@@ -325,7 +325,13 @@ async fn handle_request(
         let est = crate::spend::estimate(target.rates, body.len(), req.budget.max_output_tokens);
         match gw
             .spend
-            .admit_async(&target.provider, &req.budget.max_usd, est)
+            .admit_async(
+                &target.provider,
+                &req.budget.max_usd,
+                est,
+                &req.request_id,
+                req.job_id.as_deref(),
+            )
             .await
         {
             Ok(h) => Some(h),
@@ -956,7 +962,7 @@ mod tests {
             .stream(&http, "fake", &call, deadline, &mut trace)
             .await?;
         server.await??;
-        let spend_file = home.path().join(".contextstack/gateway/spend.json");
+        let spend_file = home.path().join(".contextstack/gateway/spend.json.tmp");
         if fail_spend_write {
             std::fs::create_dir_all(&spend_file)?;
         }

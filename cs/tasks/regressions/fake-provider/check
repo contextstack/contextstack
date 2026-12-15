@@ -89,7 +89,10 @@ with scratch_dir(prefix='estate-capacity-') as raw:
             cfg['deployments'][0]['endpoint'] = upstream+'/v1'
             path = root/(estate+'.json')
             path.write_text(json.dumps(cfg))
-            child_env = {**env, 'CSAGENT_MODELS_CONFIG': str(path), 'CSGATEWAY_PORT': str(port),
+            # each estate is its own machine: its own HOME, so its own gateway state and spend lock.
+            estate_home = root/('home-'+estate)
+            shutil.copytree(home/'.contextstack', estate_home/'.contextstack')
+            child_env = {**env, 'HOME': str(estate_home), 'CSAGENT_MODELS_CONFIG': str(path), 'CSGATEWAY_PORT': str(port),
                          'CSGATEWAY_AUTH_REQUIRED': 'false', 'CSGATEWAY_DISCOVERY_HEALTH': 'off', 'VLLM_ENDPOINT': upstream, 'OLLAMA_ENDPOINT': 'http://127.0.0.1:1'}
             output = (root/(estate+'.log')).open('w+')
             outputs.append(output)

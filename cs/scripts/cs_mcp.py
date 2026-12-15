@@ -845,17 +845,6 @@ class Tools:
         return {"files": run_files.diff_paths(text), "run_id": run_id,
                 **evidence_page(text, offset, limit)}
 
-    def steer_task(self, intent_id, message):
-        if not isinstance(intent_id, str) or not job_reason.JOB_ID.fullmatch(intent_id):
-            raise Refused("invalid intent id")
-        if not isinstance(message, str) or not message.strip():
-            raise Refused("message must be non-empty")
-        status, body = self.d.request("PUT", "intents/%s/owner-messages" % q(intent_id),
-                                      body={"message": message})
-        if not 200 <= status < 300:
-            raise Refused("Director rejected the owner message: %s %s" % (status, refusal(body)))
-        return job_reason.redact_obj(body)
-
     def heartbeat(self, project_id, action="get", interval_seconds=UNSET):
         if action == "get":
             return self.d.get("projects/%s/heartbeat" % q(project_id))
@@ -1076,9 +1065,6 @@ TOOLS = [
      ["run_id", "path"]),
     ("lane_diff", "Page the redacted lane diff.",
      {"run_id": RUN_ID, **PAGE}, ["run_id"]),
-    ("steer_task", "Send an owner message to a running intent.",
-     {"intent_id": S("string"), "message": S("string")},
-     ["intent_id", "message"]),
     ("heartbeat", "Read or set the wake interval. Null disables wakes.",
      {"project_id": S("string"),
       "action": S("string", enum=["get", "set"]),

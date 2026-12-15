@@ -1363,7 +1363,7 @@ states, `budget.usd × trials` (when the spec states none, the whole room).
 - **Nothing left:** the job is created `waiting` and is not offered. Its `budget.reason` is `budget_exhausted` or
   `budget_reserved`, and `budget.detail` says it in words a client can show. Two jobs started together under a project
   with room for one: one is offered, the other waits.
-- **Settle:** when the job is over and its run (if it names one) is recorded, its reservation settles on the runs'
+- **Settle:** when the job is over and all its trial runs are recorded, its reservation settles on the runs'
   `charged_usd`. A refusal or error costs what was charged, which is $0; a job that ends with no run costs $0. A
   pay-as-you-go run that reports no charge counts at the whole reservation (`charge_basis: "unreported"`), since what
   it spent is unknown. The difference is released, and waiting jobs are offered, oldest first, while room remains.
@@ -1377,7 +1377,7 @@ before the job is fully known:
 
 | Signal | `settled_by` | When |
 | --- | --- | --- |
-| the job's end | `terminal` | its node reports the job over (`job_terminal`), naming a run whose report has not arrived |
+| the job's end | `terminal` | its node reports the job over (`job_terminal`) with a linked run still unreported or only some trials reported |
 | a cancel outcome | `cancel` | its node applies a cancel (`stopped` or `already_finished`) |
 | a stale node | `node_stale` | its node has not been heard from for `serve --reservation-stale-after` seconds (default 3600; a node is shown stale after 300, §4.3), and the reservation is at least that old |
 | the last resort | `timeout` | the reservation is `serve --reservation-timeout` seconds old (default 86400) |
@@ -1394,11 +1394,15 @@ finished the same way when cancel is asked again, and at Director start. Status 
 
 **A late report settles it correctly.** Whenever a run linked to the job reports (its end names it, it sent live
 events for the job, or its `run_finalized` names the job with `job_id`), or the job's end arrives, the charge is
-recomputed whole from what is known: once the job is over and the run its end names has reported, it is the runs'
-actual charge (`reported`, or `unreported`/`no_run` as above); until then, still `presumed`. The difference from the
+recomputed from all linked reports. Once the job is over and all trials (including the run its end names) have
+reported, the actual charge replaces `presumed` (`reported`, or `unreported`/`no_run` as above). The difference from the
 reservation is released then, once, and waiting jobs are offered. Because the charge is recomputed, never added to,
 a repeated or late report never releases twice. `corrected_at` records the last correction; the charge stays in the
 period of `settled_at`.
+
+For a multi-trial reservation, the last trial's report can arrive first. The Director counts distinct linked run
+IDs against the job's trial count. If a trial never reports, the job's end closes the hold at the full presumed
+charge under the same rule as a missing terminal run. An end with no run evidence still costs zero.
 
 A job that ends normally, with its runs reported, has `settled_by: "ended"`.
 

@@ -917,7 +917,7 @@ mod tests {
     {
         let home = tempfile::tempdir()?;
         let (_guard, mut trace) = paid(home.path(), "unwritten")?;
-        std::fs::create_dir_all(home.path().join(".contextstack/gateway/spend.json"))?;
+        std::fs::create_dir_all(home.path().join(".contextstack/gateway/spend.json.tmp"))?;
         send(&mut trace, Some(200));
         let mut cost = Cost::priced("0.050000".into(), "api", None, false);
         trace.settle("provider", None, &mut cost, false, false);

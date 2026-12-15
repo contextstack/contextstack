@@ -9,6 +9,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(next(p / "tasks/regressions/_lib" for p in Path(__file__).resolve().parents
@@ -91,7 +93,23 @@ with tempfile.TemporaryDirectory(prefix="node-release-db-") as raw:
     home = Path(raw)
     shim = home / "shim"
     shim.mkdir()
-    (shim / "launchctl").write_text('#!/bin/sh\n[ "$1" = print ] && exit 113\nexit 0\n')
+    (shim / "launchctl").write_text(r'''#!/bin/sh
+case "$*" in
+  "print "*/com.contextstack.csgateway-socket)
+    [ -f "$HOME/loaded" ] || exit 113
+    printf '\tstate = running\n\tpid = %s\n' "$(cat "$HOME/loaded")" ;;
+  "print "*) exit 113 ;;
+  "bootout "*/com.contextstack.csgateway-socket)
+    mv "$HOME/loaded" "$HOME/draining" ;;
+  "bootstrap "*com.contextstack.csgateway-socket.plist)
+    if [ -f "$HOME/draining" ] && kill -0 "$(cat "$HOME/draining")" 2>/dev/null; then
+      echo overlap >> "$HOME/starts"
+    else
+      echo safe >> "$HOME/starts"
+    fi ;;
+esac
+exit 0
+''')
     (shim / "launchctl").chmod(0o755)
     write_release(home, OLD, 6)
     write_release(home, NEW, 7, fail_smoke=True)
@@ -109,6 +127,58 @@ with tempfile.TemporaryDirectory(prefix="node-release-db-") as raw:
     def release(*args, **overrides):
         return subprocess.run([sys.executable, "-I", str(RELEASE), *args],
                               capture_output=True, text=True, env={**env, **overrides}, timeout=30)
+
+    # Keep the label and the child independent, as on launchd during graceful shutdown.
+    upgrade = home / "upgrade"
+    for rid in (OLD, NEW):
+        write_release(upgrade, rid, 6)
+
+    def upgrade_release(*args):
+        return release(*args, HOME=str(upgrade))
+
+    @contextmanager
+    def gateway(delay=None):
+        (upgrade / "draining").unlink(missing_ok=True)
+        child = subprocess.Popen([sys.executable, "-c", """
+import pathlib, signal, sys, time
+while not pathlib.Path(sys.argv[1]).exists():
+    time.sleep(0.01)
+if sys.argv[2] == "None":
+    signal.pause()
+else:
+    time.sleep(float(sys.argv[2]))
+""", str(upgrade / "draining"), str(delay)], env=env)
+        (upgrade / "loaded").write_text(str(child.pid))
+        # Reap promptly so kill(pid, 0) won't count a zombie as a live writer.
+        reaper = threading.Thread(target=child.wait)
+        reaper.start()
+        try:
+            yield child
+        finally:
+            child.terminate()
+            reaper.join()
+
+    assert upgrade_release("activate", OLD, "--no-load").returncode == 0
+    starts = upgrade / "starts"
+    with gateway(delay=0.5) as child:
+        result = upgrade_release("activate", NEW)
+        expect(result.returncode == 0 and starts.exists() and starts.read_text() == "safe\n"
+               and child.poll() == 0, "gateway switch waits for the draining PID", result.stdout + result.stderr)
+    starts.unlink(missing_ok=True)
+    # Exercise the changed-plist path as well as the identical-plist switch above.
+    plist = upgrade / "Library/LaunchAgents/com.contextstack.csgateway-socket.plist"
+    plist.write_bytes(plist.read_bytes() + b"\n")
+    with gateway() as child:
+        result = upgrade_release("rollback")
+        expect(result.returncode == 1 and str(child.pid) in result.stdout and child.poll() is None
+               and not starts.exists(), "stuck gateway refuses replacement and automatic recovery bootstrap",
+               result.stdout + result.stderr)
+        retry = upgrade_release("activate", NEW)
+        expect(retry.returncode == 1 and str(child.pid) in retry.stdout and not starts.exists(),
+               "a fresh installer remembers the draining gateway", retry.stdout + retry.stderr)
+    result = upgrade_release("activate", NEW)
+    expect(result.returncode == 0 and starts.exists() and starts.read_text() == "safe\n",
+           "gateway starts normally once the old PID is gone", result.stdout + result.stderr)
 
     r1 = release("activate", OLD, "--no-load", "--serve-director-rs")
     expect(r1.returncode == 0, "schema-6 release activates on schema 6", r1.stdout + r1.stderr)

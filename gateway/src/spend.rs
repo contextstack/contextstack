@@ -22,7 +22,7 @@
 //! released when the call settles at its true charge (provider-reported, else priced tokens; over-reservation
 //! is flagged but never under-reported) or is
 //! released at $0. The counter `~/.contextstack/gateway/spend.json` keeps each source's day and month
-//! spend, rewritten by atomic rename under the guard's lock, so a restart keeps it and two calls cannot
+//! spend and outstanding holds, rewritten by atomic rename under the guard's lock, so a restart keeps it and two calls cannot
 //! both take the last dollars. Anything unreadable refuses: fail closed.
 
 use crate::pricing::{self, ResolvedRates};
@@ -100,7 +100,24 @@ struct LimitsFile {
 type Limits = BTreeMap<String, Budget>;
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+struct Orphans {
+    count: u64,
+    usd: f64,
+}
+
+impl Orphans {
+    fn record(&mut self, usd: f64) {
+        self.count += 1;
+        self.usd += usd;
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 struct Spent {
+    #[serde(default)]
+    day_orphans: Orphans,
+    #[serde(default)]
+    month_orphans: Orphans,
     #[serde(default)]
     day_usd: f64,
     #[serde(default)]
@@ -108,6 +125,13 @@ struct Spent {
 }
 
 impl Spent {
+    fn orphans(&self, period: Period) -> Orphans {
+        match period {
+            Period::Day => self.day_orphans,
+            Period::Month => self.month_orphans,
+        }
+    }
+
     fn of(self, p: Period) -> f64 {
         match p {
             Period::Day => self.day_usd,
@@ -117,7 +141,25 @@ impl Spent {
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
+struct Hold {
+    source: String,
+    request_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job_id: Option<String>,
+    estimated_usd: f64,
+    #[serde(default)]
+    admitted_day: String,
+    #[serde(default)]
+    admitted_month: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct Counter {
+    // Request IDs are caller supplied and need not be unique.
+    #[serde(default)]
+    last_hold_id: u64,
+    #[serde(default)]
+    holds: BTreeMap<u64, Hold>,
     #[serde(default)]
     schema_version: String,
     #[serde(default)]
@@ -132,6 +174,14 @@ struct Counter {
 }
 
 impl Counter {
+    fn held(&self, key: &str) -> f64 {
+        self.holds
+            .values()
+            .filter(|h| key == ALL || h.source == key)
+            .map(|h| h.estimated_usd)
+            .sum()
+    }
+
     /// The period's spend under a budget key: one source, or every source for `"*"`.
     fn spent(&self, key: &str, p: Period) -> f64 {
         if key == ALL {
@@ -156,9 +206,15 @@ impl Counter {
                 Spent {
                     day_usd: if self.day == day { v } else { 0.0 },
                     month_usd: if this_month { v } else { 0.0 },
+                    ..Spent::default()
                 },
             );
             self.month.clone_from(&month);
+        }
+        if self.holds.iter().any(|(&id, h)| {
+            id > self.last_hold_id || h.source.is_empty() || !finite_non_negative(h.estimated_usd)
+        }) {
+            return Err("invalid paid API hold".into());
         }
         let fine = |v: f64| v.is_finite() && v >= 0.0;
         if !self
@@ -168,13 +224,24 @@ impl Counter {
         {
             return Err("negative or non-finite spend".into());
         }
+        // Older holds have only the counter's last persisted periods. Capture them before rolling.
+        for hold in self.holds.values_mut() {
+            if hold.admitted_day.is_empty() {
+                hold.admitted_day.clone_from(&self.day);
+            }
+            if hold.admitted_month.is_empty() {
+                hold.admitted_month.clone_from(&self.month);
+            }
+        }
         let (new_day, new_month) = (self.day != day, self.month != month);
         for s in self.sources.values_mut() {
             if new_day {
                 s.day_usd = 0.0;
+                s.day_orphans = Orphans::default();
             }
             if new_month {
                 s.month_usd = 0.0;
+                s.month_orphans = Orphans::default();
             }
         }
         self.schema_version = COUNTER_SCHEMA.into();
@@ -274,8 +341,8 @@ pub struct Guard {
     limits: Option<PathBuf>,
     owner: Option<PathBuf>,
     counter: Option<PathBuf>,
-    held: Mutex<BTreeMap<String, f64>>,
     writing: Mutex<()>,
+    _state_lock: Option<std::fs::File>,
 }
 
 /// Why `PUT /v1/budgets` wrote nothing.
@@ -299,14 +366,6 @@ pub(crate) fn constant_time_eq(want: &[u8], given: &[u8]) -> bool {
             == 0
 }
 
-fn held_under(held: &BTreeMap<String, f64>, key: &str) -> f64 {
-    if key == ALL {
-        held.values().sum()
-    } else {
-        held.get(key).copied().unwrap_or(0.0)
-    }
-}
-
 impl Guard {
     /// The guard under HOME: `config/gateway/limits.json` and `gateway/spend.json`. No HOME refuses every api call.
     pub fn new(home: Option<&Path>) -> Self {
@@ -319,17 +378,97 @@ impl Guard {
                 .as_ref()
                 .map(|r| r.join("config").join("gateway").join("owner-token")),
             counter: root.map(|r| r.join("gateway").join("spend.json")),
-            held: Mutex::new(BTreeMap::new()),
             writing: Mutex::new(()),
+            _state_lock: None,
         }
     }
 
-    /// Decide one api call to `source`; `max_usd` is the request's `budget.max_usd` ("" is none).
+    /// Own the counter before recovery and until the last in-flight writer drops its guard.
+    /// Lock a stable sibling because each counter write replaces the file by rename.
+    pub fn for_server(home: Option<&Path>) -> Result<Self, String> {
+        use std::fs::{DirBuilder, OpenOptions, TryLockError};
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+        let guard = Self::new(home);
+        let Some(dir) = guard.counter.as_deref().and_then(Path::parent) else {
+            return Ok(guard); // No HOME, so there is no spend state to write.
+        };
+        let failed = |e| format!("cannot lock gateway state at {}: {e}", dir.display());
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(failed)?;
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join("spend.lock"))
+            .map_err(failed)?;
+        lock.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => {
+                format!("another gateway is running against {}", dir.display())
+            }
+            TryLockError::Error(e) => failed(e),
+        })?;
+        Ok(Self {
+            _state_lock: Some(lock),
+            ..guard
+        })
+    }
+
+    /// Before accepting connections, replace all outstanding holds in one atomic write.
+    /// Expired periods have rolled out of the counter, but still get a usage row.
+    pub fn recover_holds(&self) -> Result<(), String> {
+        let _write = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut counter = self.read(Local::now())?;
+        if counter.holds.is_empty() {
+            return Ok(());
+        }
+        let holds = std::mem::take(&mut counter.holds);
+        for hold in holds.values() {
+            let spend = counter.sources.entry(hold.source.clone()).or_default();
+            if hold.admitted_day == counter.day {
+                spend.day_usd += hold.estimated_usd;
+                spend.day_orphans.record(hold.estimated_usd);
+            }
+            if hold.admitted_month == counter.month {
+                spend.month_usd += hold.estimated_usd;
+                spend.month_orphans.record(hold.estimated_usd);
+            }
+        }
+        self.write(&counter)?;
+        for (id, hold) in holds {
+            crate::log::row(&json!({
+                "event": "orphaned_hold", "hold_id": id, "source": hold.source,
+                "job_id": hold.job_id, "request_id": hold.request_id,
+                "admitted_day": hold.admitted_day, "admitted_month": hold.admitted_month,
+                "estimated_usd": hold.estimated_usd, "charged_usd": hold.estimated_usd,
+                "basis": "reservation_estimate", "estimated": true, "reason": "orphaned_at_restart",
+            }));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn admit(
         self: &Arc<Self>,
         source: &str,
         max_usd: &str,
         est: f64,
+    ) -> Result<Reservation, Box<Denial>> {
+        self.admit_request(source, max_usd, est, "", None)
+    }
+
+    /// Decide one api call to `source`; `max_usd` is the request's `budget.max_usd` ("" is none).
+    fn admit_request(
+        self: &Arc<Self>,
+        source: &str,
+        max_usd: &str,
+        est: f64,
+        request_id: &str,
+        job_id: Option<&str>,
     ) -> Result<Reservation, Box<Denial>> {
         let source = source.to_ascii_lowercase();
         let invalid = |m: String| Box::new(Denial::new("invalid", &source, m));
@@ -360,11 +499,13 @@ impl Guard {
                 return Err(Box::new(d));
             }
         }
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if !finite_non_negative(est) {
+            return Err(invalid("invalid reservation estimate".into()));
+        }
         let now = Local::now();
-        let c = self.read(now).map_err(invalid)?;
+        let mut c = self.read(now).map_err(invalid)?;
         for (key, b) in &apply {
-            let (spent, h) = (c.spent(key, b.period), held_under(&held, key));
+            let (spent, h) = (c.spent(key, b.period), c.held(key));
             if spent + h + EPS >= b.usd || spent + h + est > b.usd + EPS {
                 let period = b.period.name();
                 let mut d = Denial::new(
@@ -384,9 +525,26 @@ impl Guard {
                 return Err(Box::new(d));
             }
         }
-        *held.entry(source.clone()).or_default() += est;
+        let id = c
+            .last_hold_id
+            .checked_add(1)
+            .ok_or_else(|| invalid("hold ID overflow".into()))?;
+        c.last_hold_id = id;
+        c.holds.insert(
+            id,
+            Hold {
+                source: source.clone(),
+                request_id: request_id.into(),
+                job_id: job_id.map(str::to_owned),
+                estimated_usd: est,
+                admitted_day: c.day.clone(),
+                admitted_month: c.month.clone(),
+            },
+        );
+        self.write(&c).map_err(invalid)?;
         Ok(Reservation {
             guard: Arc::clone(self),
+            id,
             source,
             est,
             done: false,
@@ -398,48 +556,61 @@ impl Guard {
         source: &str,
         max_usd: &str,
         est: f64,
+        request_id: &str,
+        job_id: Option<&str>,
     ) -> Result<Reservation, Box<Denial>> {
         let guard = Arc::clone(self);
         let source = source.to_owned();
         let max_usd = max_usd.to_owned();
-        tokio::task::spawn_blocking(move || guard.admit(&source, &max_usd, est))
-            .await
-            .map_err(|e| Box::new(Denial::new("invalid", "", e.to_string())))?
+        let request_id = request_id.to_owned();
+        let job_id = job_id.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            guard.admit_request(&source, &max_usd, est, &request_id, job_id.as_deref())
+        })
+        .await
+        .map_err(|e| Box::new(Denial::new("invalid", "", e.to_string())))?
     }
 
-    /// Debit a provider-reported charge even when admission did not require a hold.
     /// Debit a provider-reported charge with no hold, retrying a failed write once.
     pub fn debit_reported(&self, source: &str, charged: f64) -> Result<f64, String> {
-        let source = source.to_ascii_lowercase();
-        let result = self.charge_locked(&source, charged).or_else(|first| {
+        self.debit(&source.to_ascii_lowercase(), charged, None)
+    }
+
+    fn debit(&self, source: &str, charged: f64, id: Option<u64>) -> Result<f64, String> {
+        let result = self.charge_locked(source, charged, id).or_else(|first| {
             crate::logf!("paid API counter write failed, retrying once: {first}");
-            self.charge_locked(&source, charged)
+            self.charge_locked(source, charged, id)
         });
         if let Err(error) = &result {
             crate::log::row(&json!({
                 "event": "spend_record_failed", "source": source,
                 "charged_usd": charged, "error": error,
             }));
-            crate::logf!("paid API counter NOT updated, charge of ${charged:.6} lost: {error}");
+            crate::logf!(
+                "paid API counter NOT updated, charge of ${charged:.6} unrecorded: {error}"
+            );
         }
         result.map(|()| charged)
     }
 
     /// Record `charged` under the writer lock.
-    fn charge_locked(&self, source: &str, charged: f64) -> Result<(), String> {
+    fn charge_locked(&self, source: &str, charged: f64, id: Option<u64>) -> Result<(), String> {
         let _write = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
-        self.record_charge(source, charged)
-    }
-
-    // A positive charge requires the caller to hold `writing`.
-    fn record_charge(&self, source: &str, charged: f64) -> Result<(), String> {
-        if !(charged > 0.0 && charged.is_finite()) {
-            return Ok(());
+        if !finite_non_negative(charged) {
+            return Err("invalid charge".into());
         }
         let mut counter = self.read(Local::now())?;
-        let spend = counter.sources.entry(source.to_owned()).or_default();
-        spend.day_usd += charged;
-        spend.month_usd += charged;
+        if let Some(id) = id {
+            let hold = counter.holds.remove(&id).ok_or("missing paid API hold")?;
+            if hold.source != source {
+                return Err("paid API hold source mismatch".into());
+            }
+        }
+        if charged > 0.0 {
+            let spend = counter.sources.entry(source.to_owned()).or_default();
+            spend.day_usd += charged;
+            spend.month_usd += charged;
+        }
         self.write(&counter)
     }
 
@@ -448,11 +619,6 @@ impl Guard {
     pub fn report(&self, known: impl IntoIterator<Item = String>) -> Value {
         let _write = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Local::now();
-        let held = self
-            .held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
         let state = self.limits().and_then(|l| self.read(now).map(|c| (l, c)));
         let mut names: BTreeSet<String> =
             known.into_iter().map(|s| s.to_ascii_lowercase()).collect();
@@ -473,10 +639,22 @@ impl Guard {
                 .filter(|s| s.as_str() != UNATTRIBUTED)
                 .cloned(),
         );
+        names.extend(counter.holds.values().map(|h| h.source.clone()));
         names.extend(limits.keys().filter(|k| *k != ALL).cloned());
         let budget = |key: &str, b: &Budget| {
-            let (spent, h) = (counter.spent(key, b.period), held_under(&held, key));
-            json!({"usd": b.usd, "period": b.period.name(), "spent_usd": spent, "held_usd": h,
+            let (spent, h) = (counter.spent(key, b.period), counter.held(key));
+            let mut orphans = Orphans::default();
+            if key == ALL {
+                for spend in counter.sources.values() {
+                    let part = spend.orphans(b.period);
+                    orphans.count += part.count;
+                    orphans.usd += part.usd;
+                }
+            } else if let Some(spend) = counter.sources.get(key) {
+                orphans = spend.orphans(b.period);
+            }
+            json!({"orphaned_count": orphans.count, "orphaned_usd": orphans.usd,
+                   "usd": b.usd, "period": b.period.name(), "spent_usd": spent, "held_usd": h,
                    "remaining_usd": (b.usd - spent - h).max(0.0), "resets_at": b.period.resets_at(now)})
         };
         let rows: Vec<Value> = names.iter().map(|s| {
@@ -668,6 +846,7 @@ fn write_atomic(path: &Path, body: &[u8]) -> Result<(), String> {
 
 /// An admitted api call's hold on its source's budgets, released on drop unless settled first.
 pub struct Reservation {
+    id: u64,
     guard: Arc<Guard>,
     source: String,
     est: f64,
@@ -691,51 +870,16 @@ impl Reservation {
                 "charged_usd": charged_usd,
             }));
         }
-        let first = self.finish(charged_usd);
-        let result = match first {
-            Ok(()) => Ok(charged_usd),
-            Err(first) => {
-                crate::logf!("paid API counter write failed, retrying once: {first}");
-                self.guard
-                    .charge_locked(&self.source, charged_usd)
-                    .map(|()| charged_usd)
-            }
-        };
-        if let Err(e) = &result {
-            crate::log::row(&json!({
-                "event": "spend_record_failed",
-                "source": self.source,
-                "charged_usd": charged_usd,
-                "error": e,
-            }));
-            crate::logf!("paid API counter NOT updated, charge of ${charged_usd:.6} lost: {e}");
-        }
-        result
-    }
-
-    fn finish(&mut self, charged: f64) -> Result<(), String> {
-        if self.done {
-            return Ok(());
-        }
         self.done = true;
-        let g = &self.guard;
-        let _write = (charged > 0.0 && charged.is_finite())
-            .then(|| g.writing.lock().unwrap_or_else(PoisonError::into_inner));
-        let mut held = g.held.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(h) = held.get_mut(&self.source) {
-            *h -= self.est;
-            if *h <= EPS {
-                held.remove(&self.source);
-            }
-        }
-        drop(held);
-        g.record_charge(&self.source, charged)
+        self.guard.debit(&self.source, charged_usd, Some(self.id))
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        let _ = self.finish(0.0);
+        if !self.done {
+            let _ = self.guard.debit(&self.source, 0.0, Some(self.id));
+        }
     }
 }
 
@@ -786,6 +930,83 @@ mod tests {
         drop(g.admit("or", "", 0.001)?); // dropped unsettled: released, nothing counted
         assert!(g.admit("or", "", 0.001).is_ok());
         assert_eq!(reason(g.admit("or", "abc", 0.0)), "invalid");
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_request_ids_settle_independently_across_rollover() -> Res {
+        let (_dir, g) = guard(r#"{"api_usd_per_day": 2}"#)?;
+        let first = g.admit("a", "", 0.75)?;
+        let second = g.admit("a", "", 0.5)?;
+        second.settle(0.25, false)?;
+        let mut counter = g.read(Local::now())?;
+        assert_eq!(counter.held("a"), 0.75);
+        assert_eq!(counter.spent("a", Period::Day), 0.25);
+        counter.day = "2000-01-01".into();
+        counter.month = "2000-01".into();
+        g.write(&counter)?;
+        assert_eq!(g.read(Local::now())?.held(ALL), 0.75);
+        drop(first);
+        assert_eq!(g.read(Local::now())?.held(ALL), 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_uses_each_admission_period_even_after_counter_rollover() -> Res {
+        let (_dir, g) =
+            guard(r#"{"sources":{"a":{"usd":2,"period":"day"},"*":{"usd":3,"period":"month"}}}"#)?;
+        let mut counter = g.read(Local::now())?;
+        // Another call has already written today's counter while these calls were in flight.
+        let other_day = if counter.day.ends_with("-01") {
+            "02"
+        } else {
+            "01"
+        };
+        let other_day = format!("{}-{other_day}", counter.month);
+        counter.last_hold_id = 3;
+        for (id, day, month) in [
+            (1, "2000-01-01", "2000-01"),
+            (2, other_day.as_str(), counter.month.as_str()),
+            (3, counter.day.as_str(), counter.month.as_str()),
+        ] {
+            counter.holds.insert(
+                id,
+                Hold {
+                    source: "a".into(),
+                    estimated_usd: 1.0,
+                    admitted_day: day.into(),
+                    admitted_month: month.into(),
+                    ..Hold::default()
+                },
+            );
+        }
+        g.write(&counter)?;
+        g.recover_holds()?;
+        let report = g.report([]);
+        let daily = &report["sources"][0]["budget"];
+        assert_eq!(daily["spent_usd"], 1.0);
+        assert_eq!(daily["orphaned_count"], 1);
+        assert_eq!(report["total"]["spent_usd"], 2.0);
+        assert_eq!(report["total"]["orphaned_count"], 2);
+        assert_eq!(report["total"]["orphaned_usd"], 2.0);
+        assert!(g.read(Local::now())?.holds.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn previously_marked_orphans_use_the_saved_period_before_rollover() -> Res {
+        let (_dir, g) = guard(r#"{"api_usd_per_day": 1}"#)?;
+        let counter: Counter = serde_json::from_value(json!({
+            "day": "2000-01-01", "month": "2000-01", "last_hold_id": 1,
+            "holds": {"1": {"source": "a", "request_id": "old", "estimated_usd": 1.0,
+                            "orphaned": true}}
+        }))?;
+        g.write(&counter)?;
+        g.recover_holds()?;
+        let rolled = g.read(Local::now())?;
+        assert!(rolled.holds.is_empty());
+        assert_eq!(rolled.spent(ALL, Period::Month), 0.0);
+        drop(g.admit("a", "", 1.0)?);
         Ok(())
     }
 
@@ -904,6 +1125,7 @@ mod tests {
             Spent {
                 day_usd: 1.0,
                 month_usd: 3.0,
+                ..Spent::default()
             },
         );
         let c = old.roll(now)?;
@@ -1045,8 +1267,7 @@ mod settlement_lock_tests {
     use super::*;
 
     #[test]
-    fn pending_counter_write_leaves_hold_lock_available() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn pending_counter_write_keeps_durable_hold() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let guard = Arc::new(Guard::new(Some(dir.path())));
         guard
@@ -1061,16 +1282,17 @@ mod settlement_lock_tests {
         });
         started.recv()?;
         std::thread::sleep(std::time::Duration::from_millis(50));
-        let hold_available = guard.held.try_lock().is_ok();
+        let held = guard.read(Local::now())?.held("api");
         drop(writing);
         assert_eq!(worker.join().map_err(|_| "settlement panicked")?, Ok(0.5));
-        assert!(hold_available);
+        assert_eq!(held, 0.5);
+        assert_eq!(guard.read(Local::now())?.held("api"), 0.0);
         Ok(())
     }
 
     #[test]
-    fn a_spend_file_that_cannot_be_written_reports_the_charge_lost()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn failed_writes_retain_the_hold_and_deny_new_calls() -> Result<(), Box<dyn std::error::Error>>
+    {
         let dir = tempfile::tempdir()?;
         let guard = Arc::new(Guard::new(Some(dir.path())));
         guard
@@ -1078,15 +1300,20 @@ mod settlement_lock_tests {
             .map_err(|e| format!("{e:?}"))?;
         let reserved = guard.admit("api", "", 0.5)?;
         let counter = guard.counter.clone().ok_or("no counter")?;
-        std::fs::create_dir_all(&counter)?; // a directory where the file belongs: every write fails
+        std::fs::create_dir_all(counter.with_extension("json.tmp"))?;
         assert!(
             reserved.settle(0.25, false).is_err(),
             "unrecorded charge is not reported"
         );
         assert!(guard.debit_reported("api", 0.25).is_err());
+        assert_eq!(
+            guard.read(Local::now())?.held("api"),
+            0.5,
+            "failed settlement retains hold"
+        );
         assert!(
-            guard.held.lock().map_err(|_| "held")?.is_empty(),
-            "hold released"
+            guard.admit("api", "", 0.25).is_err(),
+            "failed persistence denies admission"
         );
         Ok(())
     }

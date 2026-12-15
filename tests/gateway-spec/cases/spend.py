@@ -14,6 +14,7 @@ import concurrent.futures
 import os
 import datetime
 import json
+import signal
 
 from harness.gateway import model_call
 from harness.run import case, eq, no_egress, sub
@@ -155,6 +156,88 @@ def concurrent_last_dollar(t):
     eq(spent(gw), (0.004, 0.004), "only the charge is counted")
     sub(gw.call(model_call("fake-paid", budget=big, request_id="third")).json, {"status": "ok"}, "the hold is released after settling")
     eq(len(t.run.calls(t.vllm)), 2, "upstream requests")
+
+
+@case("spend", gw=None)
+def live_hold_survives_second_gateway(t):
+    """A second gateway on a different port must leave a live reservation to its owner."""
+    gw = t.gateway("spend-live", limits=limits(1.5))
+    other = t.gateway("spend-overlap", env={"HOME": str(gw.home)}, expect_start=False)
+    t.vllm.chat["fake-paid"] = {"hold": "live", "then": {"json": upstreams.chat_completion(usage=(300, 100))}}
+    first = POOL.submit(gw.call, model_call("fake-paid", budget={"max_output_tokens": 100000}))
+    try:
+        t.vllm.events.wait(lambda ev: ev, 5)
+        before = spend(gw)
+        eq(len(before["holds"]), 1, "live reservation")
+        code, log = other.start_fails(timeout=5)
+        eq(code != 0, True, "second gateway refused")
+        eq(f"another gateway is running against {gw.spend_path.parent}" in log, True, "state directory in refusal")
+        eq(spend(gw), before, "reservation untouched")
+    finally:
+        t.vllm.release("live")
+    sub(first.result(15).json, {"status": "ok", "cost": {"charged_usd": 0.004}}, "live settlement")
+    eq(spend(gw)["holds"], {}, "reservation cleared")
+    eq(spent(gw), (0.004, 0.004), "only actual usage charged")
+
+
+@case("spend", gw=None)
+def orphaned_hold_survives_restart(t):
+    """A crash converts the reservation to estimated spend until the budget resets."""
+    gw = t.gateway("spend-orphan", limits=limits(1.5, **{"*": {"usd": 2, "period": "month"}}))
+    big = {"max_output_tokens": 100000}
+    t.vllm.chat["fake-paid"] = {"hold": "pending", "then": {"json": upstreams.chat_completion(usage=(300, 100))}}
+    POOL.submit(gw.call, model_call("fake-paid", budget=big, request_id="first", job_id="job-1"))
+    t.vllm.events.wait(lambda ev: ev, 5)
+    before = gw.call(model_call("fake-paid", budget=big, request_id="second")).json
+    denied(before, "before kill", "exhausted", spent_usd=0)
+    held = before["error"]["budget"]["held_usd"]
+    eq(held >= 1, True, "first reservation")
+    gw.stop(sig=signal.SIGKILL)
+    t.vllm.events.wait(lambda ev: {"disconnected": "pending"} in ev, 5)
+    t.vllm.release("pending")
+    gw.start()
+    after = paid(t, gw, (300, 100), big, "third")
+    eq(len(t.run.calls(t.vllm)), 1, "no second upstream request")
+    denied(after, "after restart", "exhausted", held_usd=0, spent_usd=held)
+    report, rows = budgets(gw)
+    recovered = {"held_usd": 0, "spent_usd": held, "orphaned_count": 1, "orphaned_usd": held}
+    sub(rows[SRC]["budget"], dict(recovered, remaining_usd=1.5 - held), "source")
+    sub(report["total"], dict(recovered, remaining_usd=2 - held), "shared")
+    eq(spend(gw)["holds"], {}, "settled holds removed")
+    gw.stop()
+    gw.start()
+    sub(budgets(gw)[1][SRC]["budget"], recovered, "settled exactly once")
+    usage = gw.log_rows("orphaned_hold")
+    eq(len(usage), 1, "one estimated usage record")
+    sub(usage[0], {"source": SRC, "request_id": "first", "job_id": "job-1", "basis": "reservation_estimate",
+                   "estimated_usd": held, "charged_usd": held, "estimated": True,
+                   "reason": "orphaned_at_restart"}, "orphan usage")
+
+    gw.stop()
+    counter = spend(gw)
+    counter.update(day="2000-01-01", month="2000-01")
+    gw.spend_path.write_text(json.dumps(counter))
+    gw.start()
+    report, rows = budgets(gw)
+    reset = {"held_usd": 0, "spent_usd": 0, "orphaned_count": 0, "orphaned_usd": 0}
+    sub(rows[SRC]["budget"], dict(reset, remaining_usd=1.5), "daily reset")
+    sub(report["total"], dict(reset, remaining_usd=2), "monthly reset")
+    sub(paid(t, gw, (300, 100), big, "fresh"), {"status": "ok"}, "reservation fits again")
+
+
+@case("spend", gw=None)
+def settled_hold_released_across_restart(t):
+    """Only actual cost remains after settlement, even if killed immediately after the reply."""
+    gw = t.gateway("spend-settled", limits=limits(1.5))
+    big = {"max_output_tokens": 100000}
+    sub(paid(t, gw, (300, 100), big), {"status": "ok", "cost": {"charged_usd": 0.004}}, "first")
+    gw.stop(sig=signal.SIGKILL)
+    gw.start()
+    sub(budgets(gw)[1][SRC]["budget"], {"held_usd": 0, "spent_usd": 0.004, "orphaned_count": 0,
+                                  "orphaned_usd": 0}, "settled")
+    eq(gw.log_rows("orphaned_hold"), [], "no estimated settlement")
+    sub(paid(t, gw, (300, 100), big), {"status": "ok"}, "room for another reservation")
+    eq(spent(gw), (0.008, 0.008), "two charges")
 
 
 @case("spend", gw=None)

@@ -390,7 +390,7 @@ def scenario(server, node, target, token, tmp):
     want = {"start_task", "list_agents", "list_tasks", "task_status", "task_output", "wait_tasks", "cancel_task", "decide", "usage",
             "machines", "list_repos", "land_task", "needs_you", "clear_needs_you", "retry_task", "find_task",
             "decision_log", "record_decision", "backlog", "backlog_update", "procedure", "run_file", "lane_diff",
-            "steer_task", "heartbeat", "install_release", "rollback", "smoke"}
+            "heartbeat", "install_release", "rollback", "smoke"}
     expect(names == want, "tools/list names the tools", names)
 
     # 1b. the shipped profiles (cs/agents), and a budget over the gateway's hour refused before any upload.

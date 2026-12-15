@@ -5,11 +5,14 @@ director-rs, client-web. macOS writes ~/Library/LaunchAgents/<label>.plist; Linu
 ~/.config/systemd/user/<label>.service (Restart=on-failure, WantedBy=default.target). NODE_INSTALL_PLATFORM
 overrides the host (tests). Stdlib only.
 """
+import ctypes
+import errno
 import os
 import plistlib
 import pwd
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -347,8 +350,99 @@ def systemctl(*args):
         return subprocess.CompletedProcess(args, 127, "", str(error))
 
 
+def _process_birth(pid):
+    """Start time in Unix microseconds, or None if the process has exited."""
+    if sys.platform == "linux":  # launchd fixtures on Linux
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+        except FileNotFoundError:
+            return None
+        boot = int(next(line.split()[1] for line in Path("/proc/stat").read_bytes().splitlines()
+                        if line.startswith(b"btime ")))
+        return boot * 1_000_000 + int(fields[19]) * 1_000_000 // os.sysconf("SC_CLK_TCK")
+
+    # PROC_PIDTBSDINFO, pbi_start_tvsec and pbi_start_tvusec (as in _job_identity).
+    info = ctypes.create_string_buffer(136)
+    lib = ctypes.CDLL("/usr/lib/libc.dylib", use_errno=True)
+    ctypes.set_errno(0)
+    if lib.proc_pidinfo(pid, 3, ctypes.c_uint64(0), info, len(info)) != len(info):
+        error = ctypes.get_errno()
+        if error == errno.ESRCH:
+            return None
+        if error in (errno.EPERM, errno.EACCES):
+            raise PermissionError(error, os.strerror(error))
+        raise Refused(f"Cannot read gateway PID {pid} start time: {os.strerror(error or errno.EIO)}")
+    seconds, micros = struct.unpack_from("=QQ", info, 120)
+    return seconds * 1_000_000 + micros
+
+
 class LaunchdBackend:
     missing = "no plist"
+
+    def _gateway_stop_timeout(self, path):
+        # Let launchd enforce ExitTimeOut (20s by default), then allow time for reaping.
+        plist = self.read(path) or {}
+        seconds = plist.get("ExitTimeOut")
+        return (seconds if isinstance(seconds, int) and seconds > 0 else 20) + 5
+
+    @staticmethod
+    def _gateway_pid(job):
+        # Ignore nested dictionaries such as the job environment.
+        match = re.search(r"(?m)^(?:\t| *)pid = ([1-9]\d*)[ \t]*$", job.stdout)
+        if match:
+            return int(match[1])
+        if re.search(r"(?m)^(?:\t| *)state = (waiting|spawn scheduled|not running)$", job.stdout):
+            return None
+        raise Refused("Cannot determine old gateway PID from launchctl print")
+
+    @staticmethod
+    def _remember_gateway(pid):
+        marker = ROOT / "gateway/draining.pid"
+        try:
+            birth = _process_birth(pid)
+        except PermissionError as error:
+            raise Refused(f"Cannot identify loaded gateway PID {pid}: {error}") from error
+        if birth is None:
+            marker.unlink(missing_ok=True)
+        else:
+            write_atomic(marker, f"{pid} {birth}", mode=0o600)
+
+    @staticmethod
+    def _wait_gateway(deadline, loaded_pid=None):
+        # bootout can remove the label before a pre-lock gateway settles spend.json.
+        # Keep its PID across automatic rollback, interrupted installs and retries.
+        marker = ROOT / "gateway/draining.pid"
+        try:
+            pid_text, _, birth_text = marker.read_text().strip().partition(" ")
+            pid = int(pid_text)
+            expected = int(birth_text) if birth_text else None
+            # Older PID-only markers cannot refer to a process born after the write.
+            written = marker.stat().st_mtime_ns // 1000 if expected is None else None
+        except FileNotFoundError:
+            return
+        except ValueError as error:
+            raise Refused(f"Invalid gateway PID in {marker}") from error
+        if not 0 < pid <= 2**31 - 1:
+            raise Refused(f"Invalid gateway PID in {marker}")
+        if pid == loaded_pid:
+            # An earlier bootout failed or was interrupted. Retry it below.
+            return
+        while True:
+            try:
+                birth = _process_birth(pid)
+            except PermissionError:
+                # A marker alone cannot identify an inaccessible PID as our user agent.
+                birth = None
+            if (birth is None
+                    or (expected is not None and birth != expected)
+                    or (written is not None and birth > written)):
+                marker.unlink(missing_ok=True)
+                return
+            if time.monotonic() >= deadline:
+                raise Refused(f"Old gateway PID {pid} is still draining after bootout. "
+                              "Refusing a second writer to spend.json. The service is unloaded and "
+                              "no gateway is running under launchd. After it exits, run cs start gateway.")
+            time.sleep(0.1)
 
     def check(self):
         pass
@@ -371,14 +465,25 @@ class LaunchdBackend:
         except (OSError, ValueError, plistlib.InvalidFileException):
             return None
 
-    def load(self, label, path, changed, restart):
+    def load(self, label, path, changed, restart, *, manual=False):
         domain = "gui/%d" % os.getuid()
         if label == DIRECTOR_RS_LABEL:
             self._set_enabled(f"{domain}/{label}", True)
-        loaded = launchctl("print", "%s/%s" % (domain, label)).returncode == 0
-        if changed or not loaded:
+        gateway = label == GATEWAY_LABEL
+        job = launchctl("print", f"{domain}/{label}", timeout=10 if gateway else None)
+        loaded = job.returncode == 0
+        if gateway and not loaded and not self._not_found(job):
+            raise Refused(f"Cannot check gateway before activation: {job.stderr.strip() or job.returncode}")
+        # A release switch changes the current symlink even with an identical plist.
+        replace = changed or (gateway and restart and not manual)
+        pid = self._gateway_pid(job) if gateway and loaded and replace else None
+        if gateway:
+            self._wait_gateway(time.monotonic(), pid)
+        if replace or not loaded:
             if loaded:
-                self.unload(label)
+                if pid:
+                    self._remember_gateway(pid)
+                self.unload(label, require_stopped=gateway, path=path)
             for _ in range(10):
                 r = launchctl("bootstrap", domain, str(path))
                 if r.returncode == 0:
@@ -391,13 +496,21 @@ class LaunchdBackend:
             return "restarted"
         return "loaded"
 
-    def unload(self, label, *, require_stopped=False):
+    def unload(self, label, *, require_stopped=False, path=None):
         target = "gui/%d/%s" % (os.getuid(), label)
+        gateway = label == GATEWAY_LABEL and require_stopped
+        timeout = self._gateway_stop_timeout(path or self.path(label)) if gateway else 10
+        deadline = time.monotonic() + timeout
         result = launchctl("bootout", target, timeout=10)
-        for _ in range(20):
-            if self.is_stopped(label):
+        for _ in range(2 * timeout):
+            remaining = deadline - time.monotonic() if gateway else 10
+            if remaining <= 0:
+                break
+            if self.is_stopped(label, timeout=min(10, remaining)):
+                if gateway:
+                    self._wait_gateway(deadline)
                 return
-            time.sleep(0.5)
+            time.sleep(min(0.5, remaining))
         if require_stopped:
             detail = (result.stderr or result.stdout).strip() if result.returncode else ""
             raise Refused(f"{label} still loaded after launchctl bootout" + (f": {detail}" if detail else ""))
@@ -408,9 +521,9 @@ class LaunchdBackend:
         if result.returncode:
             raise Refused("launchctl kickstart %s failed: %s" % (target, (result.stderr or result.stdout).strip()))
 
-    def is_stopped(self, label):
+    def is_stopped(self, label, *, timeout=10):
         # A loaded job can be between spawns even when it has no running process.
-        result = launchctl("print", "gui/%d/%s" % (os.getuid(), label), timeout=10)
+        result = launchctl("print", "gui/%d/%s" % (os.getuid(), label), timeout=timeout)
         if result.returncode == 0:
             return False
         if self._not_found(result):
@@ -435,7 +548,7 @@ class LaunchdBackend:
             return "booted out"
         if label != DIRECTOR_RS_LABEL:
             self._set_enabled(target, True)
-        return self.load(label, path, False, action == "restart")
+        return self.load(label, path, False, action == "restart", manual=True)
 
     @staticmethod
     def _set_enabled(target, enabled):
@@ -558,6 +671,9 @@ class SystemdBackend:
             command("stop", unit_name(label))
 
     def restart(self, label):
+        # Blocking systemctl restart finishes the stop before starting again.
+        # The gateway keeps KillMode=control-group and TimeoutStopSec defaults,
+        # so the old main process cannot keep settling spend after the restart.
         self.command("restart", unit_name(label))
 
     def restart_if_loaded(self, label):

@@ -40,8 +40,10 @@ def project(ctx, c, name="p", budget=None):
     return a.json["project"]
 
 
-def submit(ctx, c, node, project_id=None, usd=1, model="fake", key=None):
+def submit(ctx, c, node, project_id=None, usd=1, model="fake", key=None, trials=1):
     body = {"node": node.name, "spec": "spec.yaml", "task": "tasks/t", "files": files_with(c, spec(usd, model))}
+    if trials != 1:
+        body["trials"] = trials
     if project_id:
         body["project_id"] = project_id
     a = c.call("POST", "intents", body=body, key=key or new_key("intent"))
@@ -388,6 +390,32 @@ def _(ctx):
     z = job(c, z["job_id"])
     ctx.expect(z["budget"]["charge_basis"] == "no_run" and z["budget"]["charged_usd"] == 0
                and z["budget"]["settled_by"] == "ended", "an end with no run costs $0", z["budget"])
+
+
+@case(C, "budgets", "reservation-late-first-trial")
+def _(ctx):
+    """The last trial and job end can arrive before the first trial. Only the complete charge frees room."""
+    n, c = ctx.node2(), owner(ctx)
+    pid = project(ctx, c, "delayed", budget={"usd": 2})["project_id"]
+    active = submit(ctx, c, n, pid, usd=1, trials=2)["job_id"]
+    waiting = submit(ctx, c, n, pid, usd=2)
+    ctx.expect(waiting["state"] == "waiting", "both trials fill the budget", waiting)
+    accept(n, active)
+    tag = ctx.serial_tag()
+    report_run(ctx, n, tag + "-second", charged=0.8, job_id=active)
+    end_job(ctx, n, active, tag + "-second")
+    closed = job(c, active)["budget"]
+    ctx.expect(closed["settled_by"] == "terminal" and closed["charge_basis"] == "presumed"
+               and closed["charged_usd"] == 2, "a missing trial closes at full cost", closed)
+    ctx.expect(job(c, waiting["job_id"])["state"] == "waiting", "the first trial may still cost money")
+
+    report_run(ctx, n, tag + "-first", charged=0.9, job_id=active)
+    offered = job(c, waiting["job_id"])
+    ctx.expect(offered["state"] == "offered" and offered["budget"]["reserved_usd"] == 0.3,
+               "only the unused 30 cents are offered", offered)
+    b = budget_of(c, pid)
+    ctx.expect(b["spent_usd"] == 1.7 and b["spent_usd"] + b["reserved_usd"] <= 2.000001,
+               "both trials count within the cap", b)
 
 
 @case(C, "budgets", "reservation-stale-node-and-late-report")

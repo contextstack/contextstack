@@ -182,7 +182,11 @@ pub async fn handle(gw: &Arc<Gateway>, req: Request<Incoming>) -> Response<Body>
     }
     let rates = typesafe_rates(entry.default_cost_per_1k);
     let est = crate::spend::estimate(rates, body.len(), 0);
-    let hold = match gw.spend.admit_async(SOURCE, &max_usd, est).await {
+    let hold = match gw
+        .spend
+        .admit_async(SOURCE, &max_usd, est, &request_id, None)
+        .await
+    {
         Ok(h) => h,
         Err(d) => return refuse(402, &WireError::budget(d)),
     };

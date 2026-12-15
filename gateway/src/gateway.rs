@@ -184,7 +184,7 @@ impl Gateway {
             executor,
             runs: crate::clirun::Registry::default(),
             wire: Mutex::new(crate::server::WireUsage::default()),
-            spend: Arc::new(crate::spend::Guard::new(settings.home.as_deref())),
+            spend: Arc::new(crate::spend::Guard::for_server(settings.home.as_deref())?),
             started: std::time::Instant::now(),
             current: RwLock::new(Arc::new(Snapshot {
                 seq: 0,

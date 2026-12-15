@@ -113,7 +113,9 @@ def main():
         (root / "models.json").write_text('{"models": [], "deployments": []}\n')
         sock, port, token = root / "gw" / "gw.sock", free_port(), secrets.token_hex(16)
         env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY") and k != "CSGATEWAY_KEYCHAIN_PROVIDERS"}
-        gw_env = dict(env, CSGATEWAY_CREDENTIALS='off', CSGATEWAY_PORT=str(port), CSGATEWAY_DISCOVERY_HEALTH='off', CSGATEWAY_AUTH_TOKEN=token, CSGATEWAY_SOCKET=str(sock),
+        # Its own HOME: never the installed gateway's spend state (and its single-instance lock).
+        (root / "home").mkdir()
+        gw_env = dict(env, HOME=str(root / "home"), CSGATEWAY_CREDENTIALS='off', CSGATEWAY_PORT=str(port), CSGATEWAY_DISCOVERY_HEALTH='off', CSGATEWAY_AUTH_TOKEN=token, CSGATEWAY_SOCKET=str(sock),
                       CSAGENT_MODELS_CONFIG=str(root / "models.json"), CSAGENT_BIND="127.0.0.1")
         log = open(root / "gateway.log", "w")
         proc = subprocess.Popen([str(binary)], cwd=root, env=gw_env, stdout=log, stderr=subprocess.STDOUT)

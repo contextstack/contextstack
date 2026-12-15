@@ -455,6 +455,9 @@ bg_rule "a retired experiment name is back in product code" tasks/regressions/re
 bg_rule "the Rust harness exceeds its size cap (scripts/cs-size.py; public CI checks it too)" python3 ../scripts/cs-size.py
 bg_rule "the Director Client API contract (tests/director-spec --side client) regressed" ../tests/director-spec/run --side client --no-build
 bg_rule "the Director and node contracts (tests/director-spec --side both) regressed" ../tests/director-spec/run --side both --no-build
+# Resolve scripts physically so a frozen grader overlay scans the candidate checkout.
+bg_rule "the public export scan found personal data, private addresses, historical IDs, retired vocabulary, secrets or disallowed files" \
+  sh -c 'cd -P ../scripts && cd .. && { [ -e scripts/public-export/export ] || exit 0; } && scripts/public-export/export --scan-only'
 bg_rule "the public export allowlist, historical/personal/secret scanners or no-push guarantee regressed" tasks/regressions/public-export/check
 bg_rule "native Rust Seatbelt switch changes frozen bytes" tasks/regressions/e2-native-switch/check
 bg_rule "the browser broker drives Chrome off its origin sets, or browser_session reaches more than its set's socket" \

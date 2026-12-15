@@ -194,8 +194,8 @@ def _recorder_session(root):
     return {"client": Client(cfg, timeout=10, token=token), "landed_by": _landed_by(receiver, install), "jobs": jobs}
 
 
-def post_land_record(client, run_id, body, key):
-    """Return ('recorded'|'already'|'error', land_id or message). Never raises."""
+def post_land_record(client, run_id, body, key, *, raise_errors=False):
+    """Return status and land ID or message. Hosted polling needs the original HTTP errors."""
     try:
         answer = client.call(
             "POST", "runs/%s/land" % urllib.parse.quote(run_id, safe=""), body=body,
@@ -204,6 +204,8 @@ def post_land_record(client, run_id, body, key):
         if error.status == 409 and isinstance(error.answer, dict) and error.answer.get("code") == "already_landed":
             land = error.answer.get("land") if isinstance(error.answer.get("land"), dict) else error.answer
             return "already", _land_id(land) or ""
+        if raise_errors:
+            raise
         return "error", _short(error)
     land_id = _land_id(answer)
     if not land_id:

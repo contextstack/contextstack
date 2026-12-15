@@ -71,7 +71,7 @@ elif a[0] == "print":
 elif a[0] == "bootstrap":
     if os.path.exists(disabled):
         sys.exit("service disabled")
-    open(os.path.join(loaded, label), "w").write("\tstate = running\n\tpid = 5151\n")
+    open(os.path.join(loaded, label), "w").write("\tstate = running\n\tpid = %d\n" % os.getpid())
 elif a[0] == "bootout":
     if os.path.exists(os.path.join(S, "deny-bootout")):
         sys.exit("permission denied")

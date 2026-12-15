@@ -118,11 +118,6 @@ for args in ({"path": "../check.json"}, {"path": "evidence/%2e%2e/cli.log"}, {"r
     assert call("run_file", **({"run_id": "visible", "path": "cli.log"} | args))[1], args
 assert len(director.calls) == before
 
-assert call("steer_task", intent_id="running", message="Use the new acceptance criterion.") == ({"message": "ok"}, False)
-assert director.calls[-1] == ("PUT", "intents/running/owner-messages",
-                              {"body": {"message": "Use the new acceptance criterion."}})
-assert call("steer_task", intent_id="../other", message="x")[1]
-assert call("steer_task", intent_id="running", message=" ")[1]
 assert call("heartbeat", project_id="project", action="set")[1]
 assert not call("heartbeat", project_id="project", action="set", interval_seconds=60)[1]
 assert director.calls[-1] == ("PUT", "projects/project/heartbeat",
@@ -134,10 +129,7 @@ assert director.calls[-1][:2] == ("GET", "projects/project/heartbeat")
 
 director.status = 403
 for name, args in (("run_file", {"run_id": "hidden", "path": "cli.log"}), ("lane_diff", {"run_id": "hidden"}),
-                   ("steer_task", {"intent_id": "hidden", "message": "x"}), ("heartbeat", {"project_id": "hidden"})):
+                   ("heartbeat", {"project_id": "hidden"})):
     result, error = call(name, **args)
     assert error and "403" in result["error"] and "content" not in result, result
-director.status = 404
-result, error = call("steer_task", intent_id="running", message="x")
-assert error and "404" in result["error"], result
-print("ok   lead MCP procedures, paged and redacted evidence, scope refusals, steering and heartbeat requests")
+print("ok   lead MCP procedures, paged and redacted evidence, scope refusals and heartbeat requests")

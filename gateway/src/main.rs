@@ -93,6 +93,9 @@ async fn serve() -> Result<(), String> {
     if !gw.settings.auth_required && gw.settings.auth_token.is_empty() {
         log::line("WARNING: gateway auth is disabled (CSGATEWAY_AUTH_REQUIRED=false)");
     }
+    if let Err(e) = gw.spend.recover_holds() {
+        logf!("WARNING: could not settle orphaned budget holds: {e}");
+    }
     match gw.spend.ensure_owner_token() {
         Ok(Some(path)) => logf!("owner token created at {}", path.display()),
         Ok(None) => {}

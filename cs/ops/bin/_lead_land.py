@@ -23,6 +23,7 @@ from _lane_policy import lane_changed_names, refuse_agent_configs
 FAILURE_OUTPUT_END = "check: FAIL output kept: "
 PROGRESS_INTERVAL = 15
 OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+TERMINAL = {"denied", "expired", "landed", "red", "refused", "succeeded", "failed", "interrupted"}
 
 
 def inspect(repo, lane):
@@ -183,43 +184,78 @@ def execute(client, code, row, receipt_path, policy):
     settle(client, receipt_path, receipt)
 
 
-def report(client, path, receipt):
+def record_attempts(client, receipt):
     row, attempts = receipt["row"], receipt["attempts"]
-    route = "land-requests/" + row["id"] + "/outcome"
     if receipt.get("busy"):
-        client.call("POST", route, {"status": "busy", "claim_revision": row["claim_revision"]})
-        path.unlink()
-        return
+        return {"status": "busy", "claim_revision": row["claim_revision"]}
     for number, attempt in enumerate(attempts, 1):
         status, detail = post_land_record(client, row["target_run_id"], attempt,
-                                          "%s:%d" % (row["id"], number))
+                                          "%s:%d" % (row["id"], number), raise_errors=True)
         if status == "error":
-            raise DirectorUnreachable(detail)
+            raise ValueError(detail)
     status = ("interrupted" if receipt["in_flight"] else
               "succeeded" if attempts[-1]["state"] == "landed" else "failed")
     outcome = {"status": status, "attempts": attempts, "claim_revision": row["claim_revision"]}
     if "claim_id" in row:
         outcome["claim_id"] = row["claim_id"]
-    client.call("POST", route, outcome)
+    return outcome
+
+
+def terminal_reason(row):
+    for value in (row.get("stage"), row.get("status"), (row.get("outcome") or {}).get("status")):
+        if value in TERMINAL:
+            return value
+
+
+def retire(path, reason):
+    # Under the request lock, leave evidence before removing the replay intent.
+    write_json(path.with_suffix(".retired"), {"id": path.stem, "at": _now(), "reason": reason})
     path.unlink()
 
 
+def resolve_refusal(client, path, error, *, protect=False):
+    if error.status == 409:
+        # Conflict alone doesn't distinguish a finished request from a live claim.
+        try:
+            row = client.call("GET", "land-requests/" + path.stem)
+        except DirectorUnreachable as lookup:
+            error = lookup
+        else:
+            reason = terminal_reason(row)
+            if reason:
+                retire(path, reason)
+                return
+            if not protect and row.get("status") == "needs_owner":
+                path.unlink()  # A later approval needs a fresh inspection.
+                return
+    if error.status == 404 and not protect:
+        retire(path, "HTTP 404")
+        return
+    raise error
+
+
 def settle(client, path, receipt):
+    # A missing run or conflicting record says nothing about the request.
+    outcome = record_attempts(client, receipt)
     try:
-        report(client, path, receipt)
+        client.call("POST", "land-requests/" + receipt["row"]["id"] + "/outcome", outcome)
     except DirectorUnreachable as error:
-        if error.status != 409:
-            raise
-        path.unlink()  # The Director rejected this claim's outcome as conflicting.
+        # A child may have committed even if it never returned a result.
+        protect = receipt["in_flight"] or any(a["state"] == "landed" for a in receipt["attempts"])
+        resolve_refusal(client, path, error, protect=protect)
+    else:
+        path.unlink()
 
 
 def claim_and_execute(client, code, path, intent, policy):
     try:
         row = client.call("POST", "land-requests/" + intent["id"] + "/claim", intent["claim"])
     except DirectorUnreachable as error:
-        if error.status != 409:
-            raise
-        path.unlink()
+        resolve_refusal(client, path, error)
+        return
+    reason = terminal_reason(row)
+    if reason:
+        retire(path, reason)
         return
     # Git checks the pinned base and rejects an empty merge before running the gate.
     execute(client, code, row, path, policy)
@@ -249,6 +285,9 @@ def advance(client, code, directory, request_id, policy, *, row=None, inspect_on
         except BlockingIOError:
             return row
         path = directory / (request_id + ".json")
+        if path.with_suffix(".retired").exists():
+            path.unlink(missing_ok=True)
+            return None
         if path.exists():
             if not inspect_only:
                 receipt = json.loads(path.read_text())
@@ -283,16 +322,27 @@ def advance(client, code, directory, request_id, policy, *, row=None, inspect_on
 def poll(client, state, code, config):
     directory = state / "node/land-requests"
     policy = retry_policy(config)
-    for path in sorted(directory.glob("act_*.json")):
-        advance(client, code, directory, path.stem, policy)
-    for row in client.call("GET", "land-requests").get("land_requests", []):
-        if row["status"] == "pending" or (row["status"] == "approved" and not row.get("claimed_at")):
-            try:
-                advance(client, code, directory, row["id"], policy, row=row)
-            except DirectorUnreachable as error:
-                if error.status != 409:
+
+    def poll_one(request_id=None, *, row=None):
+        try:
+            if request_id is None:
+                request_id = row["id"]
+                if row["status"] not in ("pending", "approved") or row.get("claimed_at"):
+                    return
+            advance(client, code, directory, request_id, policy, row=row)
+        except Exception as error:
+            detail = type(error).__name__
+            if isinstance(error, DirectorUnreachable):
+                if error.status is None or error.status >= 500:
                     raise
-                # A foreground command may have advanced the listed snapshot.
+                detail = "HTTP %s" % error.status
+            print(json.dumps({"ts": _now(), "event": "error", "what": "land request",
+                              "id": request_id, "detail": detail}), file=sys.stderr, flush=True)
+
+    for path in sorted(directory.glob("act_*.json")):
+        poll_one(path.stem)
+    for row in client.call("GET", "land-requests").get("land_requests", []):
+        poll_one(row=row)
 
 
 def request_cli(client, args, state, code, config):
