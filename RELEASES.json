@@ -84,6 +84,11 @@
       "tag": "v0.5.0-rc.2",
       "commit": "8399751319997c5a7ba2ad75e899c787ea54558f",
       "channel": "pre"
+    },
+    {
+      "tag": "v0.5.0-rc.3",
+      "commit": "189af65bdb934932f9b996a4a571a0821c285dba",
+      "channel": "pre"
     }
   ]
 }
